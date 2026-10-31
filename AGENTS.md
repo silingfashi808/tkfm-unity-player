@@ -1,0 +1,108 @@
+# p3895 —— 《天下布魔》CG 播放器 Unity 工程
+
+Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完成移植与验收）** 与
+**TkfmCgProbe（APK 真机渲染探针，已结案）**。 spine-csharp 3.8 运行时随库内嵌。
+
+> 行为规范与逆向结论的**唯一权威**在隔壁工作区：
+> `D:/手游文件夹/tkfm/work/player/docs/cg-playback-logic.md` 与 `work/out/unity-cg-player.md`。
+> 改播放器行为前先读后者（本文只做工程索引，不复述语义）。
+
+## 一、目录索引
+
+| 路径 | 类型 | 说明 |
+|---|---|---|
+| `Assets/TkfmPlayer/` | **核心交付** | CG 播放器运行时（10 个 C# 文件，职责见下表） |
+| `Assets/Editor/CgPlayerCli.cs` | 工具 | 批处理入口：无头跑剧本 / 抓帧 / **showcase 视频录制**（ffmpeg stdin 管道） |
+| `Assets/Editor/CgPlayerProbe.cs` | 工具 | per-op 单测（web 端 probe_cg_ops 的 53 项断言移植），退出码 0 = 全过 |
+| `Assets/Editor/BundleAB.cs` | 工具·已结案 | 桌面渲染 A/B 对照（rotate:270 / alpha 管线定案用） |
+| `Assets/Editor/TkfmApkBuild.cs` `SetAndroidPaths.cs` `DiagNdk*.cs` | 工具 | APK 构建链（IL2CPP/ARM64；工具链坑见 `../out/apk/` 记录） |
+| `Assets/TkfmProbe/ProbeRuntime.cs` | 交付·已结案 | APK 真机探针（bundle 解密/prefab/材质双模/数值自检） |
+| `Assets/Spine/` | 库 | spine-csharp + spine-unity **3.8**（`Atlas.cs`/`MeshAttachment.cs` 已修补 rotate:270 分支；勿升级） |
+| `Assets/StreamingAssets/` | 数据 | cg10009.bundle（原样带 1 字节前缀）+ alpha_tex 直通 PNG（真机探针用） |
+| `Assets/link.xml` | 配置 | IL2CPP 裁剪保护（反射用的 Assembly-CSharp 成员） |
+| `Packages/manifest.json` | 配置 | 比模板多一条 `com.unity.nuget.newtonsoft-json 3.2.1`（CgData 解析 manifest 用） |
+| `Library/` `Logs/` `UserSettings/` | 生成物 | 已 gitignore，删了会由 Unity 重建 |
+
+### TkfmPlayer 文件职责（改代码先对号）
+
+| 文件 | 职责 | 改动高风险点 |
+|---|---|---|
+| `CgRunner.cs` | execute() 主循环 + 全部 op 分派 + 打字机/推进/自动/快进 | op 语义必须与 web 播放器 `work/player/src/main.js` 逐行对应；阻塞/非阻塞规则在注释里有机器码出处 |
+| `CgCameraFx.cs` | 相机 rig + 四条独立补间 + 32 种 Ease + mode5 运动视差 + 震动 | op26/20/21/22/27/28 的 mode 边界（0..5 / 0..4）；mode 越界必须 no-op |
+| `CgPage.cs` | 单页：prefab 实例化、Slot_nn 编号表+装载期硬关、op23/24/25/64/65 | **`FixAllMaterialsInPlace()` 是就地替换**——不要改回"克隆赋回 renderer"（会被 mesh 重建覆盖成品红） |
+| `CgStage.cs` | 三相机分层、背景/遮罩精灵、bundle 加载（剥前缀）、抓帧 | op33 遮罩要 `FitMask()` 铺满；`Background`/`Censors` 节点禁用逻辑 |
+| `CgEffects.cs` | op12 全 mode、op33 补间、op61 弹幕 | 2/3→13/15 归一化；Out 组阻塞、In 组不阻塞 |
+| `CgAudioSys.cs` | op10 BGM / op1 语音 / op11/29/30/31 | headless 只记账（Enabled=false）；语音时长用 manifest 实测值 |
+| `CgData.cs` | manifest/剧本/文本/音频索引 | 剧本 JSON 是 `[i, op, [args...]]`；数据目录定位顺序 env → 文件 → 默认路径 |
+| `CgEase.cs` | DOTween Ease 0..31 + 循环类型 | 数值照官方实现，别"优化" |
+| `CgHeadlessSession.cs` | 自泵帧无头会话：时钟/spine Update/抓帧/逐 pc 快照/dump/视频 | `Frame()` 的推进顺序 = web 的 requestAnimationFrame 顺序 |
+| `CgPlayerBootstrap.cs` | 交互入口（Play 模式）+ 键位 | 与无头会话共享 Runner/Stage |
+
+## 二、常用命令
+
+```bash
+# per-op 单测（53 项，exit 0 = 全过；产物 probe.json）
+"D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
+  -executeMethod CgPlayerProbe.Run -logFile out/probe.log -- --dump D:/Unity/exp/out/probe/probe.json
+
+# 无头跑一个剧本（dump 含逐 pc 快照 + opLog + 帧统计）
+"D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
+  -executeMethod CgPlayerCli.Run -logFile out/cli.log -- \
+  --script 10091 --dump D:/Unity/exp/out/cli/10091.json --shots D:/Unity/exp/out/cli --shot-cmd 40
+
+# showcase 视频录制（自动推进对白、打字机可见、ffmpeg 直写 mp4、无音轨）
+"...Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
+  -executeMethod CgPlayerCli.Run -logFile out/vid.log -- \
+  --script 10111 --showcase --speed 2 \
+  --video D:/Unity/exp/out/video/cg10111_showcase.mp4 \
+  --ffmpeg "<imageio_ffmpeg 的 ffmpeg.exe>" \
+  --video-start-cmd 13 --video-max-seconds 100
+
+# 全部 CLI 参数：--script --lang --aspect --speed --seed --dump --shots --shot-cmd
+#               --max-sim --diag --showcase --video --ffmpeg --video-start-cmd --video-max-seconds
+```
+
+数据目录：`D:/Unity/exp/playerdata`（`TKFM_PLAYERDATA` 环境变量或工程根 `playerdata-path.txt` 可覆盖；
+由工作区 `work/tools/export_unity.py` 生成，**不在本仓库**）。`scripts/ text/ audio/` 引用
+`work/player/public`（只读复用）。
+
+与 web 播放器对账（改行为后必跑）：
+
+```bash
+node work/player/serve.mjs &        # 工作区侧
+cd D:/py-uv && uv run --with playwright python work/player/tools/dump_unity_baseline.py
+python work/player/tools/compare_unity_baseline.py   # 30 项全 PASS 为干净
+```
+
+## 三、验收基线（2026-10-31，回归时对齐这些数字）
+
+| 项 | 基线 |
+|---|---|
+| CgPlayerProbe | 53/53 PASS |
+| 6 剧本无头全跑（10091/10092/10093/10111/10112/10113） | 全部到结尾、0 错误、pc == cmds |
+| 与 web 逐 pc 对账 | 30/30 PASS（endKind/opCounts/相机 1e-3/页面/显隐结构） |
+| 渲染品红 | 0 |
+| 单剧本耗时（speed 8） | ~3s |
+
+## 四、踩坑速查（细节见 work/out/unity-cg-player.md §五）
+
+1. 材质替换必须**就地**（图集页/blendModeMaterials/renderer 共享同一对象）。
+2. DX11 上 Android-blob shader `HasProperty("_MainTex")` 不可信，直接读 `mainTexture`。
+3. `ExposedList<T>` 不实现 IList：按 `Count` 字段 + `Items` 字段反射/访问。
+4. `Slot.A`（属性）可写，内部字段 r/g/b/a 不可见。
+5. 剧本 JSON 顶层是对象（cmds 在 `cmds` 键下）；manifest `prefab` 字段不带 `.prefab` 扩展名。
+6. Censors 节点 = 运行时贴图（马赛克），按游戏默认禁用；无贴图 renderer 兜底禁用。
+7. spine-csharp 3.8 的 `Atlas.pages` 是私有字段（反射取）；`Skeleton` 没有 `SetSkinByName`（用 `SetSkin(string)`）。
+8. 视频抓帧配速：Frame 每帧推进 dt×Speed 模拟秒，每 `round(2/Speed)` 帧取 1 帧 = 恒 30fps。
+
+## 五、外部引用（不在本仓库）
+
+| 资源 | 路径 |
+|---|---|
+| 行为规范/逆向结论 | `D:/手游文件夹/tkfm/work/player/docs/cg-playback-logic.md` |
+| 播放器验收与结构文档 | `D:/手游文件夹/tkfm/work/out/unity-cg-player.md` |
+| Unity 侧总索引 | `D:/手游文件夹/tkfm/work/out/unity-index.md` |
+| 数据生成器 | `D:/手游文件夹/tkfm/work/tools/export_unity.py` → `D:/Unity/exp/playerdata` |
+| 对账/基线脚本 | `D:/手游文件夹/tkfm/work/player/tools/{dump_unity_baseline,compare_unity_baseline}.py` |
+| 视频产物 | `D:/Unity/exp/out/video/*.mp4` |
+| rotate:270 结案文档 | `../TODO-spine-rotate270.md`、`../FINDING-rotate270.md` |
