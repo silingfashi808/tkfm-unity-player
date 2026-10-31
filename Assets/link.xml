@@ -1,0 +1,7 @@
+<linker>
+  <!-- IL2CPP 托管代码裁剪会剥掉未被静态引用的属性 getter/方法体，
+       运行时探针大量用反射读 spine-csharp（Skeleton.Data / Animations / state 等），
+       必须整体保留 Assembly-CSharp（spine-csharp 与探针都在这个程序集里）。 -->
+  <assembly fullname="Assembly-CSharp" preserve="all"/>
+  <assembly fullname="Assembly-CSharp-firstpass" preserve="all"/>
+</linker>

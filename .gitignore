@@ -1,0 +1,28 @@
+# Unity 生成物（不入库；用 Unity 打开工程即重建）
+Library/
+Temp/
+Obj/
+Logs/
+UserSettings/
+Build/
+Builds/
+*.pidb.meta
+*.pdb.meta
+*.mdb.meta
+sysinfo.txt
+crashlytics-build.properties
+
+# IDE
+.vs/
+.idea/
+*.csproj
+*.sln
+*.user
+*.suo
+
+# OS
+Thumbs.db
+Desktop.ini
+
+# 本地覆盖（数据目录指针因机器而异）
+playerdata-path.txt
