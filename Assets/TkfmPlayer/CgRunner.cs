@@ -41,6 +41,12 @@ namespace TkfmPlayer
         public string EndKind;                      // null / "natural" / "fade-do-stop"
         public int nowCgId;
         public bool cgVisible;
+        /* D14（docs §10.1）：OpenCGMode 的 mIsCgMode —— op30 的播放门（非 CG 模式直接跳过）。
+         * 真值：op16 装载/重显示 = OpenCGMode(true)、id=0 卸载 / 同 id 隐藏 = OpenCGMode(false)。 */
+        public bool cgModeOpen;
+        /* mCgDic 的播放器等价物：本会话装载过的 CG id（真值字典随 UI_Avg 实例创建、
+         * ChangeAvg 换剧本时重建）。ShowCGPic 的 push 写入（praAy[3]）只在 id 已在字典时执行。 */
+        readonly HashSet<int> cgCreated = new HashSet<int>();
 
         // ---- 对白
         public string currentLineTextId, currentLineRaw;
@@ -378,6 +384,8 @@ namespace TkfmPlayer
             stage.SetWorldVisible(true);
             nowCgId = 0;
             cgVisible = false;
+            cgModeOpen = false;
+            cgCreated.Clear();       // 换剧本 = 重开 AVG，mCgDic 随实例重建
             camFx.cgCutOn = false;
             camFx.CamReset();
             LogFn("[cg] clear");
@@ -420,7 +428,7 @@ namespace TkfmPlayer
                 switch (op)
                 {
                     case 1: await HandleLine(args, token); break;
-                    case 16: await HandleCg(args, token); break;
+                    case 16: await OpShowCg(args, token); break;   // DoSceneChange 包装 → ShowCGPic
                     case 23: stage.Page?.PlayAct(args); break;
                     case 24: stage.Page?.SetSkin(args.Length > 0 ? args[0] : 0); break;
                     case 25:
@@ -442,7 +450,11 @@ namespace TkfmPlayer
                     case 61: AddBullet(args); break;
                     case 10: audio.PlayBgm(args.Length > 0 ? args[0] : 0); break;
                     case 11: if (args.Length > 0 && args[0] != 0) audio.PlaySfx($"se{args[0]}", 0.8f); break;
-                    case 30: audio.PlayLoopVoice(args.Length > 0 ? args[0] : 0); break;
+                    case 30:
+                        /* D14（docs §10.1）：op30 外层有 mIsCgMode 门 —— 非 CG 模式直接跳过。
+                         * 语料 0 条，补齐真值。 */
+                        if (!cgModeOpen) { LogFn("[voice3d] 非 CG 模式（mIsCgMode=false），跳过"); break; }
+                        audio.PlayLoopVoice(args.Length > 0 ? args[0] : 0); break;
                     case 31: audio.PlayLoopSound(args.Length > 0 ? args[0] : 0); break;
                     case 29: audio.PlaySeLoop(args.Length > 0 ? (args[0] != 0 ? args[0] : 1) : 1,
                                                args.Length > 1 ? args[1] : 0,
@@ -533,27 +545,74 @@ namespace TkfmPlayer
         }
 
         // ================================================================ op16 CG 装载
+        //
+        // 【D2（docs §10.1/§4）】op16 不直接调 ShowCGPic：块 @0x21631a0 建
+        //   int[6]{args[0], args[3], args[4], args[5], args[6], args[7]}
+        //   → DoSceneChange(effID=args[1], effClr=args[2], cb=ShowCGPic, arr)。
+        //   args[1] 是过场特效 id（1=Fade 0.0s / 2=百叶窗 1.5s / 3=梳状 1.5s，其余即时）、
+        //   args[2] 是过场颜色 —— 旧实现把它们当装载机位用，整体错 2 格（D3）。
 
-        // ShowCGPic @0x216e404：0=清空 / 同 id=切换 / 其它=换页
+        async Task OpShowCg(int[] args, int token)          // DoSceneChange 包装 → ShowCGPic
+        {
+            int eff = args.Length > 1 ? args[1] : 0;
+            var color = ParseColor($"#{((uint)(args.Length > 2 ? args[2] : 0) & 0xffffff):x6}");
+            if (eff == 2 || eff == 3)
+            {
+                LogFn($"[cg] op16 过场 eff={eff} {color} 1500ms");
+                await fx.RunBlindPublic(1500, true, eff == 3, color);
+                if (token != runToken) return;
+            }
+            else if (eff == 1)
+            {
+                LogFn("[cg] op16 过场 eff=1 Fade(0.0s) —— 瞬时");
+            }
+            await HandleCg(args, token);
+        }
+
+        // ShowCGPic @0x216e404：0=卸载 / 同 id=切换（显隐翻转 + 机位照跑）/ 其它=换页
         async Task HandleCg(int[] args, int token)
         {
             int id = args.Length > 0 ? args[0] : 0;
-            if (id == 0) { HideCg(true); return; }
-            if (id == nowCgId && stage.Page != null)
+            if (id == 0)
             {
-                if (cgVisible) HideCg(false);
-                else { stage.SetWorldVisible(true); cgVisible = true; LogFn($"[cg] 重新显示 cg{id}"); }
+                // 真值：隐藏当前 CG → OpenCGMode(false) → mNowCgPicID=0；
+                // OpenCGMode(false) 之后 mIsCgMode=false → 后面的机位块整段跳过。
+                HideCg(true);
+                cgModeOpen = false;
                 return;
             }
+            if (id == nowCgId && stage.Page != null)
+            {
+                if (cgVisible)
+                {
+                    HideCg(false);               // Hide + OpenCGMode(false) → 机位块跳过
+                    cgModeOpen = false;
+                }
+                else
+                {
+                    // Show + OpenCGMode(true) → 机位/收尾照跑（in-dict：push/roll 都写）
+                    stage.SetWorldVisible(true);
+                    cgVisible = true;
+                    cgModeOpen = true;
+                    ApplyCgLoadCamera(args, inDict: true);
+                    LogFn($"[cg] 重新显示 cg{id}（机位照跑）");
+                }
+                return;
+            }
+            // id != mNowCgPicID：隐藏旧的 → mNowCgPicID=id → 在字典里 Show+ProcessCgSwitch，
+            // 不在只 OpenCGMode(true)（真装载在异步链）；两条路 OpenCGMode(true) 后机位块都跑。
             string key = $"cg{id}";
             if (!data.HasPage(key)) { LogFn($"[cg] 缺少页面 {key}"); return; }
+            bool inDict = cgCreated.Contains(id);
             await ShowPage(key, pc);
             if (token != runToken) return;
             nowCgId = id;
             cgVisible = true;
+            cgModeOpen = true;
             stage.SetWorldVisible(true);
-            ApplyCgLoadCamera(args);
-            LogFn($"[cg] show {key}");
+            cgCreated.Add(id);
+            ApplyCgLoadCamera(args, inDict);
+            LogFn($"[cg] show {key}{(inDict ? "（重显示：push 写入）" : "（新装载：transCG 从 (0,0,0) 起）")}");
         }
 
         void HideCg(bool resetId)
@@ -564,15 +623,24 @@ namespace TkfmPlayer
             LogFn($"[cg] hide{(resetId ? "（清空）" : "（同 id 切换）")}");
         }
 
-        // op16 的装载机位：args[1]/100, args[2]/100 → 相机 x/y；args[3]/100 → transCG.z；args[4] → 相机 roll（度）
-        void ApplyCgLoadCamera(int[] args)
+        // op16 的装载机位（ShowCGPic，docs §4.3）。praAy = {args[0], args[3..7]}：
+        //   praAy[1]=相机 x、praAy[2]=相机 y（/100）；praAy[3]=transCG.z（/100，**仅当 id 已在
+        //   mCgDic**，新装载的 transCG 从 (0,0,0) 起）；praAy[4]=相机 roll（args[6] 原值，度）。
+        //   roll 的证据：0x216e814 `scvtf s2, s0` → 0x216e82c `set_localEulerAngles(0,0,s2)`
+        //   —— s2 携带 (float)praAy[4]，不是清零（docs 旧版"D4 roll 清零"是漏看 s2 寄存器）。
+        //   固定动作：mCgCameraTrans 的 z 写 POS_CGCAMERA_INIT.z（播放器里是 rig 常量 -100）。
+        void ApplyCgLoadCamera(int[] args, bool inDict)
         {
-            float x = Arg(args, 1) / CgCameraFx.DivXY;
-            float y = Arg(args, 2) / CgCameraFx.DivXY;
-            float z = args.Length > 3 ? Arg(args, 3) / CgCameraFx.DivZ : 0;
-            float rot = args.Length > 4 ? Arg(args, 4) : 0;
-            camFx.CamApplyNow(x, y, z, rot);
-            LogFn($"[cg] 装载机位 x={x:F2} y={y:F2} z={camFx.st.z:F2} rot={camFx.st.rot}°");
+            float x = Arg(args, 3) / CgCameraFx.DivXY;
+            float y = Arg(args, 4) / CgCameraFx.DivXY;
+            float push = inDict ? Arg(args, 5) / CgCameraFx.DivZ : 0;
+            float roll = Arg(args, 6);                   // 原值，不除 100
+            // transCG 的 x/y（in-dict 分支写 (0, praAy[2]/100, z)，x 恒 0）——与相机 y 同值，
+            // 所以重显示时 y 向净平移 = 相机 y - transCG y = 0（真值如此）
+            camFx.SetCgOff(0, inDict ? y : 0);
+            camFx.CamApplyNow(x, y, push, roll);
+            LogFn($"[cg] 装载机位 x={x:F2} y={y:F2} z={camFx.st.z:F2} rot={camFx.st.rot}°"
+                + $" transOff=({camFx.cgOffX:F2},{camFx.cgOffY:F2}){(inDict ? "" : "（fresh：push 不写）")}");
         }
 
         public async Task ShowPage(string key, int fromIndex)
@@ -736,6 +804,7 @@ namespace TkfmPlayer
             {
                 ["x"] = camFx.st.x, ["y"] = camFx.st.y, ["z"] = camFx.st.z,
                 ["rot"] = camFx.st.rot, ["fov"] = camFx.st.fov, ["active"] = camFx.active,
+                ["cgOffX"] = camFx.cgOffX, ["cgOffY"] = camFx.cgOffY,
             },
             ["tween"] = camFx.AnyTween,
             ["lastFit"] = new Dictionary<string, object>
@@ -772,7 +841,7 @@ namespace TkfmPlayer
         {
             switch (op)
             {
-                case 16: _ = HandleCg(args, runToken); break;
+                case 16: _ = OpShowCg(args, runToken); break;
                 case 20: OpCgPos(args); break;
                 case 21: OpCgScale(args); break;
                 case 22: OpCgRotate(args); break;
@@ -792,7 +861,9 @@ namespace TkfmPlayer
                 case 10: audio.PlayBgm(args[0]); break;
                 case 11: if (args[0] != 0) audio.PlaySfx($"se{args[0]}", 0.8f); break;
                 case 29: audio.PlaySeLoop(args[0] != 0 ? args[0] : 1, args.Length > 1 ? args[1] : 0, args.Length > 2 ? args[2] : 0); break;
-                case 30: audio.PlayLoopVoice(args[0]); break;
+                case 30:
+                    if (!cgModeOpen) { LogFn("[voice3d] 非 CG 模式（mIsCgMode=false），跳过"); break; }
+                    audio.PlayLoopVoice(args[0]); break;
                 case 31: audio.PlayLoopSound(args[0]); break;
                 case 17: LogFn("[op17] 未实现（字段语义未确认）[" + Join(args) + "]"); break;
                 case 33: return fx.SetBgMask(args);

@@ -323,7 +323,11 @@ namespace TkfmPlayer
             await Sleep(step * (BlindCount + 1));
             if (!dirOut && layer.root != null)
             {
-                UnityEngine.Object.Destroy(layer.root.gameObject);
+                // 【DestroyImmediate 而非 Destroy】无头会话（CgHeadlessSession.Frame）是手动泵帧，
+                // 不走 PlayerLoop —— 延迟销毁**永不落盘**，"已销毁"的色带层会一直渲染
+                // （D2 的 eff=2 Out 层曾被 ResetOverlays 销毁后仍整屏盖黑）。web 的 el.remove()
+                // 是同步语义，这里用 DestroyImmediate 对齐。
+                UnityEngine.Object.DestroyImmediate(layer.root.gameObject);
                 blindLayers.Remove(layer);
             }
         }
@@ -358,7 +362,7 @@ namespace TkfmPlayer
                 var p = b.rt.anchoredPosition;
                 p.x -= b.speed * dt;
                 b.rt.anchoredPosition = p;
-                if (p.x < -(stage.ViewW + b.width)) { UnityEngine.Object.Destroy(b.rt.gameObject); bullets.RemoveAt(i); }
+                if (p.x < -(stage.ViewW + b.width)) { UnityEngine.Object.DestroyImmediate(b.rt.gameObject); bullets.RemoveAt(i); }
             }
         }
 
@@ -387,7 +391,7 @@ namespace TkfmPlayer
             ClearBgMask();
             ClearBullets();
             foreach (var l in blindLayers)
-                if (l.root != null) UnityEngine.Object.Destroy(l.root.gameObject);
+                if (l.root != null) UnityEngine.Object.DestroyImmediate(l.root.gameObject);   // 同上：无头泵帧不会落盘延迟销毁
             blindLayers.Clear();
         }
 
@@ -512,7 +516,7 @@ namespace TkfmPlayer
         {
             bulletDelay = 0;
             foreach (var b in bullets)
-                if (b.rt != null) UnityEngine.Object.Destroy(b.rt.gameObject);
+                if (b.rt != null) UnityEngine.Object.DestroyImmediate(b.rt.gameObject);   // 同上：无头泵帧不会落盘延迟销毁
             bullets.Clear();
         }
 

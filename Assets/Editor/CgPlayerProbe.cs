@@ -220,14 +220,49 @@ public static class CgPlayerProbe
         ex(27, new[] { 90, 0, 0, 0 });                     // 恢复后续用到的取景状态
         ex(26, new[] { 0, 0, 20000, 0, 0, 0 });
 
-        // ---------------- op16 装载机位
-        ex(16, new[] { 10112, 100, -50, 200, 30, 0, 0, 1 });
+        // ---------------- op16 装载（D2/D3/D4，docs §4）
+        // praAy = {args[0], args[3], args[4], args[5], args[6], args[7]}：
+        //   相机 x/y = args[3]/args[4]（/100）、push = args[5]/100（仅 id 已装载时写）、
+        //   roll = args[6]（原值，度）；args[1]/args[2] 是过场特效/颜色，不再当机位用。
+        // 新装载（fresh）：push 不写 → transCG 从 (0,0,0) 起（st.z 只被 clamp 到 1）。
+        ex(16, new[] { 10112, 0, 0, 200, -50, 300, 30, 1 });   // eff=0 即时
         s.Pump(400);
         var c6 = cam();
-        Check("op16 装载机位 x/y/z/rot",
-            MathF.Abs(c6.x - 1.0f) < 0.02f && MathF.Abs(c6.y + 0.5f) < 0.02f
-            && MathF.Abs(c6.z - 2.0f) < 0.02f && MathF.Abs(c6.rot - 30) < 0.01f,
+        Check("D3/D4 op16 装载机位（x/y=args[3,4]/100、roll=args[6] 原值、fresh push 不写）",
+            MathF.Abs(c6.x - 2.0f) < 0.02f && MathF.Abs(c6.y + 0.5f) < 0.02f
+            && c6.z <= 1.01f && MathF.Abs(c6.rot - 30) < 0.01f,
             $"x={c6.x:F2} y={c6.y:F2} z={c6.z:F2} rot={c6.rot:F1} page={runner.stage.Page?.Meta.key}");
+        Check("D2 op16 装载后页面是 cg10112", runner.stage.Page?.Meta.key == "cg10112",
+            $"page={runner.stage.Page?.Meta.key}");
+        Check("D2 op16 装载后 cgModeOpen=true（OpenCGMode(true)）", runner.cgModeOpen, $"open={runner.cgModeOpen}");
+
+        // 同 id 再来一次 = 切换：正在显示 → Hide + OpenCGMode(false)，机位块跳过
+        ex(16, new[] { 10112, 0, 0, 500, 100, 250, -20, 1 });
+        s.Pump(200);
+        Check("op16 同 id 切换 → 隐藏且不写机位",
+            !runner.cgVisible && !runner.cgModeOpen
+            && MathF.Abs(camFx.st.x - 2.0f) < 1e-4f && MathF.Abs(camFx.st.rot - 30) < 1e-4f,
+            $"visible={runner.cgVisible} open={runner.cgModeOpen} x={camFx.st.x:F2} rot={camFx.st.rot:F1}");
+        // 再来一次 = 已隐藏 → Show + OpenCGMode(true) + 机位照跑（in-dict：push/roll 都写）
+        ex(16, new[] { 10112, 0, 0, 500, 100, 250, -20, 1 });
+        s.Pump(200);
+        Check("op16 同 id 再切 → 显示 + 机位照跑（push=args[5]/100、roll=args[6]）",
+            runner.cgVisible && runner.cgModeOpen
+            && MathF.Abs(camFx.st.x - 5.0f) < 0.02f && MathF.Abs(camFx.st.y - 1.0f) < 0.02f
+            && MathF.Abs(camFx.st.z - 2.5f) < 0.02f && MathF.Abs(camFx.st.rot + 20) < 0.01f,
+            $"visible={runner.cgVisible} x={camFx.st.x:F2} y={camFx.st.y:F2} z={camFx.st.z:F2} rot={camFx.st.rot:F1}");
+
+        // D2：eff=2 先播 1.5s 百叶窗，盖下才执行切换（真值 DoSceneChange 的回调时序）
+        ex(16, new[] { 10112, 2, 0, 0, 0, 0, 0, 1 });
+        s.Pump(120);
+        Check("D2 op16 eff=2 百叶窗期间未执行切换（显隐未翻转）",
+            fx.BlindState().layers >= 1 && runner.cgVisible,
+            $"layers={fx.BlindState().layers} visible={runner.cgVisible}");
+        s.Pump(1800);
+        Check("D2 op16 eff=2 过场结束后才执行切换（同 id → 翻转为隐藏）",
+            !runner.cgVisible && runner.stage.Page?.Meta.key == "cg10112",
+            $"visible={runner.cgVisible} page={runner.stage.Page?.Meta.key}");
+        fx.ResetOverlays();                              // D2 留下的 Out 色带层是给 In 复用的，这里清场
 
         // ---------------- 循环补间
         ex(26, new[] { 6000, -4000, 12000, 3, 0, 200 });   // yoyo
@@ -388,9 +423,12 @@ public static class CgPlayerProbe
         var m2 = fx.MaskState();
         Check("op33 黑色遮罩 alpha=1", m2.a > 0.999f && m2.r == 0 && m2.g == 0 && m2.b == 0,
             $"a={m2.a:F3}");
-        // web 端此检查成立是因为它的 CG 恰好不盖 (4,4)；Unity 的取景下 CG 可能覆盖角落，
-        // 检查意图是"遮罩真的进到帧缓冲" —— 抓帧时临时隐藏 CG 层再采样。
+        // web 端此检查成立是因为它的 CG 恰好不盖 (4,4)；Unity 的取景下 CG/页面背景都可能覆盖角落，
+        // 检查意图是"遮罩真的进到帧缓冲" —— 采样窗口里连页面背景/avgBg 精灵一起摘掉，
+        // 两次采样同场景、只差遮罩开关，"角上唯一的着色者就是遮罩"才成立。
         runner.stage.SetWorldVisible(false);
+        runner.stage.ClearAvgBg();
+        runner.stage.ClearPageBackground();
         var cornerMasked = s.Stage.CapturePixel(4, 4);
         {
             s.Stage.DiagPerCamera = true;
@@ -404,10 +442,17 @@ public static class CgPlayerProbe
         var m3 = fx.MaskState();
         Check("op33 a=0 即清空（隐藏）", m3.a < 0.001f, $"a={m3.a:F3}");
         var cornerClear = s.Stage.CapturePixel(4, 4);
+        {
+            s.Stage.DiagPerCamera = true;
+            var dbgC = s.Stage.Capture(withPng: true);
+            s.Stage.DiagPerCamera = false;
+            File.WriteAllBytes(@"D:/Unity/exp/out/probe/probe_clear.png", dbgC.png);
+        }
+        if (runner.stage.Page != null) runner.stage.SetPageBackground(runner.stage.Page.Meta);
         runner.stage.SetWorldVisible(runner.cgVisible);
         Check("op33 遮罩真的进到画面（角像素被刷成不透明黑）",
             cornerMasked[0] == 0 && cornerMasked[1] == 0 && cornerMasked[2] == 0 && cornerMasked[3] == 255
-            && !(cornerClear[0] == 0 && cornerClear[1] == 0 && cornerClear[2] == 0 && cornerClear[3] == 255),
+            && cornerClear[3] != 255,
             $"masked=[{string.Join(",", cornerMasked)}] clear=[{string.Join(",", cornerClear)}]");
         // 半透明蓝 0xAA00000B + 300ms 补间
         ex(33, new[] { -1442840565, 1, 7, 300, 0 });
@@ -464,6 +509,28 @@ public static class CgPlayerProbe
         Check("op26 mode5 关闭时停止（渐回或归零）",
             endingSeen || (!camFx.motionPos.on && MathF.Abs(camFx.motionPos.a) < 1e-6f),
             $"ending={endingSeen} on={camFx.motionPos.on} a={camFx.motionPos.a:F4}");
+
+        // ---------------- D14（docs §10.1）：op30 的 mIsCgMode 门
+        // op16 id=0 卸载 → OpenCGMode(false) → op30 被门住；重显示 → OpenCGMode(true) → 放行。
+        // headless 音频只记账（[loop-voice] 日志），但 AudioSys 的 LogFn 不进 runner.debugLog
+        // —— 探针窗口内临时接过来，用日志存在性作判据（debugLog 是滚动缓冲，不能用差值）。
+        Func<string, int> logCount = tag => runner.debugLog.Count(l => l.Contains(tag));
+        var savedAudioLog = s.Audio.LogFn;
+        s.Audio.LogFn = l => { runner.Log(l); Debug.Log("[TKFM] " + l); };
+        ex(16, new[] { 0, 0, 0 });                         // 卸载 CG
+        Check("D14 op16 id=0 卸载后 cgModeOpen=false", !runner.cgModeOpen && !runner.cgVisible,
+            $"open={runner.cgModeOpen} visible={runner.cgVisible}");
+        ex(30, new[] { 999 });                             // 非 CG 模式 → 跳过
+        Check("D14 op30 非 CG 模式被门住（不到 AudioSys）", logCount("[loop-voice]") == 0,
+            $"logs={logCount("[loop-voice]")}");
+        ex(16, new[] { 10112, 0, 0, 0, 0, 0, 0, 1 });      // 重显示（已隐藏 → Show + OpenCGMode(true)）
+        s.Pump(400);
+        Check("D14 重显示后 cgModeOpen=true", runner.cgModeOpen && runner.cgVisible,
+            $"open={runner.cgModeOpen} visible={runner.cgVisible}");
+        ex(30, new[] { 999 });
+        Check("D14 op30 CG 模式放行（进到 AudioSys）", logCount("[loop-voice]") >= 1,
+            $"logs={logCount("[loop-voice]")}");
+        s.Audio.LogFn = savedAudioLog;
 
         // ---------------- 汇总
         Debug.Log($"[PROBE-SUMMARY] pass={Pass.Count} fail={Fail.Count}");

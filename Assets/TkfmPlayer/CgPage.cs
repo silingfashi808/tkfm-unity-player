@@ -204,7 +204,8 @@ namespace TkfmPlayer
         public void Destroy()
         {
             if (State != null) { State.Event -= OnSpineEvent; }
-            if (Root != null) UnityEngine.Object.Destroy(Root);
+            // 【DestroyImmediate】无头泵帧不走 PlayerLoop，Destroy 永不落盘 → 换页后旧页面继续渲染
+            if (Root != null) UnityEngine.Object.DestroyImmediate(Root);
             Root = null; SAnim = null; customSkin = null;
         }
 

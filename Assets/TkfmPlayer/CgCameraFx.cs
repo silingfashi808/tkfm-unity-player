@@ -31,6 +31,11 @@ namespace TkfmPlayer
         public bool active;              // false = contain 取景（还没收到带 z 的镜头指令）
         public bool enabled = true;      // 镜头开关（调试）
         public bool cgCutOn;             // op70 状态（日志用）
+        /* transCG 的 x/y（docs §4.3，D3）：ShowCGPic 的 in-dict 分支把 transCG.localPosition
+         * 写成 (0, praAy[2]/100, praAy[3]/100)——x 恒 0、y 与相机 y 同值（净 y 平移 = 0）。
+         * DoCgSetScale（op21/26）写 (0,0,z) 会把它清零；新装载的 transCG 从 (0,0,0) 起。 */
+        public float cgOffX, cgOffY;
+        public void SetCgOff(float x, float y) { cgOffX = x; cgOffY = y; }
 
         // 四条独立补间（对应 UI_Avg 的 mCgTweenPos/Scale/Rotate/FOV，各 Kill 各的）
         public CgTween twPan, twPush, twRot, twFov;
@@ -44,8 +49,7 @@ namespace TkfmPlayer
         // ------------------------------------------------------------ 立即落地
 
         public void CamSetPan(float x, float y) { st.x = x; st.y = y; twPan = null; active = true; ApplyTransform(); }
-        public void CamSetPush(float z) { st.z = ClampZ(z); twPush = null; active = true; ApplyTransform(); }
-        public void CamSetRot(float rot) { st.rot = rot; twRot = null; ApplyTransform(); }
+        public void CamSetPush(float z) { st.z = ClampZ(z); twPush = null; active = true; ApplyTransform(); }        public void CamSetRot(float rot) { st.rot = rot; twRot = null; ApplyTransform(); }
         public void CamSetFov(float fov) { st.fov = ClampFov(fov); twFov = null; ApplyTransform(); }
 
         public void CamApplyNow(float x, float y, float z, float rot, float fov = float.NaN)
@@ -64,6 +68,7 @@ namespace TkfmPlayer
             StopAllMotion();
             StopVibrate(null);
             st.fov = FovDefault;
+            cgOffX = cgOffY = 0;
             ApplyTransform();
         }
 
@@ -97,7 +102,9 @@ namespace TkfmPlayer
             }
             /* D5（docs §10.1）：没有"全零=复位"的特判 —— [0,0,0,…] 与普通 op26 走同一条路：
              * DoCgSetPos(0,0) 写相机 x/y、DoCgSetScale(0) 写 transCG.z，fov/motion/vibrate 一概不动。
-             * 旧实现走 CamReset()（退回 contain、fov=60、停运动视差与震动）是三重过度复位。 */
+             * 旧实现走 CamReset()（退回 contain、fov=60、停运动视差与震动）是三重过度复位。
+             * DoCgSetScale 把 transCG.localPosition 写成 (0,0,z) —— cgOff 一并清零。 */
+            cgOffX = cgOffY = 0;
             if (!active || mode == 0 || ms <= 0)
             {
                 CamSetPan(x, y); CamSetPush(z);
@@ -138,6 +145,7 @@ namespace TkfmPlayer
                 return;
             }
             bool hasZ = pz.HasValue;
+            if (hasZ) cgOffX = cgOffY = 0;   // DoCgSetScale 写 transCG=(0,0,z)，cgOff 一并清零
             if (!active && !hasZ)
             {
                 if (prot.HasValue) st.rot = prot.Value;
@@ -257,7 +265,7 @@ namespace TkfmPlayer
             camT.SetPositionAndRotation(
                 new Vector3(mx, my, -ZOffset),
                 Quaternion.Euler(0, 0, rotDeg));
-            worldRoot.localPosition = new Vector3(0, 0, pushZ);  // transCG.z（推拉）
+            worldRoot.localPosition = new Vector3(cgOffX, cgOffY, pushZ);  // transCG（x/y 偏移 + 推拉 z）
             cam.fieldOfView = ClampFov(st.fov);
             screenShake?.Invoke(0, 0);
             float dist2 = Math.Max(1, pushZ) + ZOffset;
