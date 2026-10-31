@@ -190,6 +190,36 @@ public static class CgPlayerProbe
         ex(27, new[] { 75, 9, 0, 0 });
         Check("op27 mode 越界 → fov 不变", MathF.Abs(cam().fov - fovBefore) < 0.01f, $"fov {fovBefore:F1} -> {cam().fov:F1}");
 
+        // ---------------- D15（docs §10.1）：越界 mode 是"冻结"不是 no-op —— Kill 在 cmp 之前
+        ex(26, new[] { 6000, -4000, 12000, 3, 0, 300 });   // 起一条 pan+push 的 yoyo 循环
+        s.Pump(150);
+        ex(22, new[] { 1088, -792, 0, 0 });                // 越界 op22（savg10093 cmd64 原样）→ 只冻结 rot
+        Check("D15 op22 越界只冻结 rot（pan/push 补间还在跑）", camFx.AnyTween, $"tween={camFx.AnyTween}");
+        ex(26, new[] { 5, 3, 2, 99, 0, 0 });               // 越界 op26 → pan/push 都冻结
+        Check("D15 op26 越界冻结 pan/push（补间全停）", !camFx.AnyTween, $"tween={camFx.AnyTween}");
+        var frozen = (x: camFx.st.x, z: camFx.st.z);
+        s.Pump(250);
+        Check("D15 冻结后镜头停在当前值（x/z 不再变化）",
+            MathF.Abs(camFx.st.x - frozen.x) < 1e-9f && MathF.Abs(camFx.st.z - frozen.z) < 1e-9f,
+            $"x {frozen.x:F3}->{camFx.st.x:F3} z {frozen.z:F3}->{camFx.st.z:F3}");
+
+        // ---------------- D5（docs §10.1）：op26 全零 = DoCgSetPos(0,0)+DoCgSetScale(0)
+        // 相机回 (0,0)、推拉归 0；**fov 不动、motion/vibrate 不停、不退回 contain**。
+        ex(27, new[] { 75, 0, 0, 0 });                     // 先设一个非默认 fov
+        ex(26, new[] { 20, 0, 300, 5, 4, 300 });           // 开 mode5 运动视差（pos+push 两通道）
+        ex(26, new[] { 0, 0, 0, 0, 0, 0 });                // 全零 op26
+        Check("D5 op26 全零 → 相机回 (0,0)、推拉归 0",
+            MathF.Abs(camFx.st.x) < 1e-9f && MathF.Abs(camFx.st.y) < 1e-9f && camFx.st.z <= 1.01f,
+            $"x={camFx.st.x:F2} y={camFx.st.y:F2} z={camFx.st.z:F2}");
+        Check("D5 op26 全零 → fov 保持 75（不回 60）", MathF.Abs(camFx.st.fov - 75) < 1e-6f, $"fov={camFx.st.fov:F1}");
+        Check("D5 op26 全零 → 仍是相机模型（不退回 contain）", camFx.active && camFx.lastFit.mode == "camera",
+            $"active={camFx.active} mode={camFx.lastFit.mode}");
+        Check("D5 op26 全零 → 运动视差不停", camFx.motionPos.on && camFx.motionPush.on,
+            $"pos={camFx.motionPos.on} push={camFx.motionPush.on}");
+        ex(26, new[] { 0, 0, 0, 5, 0, 0 });                // 收掉运动视差
+        ex(27, new[] { 90, 0, 0, 0 });                     // 恢复后续用到的取景状态
+        ex(26, new[] { 0, 0, 20000, 0, 0, 0 });
+
         // ---------------- op16 装载机位
         ex(16, new[] { 10112, 100, -50, 200, 30, 0, 0, 1 });
         s.Pump(400);

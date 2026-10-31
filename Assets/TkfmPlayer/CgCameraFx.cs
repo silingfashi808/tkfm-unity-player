@@ -7,6 +7,7 @@
 //   不再需要 pageUnit 换算（prefab 已把 skeleton scale × node scale 烤进世界单位）。
 //   y 不取反（Unity 与游戏同为 y-up）；旋转符号与游戏一致：camera euler z = +rot。
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace TkfmPlayer
@@ -69,7 +70,6 @@ namespace TkfmPlayer
         // ------------------------------------------------------------ op 落点
 
         static bool ModeInRange(float mode, int max = 5) => !float.IsNaN(mode) && !float.IsInfinity(mode) && mode >= 0 && mode <= max;
-        static bool IsResetPos(float x, float y, float z) => x == 0 && y == 0 && z == 0;
         public const int EffectMode = 5;
 
         // op26 = CGPosScale：[x, y, z, mode, ease, ms] —— pan(x,y) 与 push(z) 两条独立 tween
@@ -80,14 +80,24 @@ namespace TkfmPlayer
             int mode = a.Length > 3 ? a[3] : 0;
             int ease = a.Length > 4 ? a[4] : 0;
             int ms = a.Length > 5 ? a[5] : 0;
-            if (!ModeInRange(mode, 5)) { log($"[cam] op26 mode={mode} 越界（游戏 cmp #5; b.hi → no-op）"); return; }
+            if (!ModeInRange(mode, 5))
+            {
+                /* D15（docs §10.1）：DoCgSetPos/Scale 的 KillCgTweenPos/Scale 都在 `cmp mode,#5`
+                 * 之前执行 → 越界 mode 冻结 pan/push 两条通道（停在当前值），不是 no-op。 */
+                twPan = null; twPush = null;
+                ApplyTransform();
+                log?.Invoke($"[cam] op26 mode={mode} 越界 → 冻结 pan/push 补间（游戏 Kill 在 cmp 之前）");
+                return;
+            }
             if (mode == EffectMode)
             {
                 SetMotionPos(x, ms / 1000f, ease);
                 SetMotionPush(rz / DivZ, ms / 1000f, ease);   // 不 clamp：全零要原样进去才能判"停"
                 return;
             }
-            if (IsResetPos(rx, ry, rz)) { CamReset(); log("[cam] reset"); return; }
+            /* D5（docs §10.1）：没有"全零=复位"的特判 —— [0,0,0,…] 与普通 op26 走同一条路：
+             * DoCgSetPos(0,0) 写相机 x/y、DoCgSetScale(0) 写 transCG.z，fov/motion/vibrate 一概不动。
+             * 旧实现走 CamReset()（退回 contain、fov=60、停运动视差与震动）是三重过度复位。 */
             if (!active || mode == 0 || ms <= 0)
             {
                 CamSetPan(x, y); CamSetPush(z);
@@ -105,7 +115,20 @@ namespace TkfmPlayer
                              int mode, int ease, int ms, string label, int maxMode = 5, string motionKind = null,
                              Action<string> log = null)
         {
-            if (!ModeInRange(mode, maxMode)) { log?.Invoke($"[cam] {label} mode={mode} 越界（游戏 cmp #{maxMode}; b.hi → no-op）"); return; }
+            if (!ModeInRange(mode, maxMode))
+            {
+                /* D15（docs §10.1）：Kill 在 `cmp mode,#MAX` 之前 → 越界 mode 冻结本指令要写的
+                 * 通道（停在当前值），不是 no-op。op20 只冻 pan、op21 只冻 push、op22/28 只冻 rot、
+                 * op27 只冻 fov、op71（x/y/z 全写）冻 pan+push —— 与各自方法里的 Kill 一一对应。 */
+                var killed = new List<string>(4);
+                if (px.HasValue || py.HasValue) { twPan = null; killed.Add("pan"); }
+                if (pz.HasValue) { twPush = null; killed.Add("push"); }
+                if (prot.HasValue) { twRot = null; killed.Add("rot"); }
+                if (pfov.HasValue) { twFov = null; killed.Add("fov"); }
+                ApplyTransform();
+                log?.Invoke($"[cam] {label} mode={mode} 越界 → 冻结 [{string.Join(",", killed)}]（游戏 Kill 在 cmp 之前）");
+                return;
+            }
             if (mode == EffectMode)
             {
                 if (motionKind == "pos") SetMotionPos(px ?? 0, ms / 1000f, ease);
