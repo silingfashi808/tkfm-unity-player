@@ -271,19 +271,49 @@ namespace TkfmPlayer
             }
             string name = ActName(ani);
             if (name == null) { LogFn($"[act] missing Act_{ani}"); return; }
+
+            // 【D12，docs §10.1/§6】PlayAni @0x2863ed0：先读上一条轨道（nowAniTrack）——
+            //   同名且该轨道是循环（TrackEntry[0x64]=_loop，ldrb 读取）→ cbnz 0x2864030
+            //   **整段跳过 SetAnimation**：不重启动画，只对旧 entry 调速度；
+            //   否则 → SetAnimation 新 entry，且 entry.timeScale = 上一条轨道的 timeScale
+            //   （0x286402c；无上一条/无动画时起点 1.0），再补间到目标。
+            //   旧实现每次从新 entry 的 1.0 起补间、且同名重发会重启动画。
+            var prev = State.GetCurrent(0);
+            bool speedOnly = prev != null && prev.Animation != null
+                             && prev.Animation.Name == name && prev.Loop;
+            if (speedOnly)
+            {
+                if (mixDur >= 0) prev.MixDuration = mixDur;   // 尾部 mixDuration 仍作用于现 entry
+                if (spendMs > 0)
+                {
+                    tsEntry = prev;
+                    TsTweenFrom = prev.TimeScale; TsTweenTo = ts;
+                    TsTweenT0 = CgCameraFx.ClockMs; TsTweenDur = spendMs; TsTweenEase = ease;
+                    LogFn($"[act] {name} 同名循环 → 不重启，ts {TsTweenFrom:F2}→{ts} / {spendMs}ms ease={ease}");
+                }
+                else
+                {
+                    prev.TimeScale = ts;
+                    tsEntry = null;
+                    LogFn($"[act] {name} 同名循环 → 不重启，ts={ts}");
+                }
+                return;
+            }
+            float fromTs = prev != null && prev.Animation != null ? prev.TimeScale : 1f;
             var entry = State.SetAnimation(0, name, loop);
             if (entry != null)
             {
+                entry.TimeScale = fromTs;                     // entry.timeScale = nowAniTimescale
                 if (mixDur >= 0) entry.MixDuration = mixDur;
                 if (spendMs > 0)
                 {
                     tsEntry = entry;                 // 倍速补间由 Runner.updateTsTween 每帧推进
-                    TsTweenFrom = entry.TimeScale;
+                    TsTweenFrom = fromTs;
                     TsTweenTo = ts;
                     TsTweenT0 = CgCameraFx.ClockMs;
                     TsTweenDur = spendMs;
                     TsTweenEase = ease;
-                    LogFn($"[act] {name} ts {TsTweenFrom}→{ts} / {spendMs}ms ease={ease}");
+                    LogFn($"[act] {name} ts {TsTweenFrom:F2}→{ts} / {spendMs}ms ease={ease}");
                 }
                 else
                 {

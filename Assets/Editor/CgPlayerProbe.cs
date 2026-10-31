@@ -117,6 +117,32 @@ public static class CgPlayerProbe
         string next = cur?.Next?.Animation?.Name;
         Check("op23 当前 Act_03 + 排队 Act_01", anim == "Act_03" && next == "Act_01", $"anim={anim} next={next}");
 
+        // ---------------- D12（docs §10.1）：PlayAni 的 timeScale 起点沿用上一条轨道
+        // 1) Act_01 直设 ts=2.0 → 带 spendMs 播 Act_02：补间起点必须是 2.0（旧实现恒从 1.0 起）
+        ex(23, new[] { 1, 200, 1, 0 });                    // Act_01 loop，ts=2.0 直设
+        s.Pump(50);
+        ex(23, new[] { 2, 100, 1, 0, 400, 1 });            // Act_02，ts→1.0，400ms 补间
+        var page12 = runner.stage.Page;
+        Check("D12 op23 补间起点 = 上一条轨道 ts（2.0）", MathF.Abs(page12.TsTweenFrom - 2f) < 1e-5f,
+            $"from={page12.TsTweenFrom:F3}");
+        s.Pump(500);
+        var cur12 = page12.State.GetCurrent(0);
+        Check("D12 op23 补间到位（ts=1.0）", cur12 != null && MathF.Abs(cur12.TimeScale - 1f) < 0.02f,
+            $"ts={cur12?.TimeScale:F3} anim={cur12?.Animation?.Name}");
+        // 2) 同名循环再发（[0x64]=_loop 命中）→ 不重启动画，同一 TrackEntry 只调速度
+        var entryBefore = page12.State.GetCurrent(0);
+        ex(23, new[] { 2, 150, 1, 0, 300, 1 });            // 同为 Act_02 loop，ts→1.5
+        var entryAfter = page12.State.GetCurrent(0);
+        Check("D12 op23 同名循环 → 不重启（同一 TrackEntry）",
+            ReferenceEquals(entryBefore, entryAfter) && MathF.Abs(page12.TsTweenFrom - 1f) < 0.05f,
+            $"same={ReferenceEquals(entryBefore, entryAfter)} from={page12.TsTweenFrom:F3}");
+        s.Pump(400);
+        Check("D12 op23 同名循环调速到位（ts=1.5）",
+            MathF.Abs(page12.State.GetCurrent(0).TimeScale - 1.5f) < 0.02f,
+            $"ts={page12.State.GetCurrent(0).TimeScale:F3}");
+        ex(23, new[] { 1, 100, 1, 0 });                    // 回 Act_01 ts=1.0，别影响后续
+        s.Pump(100);
+
         // ---------------- op25 硬关/硬开（Slot_nn 编号表）
         var before = runner.VisibleInfo();
         int hiddenAtLoad = before.Count(x => ((Dictionary<string, object>)x)["att"] == null);
