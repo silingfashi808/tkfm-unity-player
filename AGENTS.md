@@ -28,7 +28,7 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 | 文件 | 职责 | 改动高风险点 |
 |---|---|---|
 | `CgRunner.cs` | execute() 主循环 + 全部 op 分派 + 打字机/推进/自动/快进 | op 语义必须与 web 播放器 `work/player/src/main.js` 逐行对应；阻塞/非阻塞规则在注释里有机器码出处 |
-| `CgCameraFx.cs` | 相机 rig + 四条独立补间 + 32 种 Ease + mode5 运动视差 + 震动 | op26/20/21/22/27/28 的 mode 边界（0..5 / 0..4）；mode 越界必须 no-op |
+| `CgCameraFx.cs` | 相机 rig + 四条独立补间 + 32 种 Ease + mode5 运动视差 + 震动 | op26/20/21/22/27/28 的 mode 边界（0..5 / 0..4）；**越界 = 冻结该通道**（Kill 在 cmp 之前，docs §10.1 D15） |
 | `CgPage.cs` | 单页：prefab 实例化、Slot_nn 编号表+装载期硬关、op23/24/25/64/65 | **`FixAllMaterialsInPlace()` 是就地替换**——不要改回"克隆赋回 renderer"（会被 mesh 重建覆盖成品红） |
 | `CgStage.cs` | 三相机分层、背景/遮罩精灵、bundle 加载（剥前缀）、抓帧 | op33 遮罩要 `FitMask()` 铺满；`Background`/`Censors` 节点禁用逻辑 |
 | `CgEffects.cs` | op12 全 mode、op33 补间、op61 弹幕 | 2/3→13/15 归一化；Out 组阻塞、In 组不阻塞 |
@@ -78,7 +78,7 @@ python work/player/tools/compare_unity_baseline.py   # 30 项全 PASS 为干净
 
 | 项 | 基线 |
 |---|---|
-| CgPlayerProbe | 53/53 PASS |
+| CgPlayerProbe | **83/83 PASS**（含 §10.1 D1–D16 差异项断言，2026-10-31 批次1–5） |
 | 6 剧本无头全跑（10091/10092/10093/10111/10112/10113） | 全部到结尾、0 错误、pc == cmds |
 | 与 web 逐 pc 对账 | 30/30 PASS（endKind/opCounts/相机 1e-3/页面/显隐结构） |
 | 渲染品红 | 0 |
@@ -90,6 +90,8 @@ python work/player/tools/compare_unity_baseline.py   # 30 项全 PASS 为干净
 2. DX11 上 Android-blob shader `HasProperty("_MainTex")` 不可信，直接读 `mainTexture`。
 3. `ExposedList<T>` 不实现 IList：按 `Count` 字段 + `Items` 字段反射/访问。
 4. `Slot.A`（属性）可写，内部字段 r/g/b/a 不可见。
+8. **无头手动泵帧里用 `DestroyImmediate`**（不用 `Destroy`）：`CgHeadlessSession.Frame()` 不走
+   PlayerLoop，延迟销毁永不落盘，被"销毁"的色带层/旧页面会一直渲染（CgEffects/CgPage 已改）。
 5. 剧本 JSON 顶层是对象（cmds 在 `cmds` 键下）；manifest `prefab` 字段不带 `.prefab` 扩展名。
 6. Censors 节点 = 运行时贴图（马赛克），按游戏默认禁用；无贴图 renderer 兜底禁用。
 7. spine-csharp 3.8 的 `Atlas.pages` 是私有字段（反射取）；`Skeleton` 没有 `SetSkinByName`（用 `SetSkin(string)`）。
