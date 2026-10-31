@@ -143,6 +143,43 @@ public static class CgPlayerProbe
             slot1.Attachment != null && MathF.Abs(slot1.A - 1) < 1e-6,
             $"att={slot1.Attachment?.Name} a={slot1.A}");
 
+        // ---------------- D8（docs §10.1）：show/close 严格 ==1，不是"非 0 即真"
+        // 语料里 135 条第三参不是 0/1（解码错位，如 [2,1,103816]）；旧实现会当成硬关把附件摘掉。
+        ex(25, new[] { 3, 1, 1 });                       // 先硬开（保证有附件可摘）
+        var d8a = runner.stage.Page.Skeleton.Slots.Items[slotMap[2]];
+        ex(25, new[] { 3, 0, 103816 });                  // hide + close≠1 → 只 alpha=0，附件必须留着
+        Check("D8 op25 close=103816(≠1) 是软关（附件保留）",
+            d8a.Attachment != null && MathF.Abs(d8a.A) < 1e-6,
+            $"att={d8a.Attachment?.Name} a={d8a.A}");
+        ex(25, new[] { 3, 1, 103816 });                  // show + close≠1 → 软开
+        Check("D8 op25 close=103816(≠1) 软开恢复",
+            d8a.Attachment != null && MathF.Abs(d8a.A - 1) < 1e-6,
+            $"att={d8a.Attachment?.Name} a={d8a.A}");
+        ex(25, new[] { 3, 0, 1 });                       // 恢复装载期状态（硬关）
+
+        // ---------------- D13（docs §10.1）：op24 不写 slotStateAy —— 换表情后 op65 仍复位硬关
+        int d13HardBefore = runner.stage.Page.hardHidden.Count;
+        ex(25, new[] { 1, 1, 1 });                       // 硬开 Slot_01
+        ex(25, new[] { 1, 0, 1 });                       // 硬关（进 slotStateAy）
+        ex(24, new[] { 1 });                             // op24 换 Face_01（旧实现在这里清硬关记录）
+        ex(65, new int[0]);                              // op65：按 slotStateAy 复位硬关
+        var d13s = runner.stage.Page.Skeleton.Slots.Items[slotMap[0]];
+        Check("D13 op24 之后 op65 仍复位硬关槽位（附件重新置空）",
+            d13s.Attachment == null && runner.stage.Page.hardHidden.Count == d13HardBefore,
+            $"att={d13s.Attachment?.Name} hardHidden={runner.stage.Page.hardHidden.Count}（before={d13HardBefore}）");
+
+        // ---------------- D9（docs §10.1）：op33 setMode 2=Restart、3=Yoyo，都是无限循环
+        ex(33, new[] { 16777215, 0, 1, 0, 0 });          // 清成 a=0
+        ex(33, new[] { -16777216, 2, 7, 120, 0 });       // 黑色 a=1，120ms 补间（Restart）
+        s.Pump(500);                                     // 足够跑完 4+ 轮
+        bool d9r = fx.MaskState().tween;
+        ex(33, new[] { 16777215, 0, 1, 0, 0 });
+        ex(33, new[] { -16777216, 3, 7, 120, 0 });       // Yoyo
+        s.Pump(500);
+        bool d9y = fx.MaskState().tween;
+        ex(33, new[] { 16777215, 0, 1, 0, 0 });          // 清掉
+        Check("D9 op33 setMode=2/3 补间不结束（无限循环）", d9r && d9y, $"restart={d9r} yoyo={d9y}");
+
         // ---------------- mode 越界 = 游戏 no-op
         ex(22, new[] { 4000, 0, 0, 0 });
         float rotBefore = cam().rot;

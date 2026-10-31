@@ -414,12 +414,15 @@ namespace TkfmPlayer
             }
             else
             {
+                /* D9（docs §10.1）：setMode 1=单次、2=SetLoops(-1,Restart)、3=SetLoops(-1,Yoyo)
+                 * （表 0xc1c115）。旧实现把 2 当 Yoyo、3 当单次，是 §10.4 已勘误的旧读法。 */
                 maskTween = new CgTween
                 {
                     t0 = Now, dur = fadeMs, ease = ease,
-                    loop = setMode == 2 ? CgLoop.Yoyo : CgLoop.None,
+                    loop = setMode == 2 ? CgLoop.Restart : (setMode == 3 ? CgLoop.Yoyo : CgLoop.None),
                 };
-                LogFn($"[bgmask] 补间 #{MaskHex()} a={ta:F3} {fadeMs}ms ease={ease} mode={setMode}{(setMode == 2 ? "（yoyo 循环）" : "")}");
+                LogFn($"[bgmask] 补间 #{MaskHex()} a={ta:F3} {fadeMs}ms ease={ease} mode={setMode}"
+                    + (setMode == 2 ? "（Restart 循环）" : setMode == 3 ? "（Yoyo 循环）" : ""));
             }
             return waitMs;
         }

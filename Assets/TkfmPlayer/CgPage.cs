@@ -330,6 +330,8 @@ namespace TkfmPlayer
 
         // GSpineCGObj.SetSkin（0x028648d4）：SetSkin + SetSlotAttachmentsToSetupPose + AnimationState.Apply
         // 只装附件不动 color/alpha —— 恢复路（SetSlotsToSetupPose）只有装载 / op64 应用时走。
+        // 【D13，docs §10.1】op24 **不写 slotStateAy**：只做上述三步，不碰硬关记录 ——
+        // 否则后续 op65 的"复位硬关"会少算（旧实现在这里 hardHidden.Clear()）。
         public void SetSkin(int face)
         {
             string name = face > 0 ? $"Face_{face:D2}" : "default";
@@ -337,8 +339,7 @@ namespace TkfmPlayer
             Skeleton.SetSkin(name);
             for (int i = 0; i < Skeleton.Slots.Count; i++) SetSetupAttachment(i);
             State.Apply(Skeleton);
-            hardHidden.Clear();
-            LogFn($"[skin] {name}（只装附件，alpha 保持不变）");
+            LogFn($"[skin] {name}（只装附件，alpha 保持不变；硬关记录不动）");
         }
 
         // 等价 spine-unity 的 Slot.SetToSetupAttachment()：只动 attachment 不动 color/alpha

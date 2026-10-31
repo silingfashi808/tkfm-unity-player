@@ -424,9 +424,12 @@ namespace TkfmPlayer
                     case 23: stage.Page?.PlayAct(args); break;
                     case 24: stage.Page?.SetSkin(args.Length > 0 ? args[0] : 0); break;
                     case 25:
+                        /* D8（docs §10.1）：show/close 是**严格 == 1**（SetSlot 里 `cset w2,eq` / `cset w3,eq`），
+                         * 不是"非 0 即真"——解码错位塞进来的第三参（如 [2,1,103816]，与下一条 op1 的
+                         * textId 相同）不再被当成"硬关"把槽位摘掉。 */
                         stage.Page?.SetSlotVisible(args.Length > 0 ? args[0] : 0,
-                            args.Length > 1 && args[1] != 0,
-                            args.Length > 2 && args[2] != 0);
+                            args.Length > 1 && args[1] == 1,
+                            args.Length > 2 && args[2] == 1);
                         break;
                     case 64: stage.Page?.CombineSkin(args.Length > 0 ? args[0] : 0); break;
                     case 65: stage.Page?.ApplyCombinedSkin(); break;
@@ -778,7 +781,7 @@ namespace TkfmPlayer
                 case 28: OpCgRotateXYZ(args); break;
                 case 23: stage.Page?.PlayAct(args); break;
                 case 24: stage.Page?.SetSkin(args[0]); break;
-                case 25: stage.Page?.SetSlotVisible(args[0], args[1] != 0, args.Length > 2 && args[2] != 0); break;
+                case 25: stage.Page?.SetSlotVisible(args[0], args[1] == 1, args.Length > 2 && args[2] == 1); break;
                 case 64: stage.Page?.CombineSkin(args[0]); break;
                 case 65: stage.Page?.ApplyCombinedSkin(); break;
                 case 70:
