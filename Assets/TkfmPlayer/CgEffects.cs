@@ -166,12 +166,16 @@ namespace TkfmPlayer
                 case 17:
                 case 18:
                 {
-                    // PlayCameraShake：阻尼正弦近似"单向推+回位"；幅度 args[2]（千分比×720px）
+                    /* D10（docs §10.1）：PlayCameraShake @0x216e9d8 ——
+                     *   抖动时长 = args[1]/1000（LocalMove_5 的 duration），
+                     *   args[3]/1000 只是**推进延迟**（DelayedCall，<=0 立即推进）。
+                     * 旧实现把 args[3] 当抖动时长、args[1] 不用，正好装反。 */
                     float amount = Math.Abs(args.Length > 2 ? args[2] : 0);
-                    float ms = Math.Max(0, args.Length > 3 ? args[3] : 0);
-                    camFx.StartCameraShake(mode == 17, amount, ms);
-                    LogFn($"[eff] {name} 位移={amount}px 推进延迟={ms}ms");
-                    if (ms > 0) await Sleep(ms);
+                    float durMs = Math.Max(0, args.Length > 1 ? args[1] : 0);
+                    float delayMs = Math.Max(0, args.Length > 3 ? args[3] : 0);
+                    camFx.StartCameraShake(mode == 17, amount, durMs);
+                    LogFn($"[eff] {name} 位移={amount}px 抖动时长={durMs}ms 推进延迟={delayMs}ms");
+                    if (delayMs > 0) await Sleep(delayMs);
                     return;
                 }
                 case 9:
@@ -212,20 +216,26 @@ namespace TkfmPlayer
                     return;
                 case 7:
                 {
-                    float upMs = Math.Max(16, args.Length > 2 ? args[2] : 50);
-                    float holdMs = Math.Max(0, args.Length > 3 ? args[3] : 0);
-                    flashImage.color = color;
-                    SetAlpha(flashImage, 1);
-                    await Sleep(upMs + holdMs);
-                    uiTweens.Add((flashImage, Now, upMs, 1, 0));
-                    await Sleep(upMs);
-                    LogFn($"[eff] {name} #{ColorHex(color)} up={upMs} hold={holdMs}");
+                    /* D7（docs §10.1）：mode 7 = `StartEffWithColor(type=1, 0.5s 字面量, color, cb)`
+                     * （0x2168e8c `fmov s0,#0.5`），args[2]/args[3] 根本没读，阻塞到过场结束
+                     * （EffEndFunc 组）。type=1 的视觉与 mode 1 同样未确证（docs §10.2），不做视觉。 */
+                    LogFn($"[eff] {name} #{ColorHex(color)} StartEffWithColor(type=1, 0.5s 字面量)："
+                        + "args[2]/args[3] 不参与；type=1 视觉未确证，按字面量阻塞 500ms");
+                    await Sleep(500);
                     return;
                 }
                 case 20:
                 {
-                    float tweenMs = Math.Max(0, args.Length > 8 ? args[8] : 0);
-                    float delayMs = Math.Max(0, args.Length > 9 ? args[9] : 0);
+                    /* D11（docs §10.1）：mode 20 读 args[9] → 要求 argc>=10（0x2169894 `cmp #9; b.ls`）。
+                     * 旧实现无门槛，缺参时用 0 兜底继续跑。语料恒 10，0 命中，属补齐真值。 */
+                    if (args.Length < 10)
+                    {
+                        LogFn($"[eff] {name} argc={args.Length} < 10（游戏 cmp #9; b.ls → 抛 IndexOutOfRange 卡住；"
+                            + "播放器按宽容处理跳过）");
+                        return;
+                    }
+                    float tweenMs = Math.Max(0, args[8]);
+                    float delayMs = Math.Max(0, args[9]);
                     LogFn($"[eff] {name} 补间={tweenMs}ms ease={args[7]} 推进延迟={delayMs}ms（作用于 AVG 角色层，不做）");
                     if (delayMs > 0) await Sleep(delayMs);
                     return;

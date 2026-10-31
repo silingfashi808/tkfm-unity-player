@@ -295,10 +295,41 @@ public static class CgPlayerProbe
         Check("op12 mode12 不阻塞（cb=null）", el12 <= 200, $"elapsed={el12:F0}ms");
 
         // ---------------- op12 17 横向位移震动
+        // D10（docs §10.1）：抖动时长 = args[1]/1000，args[3]/1000 只是推进延迟。
+        // 用 [17, 800, 200, 900]：800ms 抖动（1.4s 后必然结束归位）、900ms 推进延迟。
         ex(12, new[] { 17, 800, 200, 900 });
-        s.Pump(1400);
+        s.Pump(400);
+        Check("D10 op12 mode17 抖动进行中（时长来自 args[1]）", camFx.shakeActive, $"active={camFx.shakeActive}");
+        s.Pump(1000);                                    // 800ms 抖动 + 收尾余量（< 800+900）
         Check("op12 mode17 画面横向位移过", MathF.Abs(camFx.shakePeak) > 1, $"peak={camFx.shakePeak:F2}");
         Check("op12 mode17 结束后归位", !camFx.shakeActive, $"active={camFx.shakeActive}");
+        // 抖动 800ms 结束后、推进延迟 900ms 未到：返回的 Task 还没完成（脚本仍在等）
+        ex(12, new[] { 18, 500, 300, 900 });
+        s.Pump(650);                                     // 抖动 500ms 已过、延迟 900ms 未到
+        Check("D10 op12 mode18 抖完仍在等推进延迟（args[3]）",
+            !camFx.shakeActive && camFx.shakePeak > 0, $"active={camFx.shakeActive} peak={camFx.shakePeak:F2}");
+        camFx.StopCameraShake();                         // 清理（18 的 sleep 还挂在时钟上，随会话结束）
+
+        // ---------------- D7（docs §10.1）：mode 7 时长是字面量 0.5s，args[2]/args[3] 不参与
+        double t7 = CgCameraFx.ClockMs;
+        var task7 = (Task)ex(12, new[] { 7, 0, 118680, 117101 });
+        Spin(task7);                                     // args 给"巨大值"——字面量语义下也只等 500ms
+        double el7 = CgCameraFx.ClockMs - t7;
+        Check("D7 op12 mode7 阻塞字面量 0.5s（参数不参与）", el7 >= 480 && el7 <= 700, $"elapsed={el7:F0}ms");
+        s.Pump(100);
+
+        // ---------------- D11（docs §10.1）：mode 20 要求 argc>=10（cmp #9; b.ls）
+        t0 = CgCameraFx.ClockMs;
+        var task20short = (Task)ex(12, new[] { 20, 0, 0, 0, 0, 0, 0, 1, 375 });
+        Spin(task20short);
+        double el20s = CgCameraFx.ClockMs - t0;
+        Check("D11 op12 mode20 argc=9 → 不执行（游戏会抛异常卡住，播放器按宽容跳过）", el20s < 50, $"elapsed={el20s:F0}ms");
+        t0 = CgCameraFx.ClockMs;
+        var task20full = (Task)ex(12, new[] { 20, 0, 0, 0, 0, 0, 0, 1, 0, 400 });
+        Spin(task20full);
+        double el20f = CgCameraFx.ClockMs - t0;
+        Check("D11 op12 mode20 argc=10 → 按 args[9] 阻塞", el20f >= 380 && el20f <= 600, $"elapsed={el20f:F0}ms");
+        s.Pump(100);
 
         // ---------------- op12 4/5/6/9 VibrateEff
         ex(12, new[] { 4, 2000, 600, 0 });
