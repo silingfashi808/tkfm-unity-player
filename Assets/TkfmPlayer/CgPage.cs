@@ -1,0 +1,436 @@
+// 单个 CG 页面：prefab 实例化、骨架初始化、op23/24/25/64/65 的落点。
+// 全部语义与 web 播放器 main.js / docs/cg-playback-logic.md 一一对应。
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+using Spine.Unity;
+
+namespace TkfmPlayer
+{
+    public class CgPage
+    {
+        public PageMeta Meta;
+        public CgStage Stage;
+        public GameObject Root;                  // prefab 实例（挂在 Stage.worldRoot 下）
+        public SkeletonAnimation SAnim;
+        public Spine.Skeleton Skeleton => SAnim != null ? SAnim.skeleton : null;
+        public Spine.AnimationState State => SAnim != null ? SAnim.state : null;
+
+        // op25 的槽位编号表：slotIdxList[n-1] = Slot_nn 的 skeleton 下标（0 基）
+        public readonly List<int> slotIdxList = new List<int>();
+        // 被 op25 硬关（附件置空）的槽位，1 基 —— 对应真值 slotStateAy
+        public readonly HashSet<int> hardHidden = new HashSet<int>();
+
+        Spine.Skin customSkin;                   // op64 组合皮肤（op65 应用后 Clear）
+        public Spine.TrackEntry tsEntry;         // op23 倍速补间的目标 entry
+        public string CurrentActName;
+
+        public Action<string> LogFn = s => { };
+        public Action<string, string, float> SpineAudioEvent;   // (eventName, audioPath, volume)
+
+        // ------------------------------------------------------------ 装载
+
+        public static CgPage Create(CgStage stage, PageMeta meta)
+        {
+            var go = stage.InstantiatePagePrefab(meta);
+            go.layer = CgStage.LayerCg;
+            foreach (var t in go.GetComponentsInChildren<Transform>(true)) t.gameObject.layer = CgStage.LayerCg;
+            go.transform.SetParent(stage.worldRoot, false);
+            go.transform.localPosition = Vector3.zero;
+            go.transform.localScale = Vector3.one;
+
+            var page = new CgPage { Meta = meta, Root = go, Stage = stage, LogFn = stage.LogFn };
+            page.DisableNonContentNodes();
+            page.InitSkeleton();
+            page.FixAllMaterialsInPlace();
+            page.DisableTexturelessRenderers();
+            return page;
+        }
+
+        // prefab 自带的 Background 节点（cgbg 四边形）由 Stage 用精灵另画（cover 铺满、不随镜头），
+        // 这里禁用原节点，避免游戏 shader 回退后的材质参与取景/统计。
+        // Censors（马赛克遮罩）同理：贴图由游戏运行时按 CgMosaicFlag 指派、包内没有，
+        // 游戏默认关马赛克 → 与游戏语义一致地禁用（开着会渲染成品红块）。
+        void DisableNonContentNodes()
+        {
+            // Background：由 Stage 用精灵另画；Censors：马赛克贴图由游戏运行时指派、包内没有，
+            // 游戏默认关马赛克。censor 渲染器可能挂在子节点上，所以按名字模式扫整个层级。
+            foreach (var t in Root.GetComponentsInChildren<Transform>(true))
+            {
+                if (t == null) continue;
+                var n = t.gameObject.name;
+                bool isBg = n == "Background";
+                bool isCensor = n.ToLowerInvariant().Contains("censor") || n.ToLowerInvariant().Contains("mosaic");
+                if (isBg || isCensor)
+                {
+                    t.gameObject.SetActive(false);
+                    LogFn($"[prefab] 禁用节点 {n}");
+                }
+            }
+        }
+
+        // 【关键】mesh 重建（SkeletonRenderer.LateUpdate）会把材质从"源头"重新赋回 renderer：
+        //   图集页（AtlasPage.rendererObject）、SkeletonDataAsset 的 blendModeMaterials（
+        //   Spine/Blend Modes/Skeleton PMA Multiply 等变体）都持有 bundle 内的原始材质对象。
+        // 所以不能用"克隆材质赋回 renderer"（会被下一帧覆盖），必须**就地**改原始对象：
+        //   shader 不支持 → 换 Spine/Skeleton + straight RGBA（与桌面 ab3/post_alpha 同管线）。
+        // 同一对象被图集页/blend 表/renderer 共享，就地改一次全部生效。
+        // 真机 GLES3 上游戏 shader supported → 原样保留（与 APK 探针同分支）。
+        public int FixAllMaterialsInPlace()
+        {
+            var fallback = Shader.Find("Spine/Skeleton");
+            if (fallback == null) { LogFn("[mat] 无 Spine/Skeleton 可用，跳过材质替换"); return 0; }
+            int fixedCount = 0;
+            // 只替换"shader 不支持"的材质 —— bundle 里 Android blob 的游戏 shader / blend 变体；
+            // 工程与编辑器自带的材质都是 supported，不会被动到。
+            foreach (var m in Resources.FindObjectsOfTypeAll<Material>())
+            {
+                if (m == null || m.shader == null || m.shader.isSupported) continue;
+                Texture2D mt = null;
+                try { mt = m.mainTexture as Texture2D; } catch { mt = null; }
+                m.shader = fallback;
+                if (mt != null)
+                {
+                    var tex = Stage.LoadPng(Stage.Data.AlphaPngPath(mt.name));
+                    if (tex != null) { tex.name = mt.name; m.mainTexture = tex; }
+                    else if (mt.format == TextureFormat.ETC_RGB4 || mt.format == TextureFormat.ETC2_RGBA8)
+                        LogFn($"[mat] {m.name} 无 straight PNG {mt.name}（保留 {mt.format}）");
+                }
+                if (m.IsKeywordEnabled("SPINE_ALPHA_TEXTURE")) m.DisableKeyword("SPINE_ALPHA_TEXTURE");
+                if (m.IsKeywordEnabled("_ALPHATEXTURE_ON")) m.DisableKeyword("_ALPHATEXTURE_ON");
+                fixedCount++;
+            }
+            LogFn($"[mat] 就地替换不支持 shader 的材质 x{fixedCount}（图集页/blend 变体/renderer 共享同对象）");
+            return fixedCount;
+        }
+
+        // 兜底：材质回退后仍然没有任何贴图的 renderer（马赛克占位四边形等）一律关掉 ——
+        // 正常 spine mesh / 背景四边形都有贴图；无贴图的就是"运行时才指派贴图"的节点。
+        void DisableTexturelessRenderers()
+        {
+            foreach (var r in Root.GetComponentsInChildren<Renderer>(true))
+            {
+                if (r == null || !r.enabled) continue;
+                var ms = r.sharedMaterials;
+                bool allTexless = ms != null && ms.Length > 0;
+                foreach (var m in ms)
+                {
+                    if (m == null) continue;
+                    if (m.HasProperty("_MainTex") && m.mainTexture != null) { allTexless = false; break; }
+                }
+                if (allTexless)
+                {
+                    r.enabled = false;
+                    LogFn($"[prefab] 禁用无贴图 renderer [{r.gameObject.name}]（运行时贴图节点，如马赛克遮罩）");
+                }
+            }
+        }
+
+        void InitSkeleton()
+        {
+            foreach (var c in Root.GetComponentsInChildren<Component>(true))
+            {
+                if (c is SkeletonAnimation sa)
+                {
+                    SAnim = sa;
+                    break;
+                }
+            }
+            if (SAnim == null) throw new InvalidOperationException($"prefab {Meta.key} 里没有 SkeletonAnimation");
+            if (!SAnim.valid) SAnim.Initialize(true);
+            SAnim.LateUpdate();
+
+            if (State != null)
+            {
+                State.Event += OnSpineEvent;
+                State.Start += OnSpineStateEvent;
+                State.End += OnSpineStateEvent;
+            }
+
+            // 初始皮肤 → setup pose → 初始动画（与 web showPage 一致）
+            var skin = Meta.initialSkin;
+            if (!string.IsNullOrEmpty(skin) && Skeleton.Data.FindSkin(skin) != null)
+                Skeleton.SetSkin(skin);
+            Skeleton.SetSlotsToSetupPose();
+            Skeleton.UpdateWorldTransform();
+
+            var anim = Meta.initialAnimation;
+            if (!string.IsNullOrEmpty(anim) && Skeleton.Data.FindAnimation(anim) != null)
+                State.SetAnimation(0, anim, true);
+
+            BuildSlotIdxList();
+        }
+
+        void OnSpineEvent(Spine.TrackEntry entry, Spine.Event e)
+        {
+            var p = e.Data?.AudioPath;
+            if (!string.IsNullOrEmpty(p))
+            {
+                string baseName = p;
+                int i = baseName.Replace('\\', '/').LastIndexOf('/');
+                if (i >= 0) baseName = baseName.Substring(i + 1);
+                int dot = baseName.LastIndexOf('.');
+                if (dot > 0) baseName = baseName.Substring(0, dot);
+                SpineAudioEvent?.Invoke(e.Data.Name, baseName, e.Data.Volume > 0 ? e.Data.Volume : 0.8f);
+            }
+        }
+
+        void OnSpineStateEvent(Spine.TrackEntry entry) { /* 预留（探针） */ }
+
+        // CreateSpineCG（0x028668a8）：Slot_01..M 建编号表，随后 SetSlot(n,false,true) 逐个硬关
+        public void BuildSlotIdxList()
+        {
+            slotIdxList.Clear();
+            var names = new List<string>();
+            for (int i = 0; i < Skeleton.Slots.Count; i++)
+            {
+                var n = Skeleton.Slots.Items[i].Data.Name;
+                if (n.StartsWith("Slot_")) names.Add(n);
+            }
+            LogFn($"[slots] sda={(SAnim.skeletonDataAsset ? SAnim.skeletonDataAsset.name : "NULL")} "
+                + $"totalSlots={Skeleton.Slots.Count} Slot_*=[{string.Join(",", names)}]");
+            for (int n = 1; n <= 999; n++)
+            {
+                string name = $"Slot_{n:D2}";
+                int idx = Skeleton.FindSlotIndex(name);
+                if (idx < 0) { LogFn($"[slots] {name} 不存在，编号表到此为止（共 {slotIdxList.Count} 项）"); break; }
+                slotIdxList.Add(idx);
+            }
+            for (int n = 1; n <= slotIdxList.Count; n++)
+                SetSlotVisible(n, false, true, quiet: true);
+            LogFn($"[slots] 装载期已按 dump 硬关 {slotIdxList.Count} 个 Slot_nn");
+        }
+
+        public void Destroy()
+        {
+            if (State != null) { State.Event -= OnSpineEvent; }
+            if (Root != null) UnityEngine.Object.Destroy(Root);
+            Root = null; SAnim = null; customSkin = null;
+        }
+
+        // ------------------------------------------------------------ 取景辅助
+
+        // 页面 setup pose 的世界 AABB（contain 取景用；等价 web 的 skeletonPixiBounds）
+        public Bounds? ComputeWorldBounds()
+        {
+            if (SAnim == null) return null;
+            var rs = Root.GetComponentsInChildren<Renderer>(false);
+            Bounds b = default;
+            bool has = false;
+            foreach (var r in rs)
+            {
+                if (r == null) continue;
+                if (!has) { b = r.bounds; has = true; }
+                else b.Encapsulate(r.bounds);
+            }
+            if (!has)
+            {
+                // 兜底：manifest 里的 spine 像素 bounds × 页面单位（0.01 × nodeScale）
+                if (Meta.bounds != null)
+                {
+                    float u = 0.01f * Meta.nodeScale;
+                    float cx = (Meta.bounds[0] + Meta.bounds[2]) / 2f * u;
+                    float cy = (Meta.bounds[1] + Meta.bounds[3]) / 2f * u;
+                    float w = (Meta.bounds[2] - Meta.bounds[0]) * u, h = (Meta.bounds[3] - Meta.bounds[1]) * u;
+                    return new Bounds(new Vector3(cx, cy, 0), new Vector3(w, h, 1));
+                }
+                return null;
+            }
+            return b;
+        }
+
+        // ------------------------------------------------------------ op23 Act
+
+        string ActName(int n)
+        {
+            foreach (var x in new[] { $"Act_{n:D2}", $"Act_{n}", $"Act_0{n}" })
+                if (Skeleton.Data.FindAnimation(x) != null) return x;
+            return null;
+        }
+
+        // op23 = CgAni：[ani, timeScale%, isLoop, idleID, spendMs, ease, mixDuration, idleMix]
+        // argc <= 3 时游戏整个 op 不执行（DoCgSetAni @0x216b768 的 cmp #2; b.ls）。
+        public void PlayAct(int[] a)
+        {
+            if (a.Length <= 3) { LogFn("[act] op23 argc<=3，游戏里不执行"); return; }
+            int ani = a[0];
+            float ts = a[1] * 0.01f;                     // 真值无 <=0 兜底：0 时动画静止
+            bool loop = a.Length > 2 ? a[2] == 1 : true;
+            int idle = a.Length > 3 ? a[3] : 0;
+            int spendMs = a.Length > 4 ? a[4] : 0;
+            int ease = a.Length > 5 ? a[5] : 1;
+            float mixDur = a.Length > 6 ? a[6] : -1;
+            float idleMix = a.Length > 7 ? a[7] : -1;
+
+            if (ani == 0)
+            {
+                if (idle != 0) PlayIdleNow(idle, idleMix);
+                else LogFn("[act] op23 ani=0 且无 idle，忽略");
+                return;
+            }
+            string name = ActName(ani);
+            if (name == null) { LogFn($"[act] missing Act_{ani}"); return; }
+            var entry = State.SetAnimation(0, name, loop);
+            if (entry != null)
+            {
+                if (mixDur >= 0) entry.MixDuration = mixDur;
+                if (spendMs > 0)
+                {
+                    tsEntry = entry;                 // 倍速补间由 Runner.updateTsTween 每帧推进
+                    TsTweenFrom = entry.TimeScale;
+                    TsTweenTo = ts;
+                    TsTweenT0 = CgCameraFx.ClockMs;
+                    TsTweenDur = spendMs;
+                    TsTweenEase = ease;
+                    LogFn($"[act] {name} ts {TsTweenFrom}→{ts} / {spendMs}ms ease={ease}");
+                }
+                else
+                {
+                    entry.TimeScale = ts;
+                    tsEntry = null;
+                    LogFn($"[act] {name} ts={ts} loop={loop}");
+                }
+            }
+            if (!loop && idle != 0)
+            {
+                string iname = ActName(idle);
+                if (iname != null)
+                {
+                    var ie = State.AddAnimation(0, iname, true, 0);
+                    if (ie != null && idleMix >= 0) ie.MixDuration = idleMix;
+                    LogFn($"[act] 排队待机 {iname} mix={idleMix}");
+                }
+                else LogFn($"[act] missing idle Act_{idle}");
+            }
+        }
+
+        // op23 的 timeScale 补间状态（GSpineCGObj.PlayAni 里是 DOTweentUtil.TweenTimeScale）
+        public float TsTweenFrom, TsTweenTo; public double TsTweenT0, TsTweenDur; public int TsTweenEase;
+
+        public void PlayIdleNow(int idle, float idleMix)
+        {
+            string name = ActName(idle);
+            if (name == null) { LogFn($"[act] missing idle Act_{idle}"); return; }
+            var e = State.SetAnimation(0, name, true);
+            if (e != null && idleMix >= 0) e.MixDuration = idleMix;
+            tsEntry = null;
+            LogFn($"[act] idle {name}");
+        }
+
+        public void UpdateTsTween(double now)
+        {
+            if (tsEntry == null) return;
+            float t = Mathf.Min(1f, (float)((now - TsTweenT0) / Math.Max(1, TsTweenDur)));
+            float e = CgEase.At(TsTweenEase, t);
+            tsEntry.TimeScale = TsTweenFrom + (TsTweenTo - TsTweenFrom) * e;
+            if (t >= 1) tsEntry = null;
+        }
+
+        // ------------------------------------------------------------ op24 换肤
+
+        // GSpineCGObj.SetSkin（0x028648d4）：SetSkin + SetSlotAttachmentsToSetupPose + AnimationState.Apply
+        // 只装附件不动 color/alpha —— 恢复路（SetSlotsToSetupPose）只有装载 / op64 应用时走。
+        public void SetSkin(int face)
+        {
+            string name = face > 0 ? $"Face_{face:D2}" : "default";
+            if (Skeleton.Data.FindSkin(name) == null) { LogFn($"[skin] missing {name}"); return; }
+            Skeleton.SetSkin(name);
+            for (int i = 0; i < Skeleton.Slots.Count; i++) SetSetupAttachment(i);
+            State.Apply(Skeleton);
+            hardHidden.Clear();
+            LogFn($"[skin] {name}（只装附件，alpha 保持不变）");
+        }
+
+        // 等价 spine-unity 的 Slot.SetToSetupAttachment()：只动 attachment 不动 color/alpha
+        public void SetSetupAttachment(int slotIndex)
+        {
+            var slot = Skeleton.Slots.Items[slotIndex];
+            var attName = slot.Data.AttachmentName;
+            slot.Attachment = string.IsNullOrEmpty(attName) ? null : Skeleton.GetAttachment(slotIndex, attName);
+        }
+
+        // ------------------------------------------------------------ op25 显隐
+
+        // GSpineCGObj.SetSlot（0x2864c70）：arg0 是 Slot_nn 编号而非槽位下标
+        public void SetSlotVisible(int slotArg, bool visible, bool close, bool quiet = false)
+        {
+            if (slotArg <= 0) return;
+            int k = slotArg - 1;
+            if (k < 0 || k >= slotIdxList.Count)
+            {
+                if (!quiet) LogFn($"[op25] Slot_{slotArg:D2} 不在本页编号表（共 {slotIdxList.Count} 项），忽略");
+                return;
+            }
+            int idx = slotIdxList[k];
+            var s = Skeleton.Slots.Items[idx];
+            if (s == null) return;
+            if (visible)
+            {
+                // 真值：if (slot.Attachment == null) slot.SetToSetupAttachment(); —— 与 close 无关
+                if (s.Attachment == null) SetSetupAttachment(idx);
+                s.A = 1;
+                hardHidden.Remove(slotArg);
+            }
+            else
+            {
+                s.A = 0;
+                if (close) { s.Attachment = null; hardHidden.Add(slotArg); }
+                else hardHidden.Remove(slotArg);
+            }
+            if (!quiet)
+                LogFn($"[op25] Slot_{slotArg:D2} -> #{idx + 1} {s.Data.Name} {(visible ? "show" : "hide")}{(close ? "（硬切）" : "（软切）")}");
+        }
+
+        public List<(int idx, string name, float a, string att)> VisibleInfo()
+        {
+            var list = new List<(int, string, float, string)>();
+            for (int i = 0; i < Skeleton.Slots.Count; i++)
+            {
+                var s = Skeleton.Slots.Items[i];
+                if (s.A < 1 || s.Attachment == null)
+                    list.Add((i + 1, s.Data.Name, s.A, s.Attachment?.Name));
+            }
+            return list;
+        }
+
+        // ------------------------------------------------------------ op64/65 组合皮肤
+
+        // op64：CombineSkin(obj, args0) → customSkin.AddSkin(Face_nn)，只叠加不生效
+        public void CombineSkin(int skinId)
+        {
+            string name = $"Face_{skinId:D2}";
+            var skin = Skeleton.Data.FindSkin(name);
+            if (skin == null) { LogFn($"[combine] missing {name}（游戏里同样什么都不做）"); return; }
+            if (customSkin == null) customSkin = new Spine.Skin("custom");
+            customSkin.AddSkin(skin);
+            LogFn($"[combine] + {name}");
+        }
+
+        // op65：ApplyCombinedSkin —— SetSkin(customSkin) + 装 setup 附件 + Apply + 复位硬关 + Clear
+        public void ApplyCombinedSkin()
+        {
+            bool has = customSkin != null && customSkin.Attachments != null && customSkin.Attachments.Count > 0;
+            Skeleton.SetSkin(has ? customSkin : null);       // null → 回落 defaultSkin
+            for (int i = 0; i < Skeleton.Slots.Count; i++) SetSetupAttachment(i);
+            State.Apply(Skeleton);
+            int restored = 0;
+            foreach (var slotNo in hardHidden)
+            {
+                int k = slotNo - 1;
+                if (k < 0 || k >= slotIdxList.Count) continue;
+                var s = Skeleton.Slots.Items[slotIdxList[k]];
+                if (s != null) { s.Attachment = null; restored++; }
+            }
+            if (customSkin != null) customSkin.Clear();
+            LogFn($"[combine] apply {(has ? "（用组合皮肤）" : "（回落 default）")}，硬关复位 {restored} 个");
+        }
+
+        // ------------------------------------------------------------ 探针
+
+        public string CurrentAnimation()
+        {
+            var e = State?.GetCurrent(0);
+            return e?.Animation?.Name;
+        }
+    }
+}

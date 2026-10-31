@@ -1,0 +1,804 @@
+// 剧本执行器：把 web 播放器 main.js 的 execute()/handleLine/handleCg/特效调度
+// 一比一搬到 C#。所有 op 语义、阻塞规则、显隐规则、数值常量与 web 端一致
+// （出处见 work/player/docs/cg-playback-logic.md 与 main.js 注释）。
+using System;
+using System.Collections.Generic;
+using System.Text;
+using System.Threading.Tasks;
+using UnityEngine;
+using UnityEngine.UI;
+
+namespace TkfmPlayer
+{
+    public class CgRunner
+    {
+        public CgData data;
+        public CgStage stage;
+        public CgCameraFx camFx;
+        public CgEffects fx;
+        public CgAudioSys audio;
+        public Action<string> LogFn = s => { };
+
+        // ---- 配置（与 web 一致的常量）
+        public const int TextTypeMs = 28;           // Com_TypeWriter 字速（近似值，见 docs §16.4）
+        public const int FfHoldMs = 1000;
+        public const int FfTimeScale = 4;
+        public bool Headless;                       // 无头验收：不等点击、不用音频设备
+        public float SpeedK = 1f;                   // 时钟加速（CLI --speed）
+
+        // ---- 剧本状态
+        public List<int[]> cmds = new List<int[]>();
+        public int pc;
+        public string scriptId;
+        int runToken;
+        public bool running;
+        public bool autoMode;
+        public bool Paused;              // 探针：暂停在两条指令之间
+        public bool awaitingAdvance;
+        public bool fastForward;
+        double nextFfTick;
+        double autoTimerAt = -1;
+        public string EndKind;                      // null / "natural" / "fade-do-stop"
+        public int nowCgId;
+        public bool cgVisible;
+
+        // ---- 对白
+        public string currentLineTextId, currentLineRaw;
+        Typing typing;
+
+        public readonly List<string> debugLog = new List<string>();
+        public readonly Dictionary<int, int> opCounts = new Dictionary<int, int>();
+
+        // ---- 对白 UI
+        Text speakerText, bodyText, hintText, hudText;
+        GameObject dialogPanel;
+
+        public CgRunner(CgData data, CgStage stage, CgCameraFx camFx, CgEffects fx, CgAudioSys audio, Font font)
+        {
+            this.data = data; this.stage = stage; this.camFx = camFx; this.fx = fx; this.audio = audio;
+            fx.SleepMs = Sleep;
+            fx.SleepRawMs = SleepRaw;
+            BuildDialogUi(font);
+        }
+
+        // ================================================================ 时间与等待
+
+        class PendingSleep { public double deadline; public TaskCompletionSource<bool> tcs; }
+        readonly List<PendingSleep> sleeps = new List<PendingSleep>();
+
+        public Task Sleep(double ms)
+        {
+            if (fastForward) ms = Math.Min(60, ms * 0.08);   // 快进：压缩到 8%，上限 60ms
+            return RegisterSleep(ms);
+        }
+
+        public Task SleepRaw(double ms) => RegisterSleep(ms);
+
+        Task RegisterSleep(double ms)
+        {
+            var tcs = new TaskCompletionSource<bool>();
+            sleeps.Add(new PendingSleep { deadline = CgCameraFx.ClockMs + Math.Max(0, ms), tcs = tcs });
+            return tcs.Task;
+        }
+
+        // 每帧推进（Bootstrap.Update / CLI Step 调用）
+        public void Tick(double now)
+        {
+            // 1) 到点的 sleep
+            for (int i = sleeps.Count - 1; i >= 0; i--)
+            {
+                if (now >= sleeps[i].deadline)
+                {
+                    var t = sleeps[i].tcs;
+                    sleeps.RemoveAt(i);
+                    t.TrySetResult(true);
+                }
+            }
+            // 2) 打字机
+            TickTyping(now);
+            // 3) 快进连推（web: setInterval 50ms）
+            if (fastForward && awaitingAdvance && now >= nextFfTick)
+            {
+                nextFfTick = now + 50;
+                Advance();
+            }
+            // 4) 自动模式定时器
+            if (autoMode && awaitingAdvance && autoTimerAt >= 0 && now >= autoTimerAt)
+            {
+                autoTimerAt = -1;
+                Advance();
+            }
+        }
+
+        // ================================================================ 打字机（Com_TypeWriter）
+
+        public class Typing
+        {
+            public string full;
+            public int shown;
+            public bool done;
+            public Text target;
+            public TaskCompletionSource<bool> tcs;
+            public double nextAt;
+
+            public void Finish(bool fill)
+            {
+                if (done) return;
+                done = true;
+                if (fill) { shown = full.Length; if (target != null) target.text = full; }
+                tcs?.TrySetResult(true);
+            }
+        }
+
+        void TickTyping(double now)
+        {
+            if (typing == null || typing.done) return;
+            int guard = 0;
+            while (!typing.done && now >= typing.nextAt && guard++ < 2000)
+            {
+                typing.shown++;
+                typing.nextAt += fastForward ? 1 : TextTypeMs;
+                if (typing.shown >= typing.full.Length)
+                {
+                    typing.target.text = typing.full;
+                    var t = typing; typing = null;
+                    t.Finish(false);
+                    return;
+                }
+            }
+            if (typing != null && !typing.done) typing.target.text = typing.full.Substring(0, typing.shown);
+        }
+
+        Typing TypeText(Text el, string text, double perMs)
+        {
+            var st = new Typing { full = text, target = el, tcs = new TaskCompletionSource<bool>() };
+            if (string.IsNullOrEmpty(text) || perMs <= 0)
+            {
+                st.shown = text?.Length ?? 0;
+                st.done = true;
+                if (el != null) el.text = text ?? "";
+                st.tcs.TrySetResult(true);
+                return st;
+            }
+            typing = st;
+            st.nextAt = CgCameraFx.ClockMs + perMs;
+            return st;
+        }
+
+        // ================================================================ 对白框
+
+        void BuildDialogUi(Font font)
+        {
+            var panelGo = new GameObject("Dialog", typeof(RectTransform));
+            panelGo.layer = CgStage.LayerUi;
+            panelGo.transform.SetParent(stage.UiRoot, false);
+            var prt = (RectTransform)panelGo.transform;
+            prt.anchorMin = new Vector2(0, 0); prt.anchorMax = new Vector2(1, 0);
+            prt.pivot = new Vector2(0.5f, 0);
+            prt.sizeDelta = new Vector2(0, 300);
+            prt.anchoredPosition = new Vector2(0, 0);
+            var img = panelGo.AddComponent<Image>();
+            img.color = new Color(0, 0, 0, 0.55f);
+            img.raycastTarget = false;
+            dialogPanel = panelGo;
+
+            speakerText = NewText("Speaker", font, 30, new Vector2(40, -18), new Vector2(640, 44),
+                new Vector2(0, 1), new Vector2(0, 1), TextAnchor.MiddleLeft);
+            speakerText.transform.SetParent(panelGo.transform, false);
+            bodyText = NewText("Body", font, 34, new Vector2(40, -66), new Vector2(640, 210),
+                new Vector2(0, 1), new Vector2(0, 1), TextAnchor.UpperLeft);
+            bodyText.transform.SetParent(panelGo.transform, false);
+
+            hintText = NewText("Hint", font, 22, new Vector2(360, -60), new Vector2(600, 40),
+                new Vector2(0.5f, 1), new Vector2(0.5f, 1), TextAnchor.MiddleCenter);
+            hintText.text = "点击推进 / 长按快进";
+            hintText.color = new Color(1, 1, 1, 0.35f);
+
+            hudText = NewText("Hud", font, 20, new Vector2(12, -12), new Vector2(690, 200),
+                new Vector2(0, 1), new Vector2(0, 1), TextAnchor.UpperLeft);
+            hudText.supportRichText = false;
+
+            HideDialog();
+        }
+
+        static Text NewText(string name, Font font, int size, Vector2 pos, Vector2 sizeDelta,
+                            Vector2 anchorMin, Vector2 anchorMax, TextAnchor align)
+        {
+            var go = new GameObject(name, typeof(RectTransform));
+            go.layer = CgStage.LayerUi;
+            var rt = (RectTransform)go.transform;
+            rt.anchorMin = anchorMin; rt.anchorMax = anchorMax; rt.pivot = new Vector2(0, 1);
+            rt.anchoredPosition = pos;
+            rt.sizeDelta = sizeDelta;
+            var t = go.AddComponent<Text>();
+            t.font = font;
+            t.fontSize = size;
+            t.alignment = align;
+            t.raycastTarget = false;
+            t.horizontalOverflow = HorizontalWrapMode.Wrap;
+            t.verticalOverflow = VerticalWrapMode.Overflow;
+            return t;
+        }
+
+        public void ShowDialog(string text)
+        {
+            if (bodyText != null) bodyText.text = text ?? "";
+            if (speakerText != null) speakerText.text = "";
+            if (dialogPanel != null) dialogPanel.SetActive(true);
+        }
+
+        public void HideDialog() { if (dialogPanel != null) dialogPanel.SetActive(false); }
+
+        public void ClearTalkText()
+        {
+            if (typing != null && !typing.done) typing.Finish(true);
+            if (speakerText != null) speakerText.text = "";
+            if (bodyText != null) bodyText.text = "";
+        }
+
+        public void SetSpeaker(string s) { if (speakerText != null) speakerText.text = s ?? ""; }
+
+        public void SetHud(string s) { if (hudText != null) hudText.text = s; }
+
+        // ================================================================ 推进门（点击推进）
+
+        TaskCompletionSource<bool> advanceTcs;
+
+        Task WaitForAdvance(double autoMs)
+        {
+            var tcs = new TaskCompletionSource<bool>();
+            advanceTcs = tcs;
+            awaitingAdvance = true;
+            if (hintText != null) hintText.color = new Color(1, 1, 1, 1);
+            if (Headless)
+            {
+                // 无头验收：不等点击（对齐 smoke_all 的"长按快进"跑法）
+                typing?.Finish(true);
+                awaitingAdvance = false;
+                advanceTcs = null;
+                tcs.TrySetResult(true);
+                return tcs.Task;
+            }
+            if (autoMode && autoMs > 0) autoTimerAt = CgCameraFx.ClockMs + autoMs;
+            return tcs.Task;
+        }
+
+        // 第一次点击：还在打字 → 补全（游戏 EndText）；已打完 → 进入下一句
+        public void Advance()
+        {
+            if (typing != null && !typing.done) { typing.Finish(true); return; }
+            if (!awaitingAdvance) return;
+            awaitingAdvance = false;
+            autoTimerAt = -1;
+            if (hintText != null) hintText.color = new Color(1, 1, 1, 0.35f);
+            var t = advanceTcs;
+            advanceTcs = null;
+            t?.TrySetResult(true);
+        }
+
+        public void CancelAdvance()
+        {
+            if (typing != null && !typing.done) typing.Finish(true);
+            autoTimerAt = -1;
+            awaitingAdvance = false;
+            var t = advanceTcs;
+            advanceTcs = null;
+            t?.TrySetResult(true);
+        }
+
+        // ================================================================ 快进 / 自动 / 语言 / 画幅
+
+        public void SetFastForward(bool on)
+        {
+            if (fastForward == on) return;
+            fastForward = on;
+            if (stage.Page != null && stage.Page.SAnim != null)
+                stage.Page.SAnim.timeScale = (on ? FfTimeScale : 1) * SpeedK;
+            LogFn($"[ff] {(on ? "on" : "off")}");
+        }
+
+        public void ToggleAuto()
+        {
+            autoMode = !autoMode;
+            if (autoMode && awaitingAdvance && autoTimerAt < 0) autoTimerAt = CgCameraFx.ClockMs + 1500;
+        }
+
+        public void SetSpeedK(float k)
+        {
+            SpeedK = k;
+            if (stage.Page != null && stage.Page.SAnim != null)
+                stage.Page.SAnim.timeScale = (fastForward ? FfTimeScale : 1) * SpeedK;
+        }
+
+        public void SetLang(string lang)
+        {
+            data.LoadText(lang);
+            if (!string.IsNullOrEmpty(currentLineTextId) && dialogPanel != null && dialogPanel.activeSelf)
+            {
+                typing?.Finish(true);
+                var raw = data.GetText(currentLineTextId) ?? $"〔未收录文本 {currentLineTextId}〕";
+                currentLineRaw = raw;
+                bodyText.text = CgText.StripTags(raw);
+            }
+        }
+
+        public void SetAspect(string key)
+        {
+            if (stage.SetAspect(key)) camFx.ApplyTransform();
+        }
+
+        // ================================================================ 起播 / 清场
+
+        // 剧本里第一条 id != 0 的 op16 指向的 CG —— 仅用于预载（真语义里 op16 只看 args[0]）
+        string FirstCgPage()
+        {
+            foreach (var c in cmds)
+                if (c[1] == 16 && c.Length > 2 && c[2] != 0) return $"cg{c[2]}";
+            return null;
+        }
+
+        public async void StartScript(string sid, bool resetPage = true)
+        {
+            SetFastForward(false);
+            runToken++;
+            int token = runToken;
+            running = false;
+            EndKind = null;
+            CancelAdvance();
+            HideDialog();
+            audio.StopBgmNow();          // 换剧本时停上一条 BGM（游戏是 ChangeAvg 时重设）
+            audio.StopAllLoops();
+            fx.ResetOverlays();
+            opCounts.Clear();
+            debugLog.Clear();
+
+            scriptId = sid;
+            try { cmds = data.LoadScript(sid); }
+            catch (Exception e)
+            {
+                LogFn($"[script] 读取失败 savg{sid}: {e.Message}");
+                EndKind = "load-failed";
+                return;
+            }
+            pc = 0;
+
+            if (resetPage) ClearCg();
+            var first = FirstCgPage();
+            if (first != null && !data.HasPage(first)) LogFn($"[preload] 缺少页面 {first}");
+
+            running = true;
+            try { await Execute(token); }
+            catch (Exception e) { LogFn($"[error] {(e is OperationCanceledException ? "canceled" : e.ToString())}"); running = false; }
+        }
+
+        public void ClearCg()
+        {
+            stage.DetachPage();
+            stage.ClearAvgBg();
+            stage.SetWorldVisible(true);
+            nowCgId = 0;
+            cgVisible = false;
+            camFx.cgCutOn = false;
+            camFx.CamReset();
+            LogFn("[cg] clear");
+        }
+
+        // ================================================================ op 名字表（dump 出的 EAvgEffType）
+
+        public static readonly Dictionary<int, string> OpName = new Dictionary<int, string>
+        {
+            { 0, "None" }, { 1, "Talk" }, { 2, "ShowActor" }, { 3, "Emotion" }, { 4, "CharSpItem" },
+            { 5, "Select" }, { 6, "GoToEvent" }, { 7, "ChangeAvg" }, { 8, "SpecialPic" }, { 9, "ChangeBgPic" },
+            { 10, "ChangeBgm" }, { 11, "PlaySound" }, { 12, "CameraEff" }, { 13, "Movement" }, { 14, "StoryFlag" },
+            { 15, "TimeWait" }, { 16, "ShowCG" }, { 17, "CharPosScale" }, { 18, "PlayCharAni" }, { 19, "SetCharSkin" },
+            { 20, "CgPos" }, { 21, "CgScale" }, { 22, "CgRotate" }, { 23, "CgAni" }, { 24, "CgSkin" },
+            { 25, "CgSpItem" }, { 26, "CgPosScale" }, { 27, "CgFOV" }, { 28, "CgRotateXYZ" }, { 29, "CgSetPosSound" },
+            { 30, "PlayLoopVoice3D" }, { 31, "PlayLoopSound" }, { 32, "CharScale" }, { 33, "BgMask" },
+            { 51, "ParticleEffect" }, { 52, "ParticleScale" }, { 53, "ParticleRotate" }, { 54, "ParticlePlay" },
+            { 55, "ParticleGroupPlay" }, { 56, "CharRotate" }, { 57, "SpecialPicPos" }, { 58, "SpecialPicMovement" },
+            { 59, "SpecialPicRotate" }, { 60, "SpecialPicScale" }, { 61, "BulletScreen" }, { 62, "ParticleSortOrder" },
+            { 63, "ActorColor" }, { 64, "CgSkinCombine" }, { 65, "CgSetCombineSkin" }, { 66, "ActorColorLerp" },
+            { 70, "CgCutShow" }, { 71, "CgCutPost" }, { 72, "CgCutRotate" },
+            { 65534, "CgSettingOver" }, { 65535, "EndAvg" },
+        };
+
+        public static string OpLabel(int op) => OpName.TryGetValue(op, out var n) ? $"op{op}({n})" : $"op{op}";
+
+        // ================================================================ 主循环
+
+        async Task Execute(int token)
+        {
+            while (pc < cmds.Count && token == runToken)
+            {
+                if (Paused) { await WaitUnpause(); if (token != runToken) return; }
+                var c = cmds[pc++];
+                int i = c[0], op = c[1];
+                int[] args = SubArgs(c);
+                opCounts.TryGetValue(op, out int cnt);
+                opCounts[op] = cnt + 1;
+                LogFn($"#{i} {OpLabel(op)} [{Join(args)}]");
+                switch (op)
+                {
+                    case 1: await HandleLine(args, token); break;
+                    case 16: await HandleCg(args, token); break;
+                    case 23: stage.Page?.PlayAct(args); break;
+                    case 24: stage.Page?.SetSkin(args.Length > 0 ? args[0] : 0); break;
+                    case 25:
+                        stage.Page?.SetSlotVisible(args.Length > 0 ? args[0] : 0,
+                            args.Length > 1 && args[1] != 0,
+                            args.Length > 2 && args[2] != 0);
+                        break;
+                    case 64: stage.Page?.CombineSkin(args.Length > 0 ? args[0] : 0); break;
+                    case 65: stage.Page?.ApplyCombinedSkin(); break;
+                    case 70:
+                        camFx.cgCutOn = args.Length > 0 && args[0] == 1;
+                        LogFn($"[cgcut] {(camFx.cgCutOn ? "开" : "关")}第二套相机（mCgCutCamera.enabled={camFx.cgCutOn}，"
+                            + "挂到骨架 transCG；播放器无分格渲染，只切视角状态）");
+                        break;
+                    case 71: OpCgCutPos(args); break;
+                    case 61: AddBullet(args); break;
+                    case 10: audio.PlayBgm(args.Length > 0 ? args[0] : 0); break;
+                    case 11: if (args.Length > 0 && args[0] != 0) audio.PlaySfx($"se{args[0]}", 0.8f); break;
+                    case 30: audio.PlayLoopVoice(args.Length > 0 ? args[0] : 0); break;
+                    case 31: audio.PlayLoopSound(args.Length > 0 ? args[0] : 0); break;
+                    case 29: audio.PlaySeLoop(args.Length > 0 ? (args[0] != 0 ? args[0] : 1) : 1,
+                                               args.Length > 1 ? args[1] : 0,
+                                               args.Length > 2 ? args[2] : 0); break;
+                    case 15:
+                    {
+                        var w = OpWait(args);
+                        if (w > 0) await Sleep(w);
+                        break;
+                    }
+                    case 9: await OpChangeBg(args, token); break;
+                    case 33:
+                    {
+                        double wait = fx.SetBgMask(args);
+                        if (wait > 0) await Sleep(wait);   // 真值末尾 GoNextWait(args[4])
+                        break;
+                    }
+                    case 65534: await WaitForAdvance(autoMode ? 700 : 0); break;
+                    case 12: await fx.OpScreenEffect(args); break;
+                    case 26: camFx.OpCamera(args, LogFn); break;   // 位置与角度是两条独立 tween，op22 自己执行
+                    case 20: OpCgPos(args); break;
+                    case 21: OpCgScale(args); break;
+                    case 22: OpCgRotate(args); break;
+                    case 27: OpCgFov(args); break;
+                    case 28: OpCgRotateXYZ(args); break;
+                    case 17:
+                        LogFn("[op17] 未实现 [" + Join(args) + "]（字段语义未确认）");
+                        break;
+                    case 65535:
+                        LogFn("[script] fade-do-stop（op65535 = FadeDoStop，游戏里淡出并终止 AVG）");
+                        ShowDialog("— 本段结束 —");
+                        awaitingAdvance = false;
+                        running = false;
+                        EndKind = "fade-do-stop";
+                        return;
+                    default: break;
+                }
+            }
+            if (token == runToken)
+            {
+                LogFn("[script] end");
+                ShowDialog("— 本段剧本结束 —");
+                awaitingAdvance = false;
+                EndKind = "natural";
+            }
+        }
+
+        static int[] SubArgs(int[] c)
+        {
+            var a = new int[c.Length - 2];
+            Array.Copy(c, 2, a, 0, a.Length);
+            return a;
+        }
+
+        static string Join(int[] a) => string.Join(",", a);
+
+        static float Arg(int[] a, int i, float def = 0) => a.Length > i ? a[i] : def;
+
+        // ================================================================ op1 对白
+
+        async Task HandleLine(int[] args, int token)
+        {
+            string textId = args.Length > 2 ? args[2].ToString() : "0";
+            string raw = data.GetText(textId) ?? $"〔未收录文本 {textId}〕";
+            currentLineTextId = textId;
+            currentLineRaw = raw;
+            string text = CgText.StripTags(raw);
+            ShowDialog("");
+            SetSpeaker("");
+            var t = TypeText(bodyText, text, Headless ? 0 : TextTypeMs);
+
+            // args[3] = 语音标志（全量 116551 条为 0、27134 条为 1）；少数为 7 位 id
+            bool voiced = args.Length > 3 ? args[3] != 0 : true;
+            float voiceDur = 0;
+            if (voiced)
+            {
+                string voiceName = null;
+                if (data.ResolveAudio($"se{textId}") != null) voiceName = $"se{textId}";
+                else if (args.Length > 3 && args[3] > 1 && data.ResolveAudio($"se{args[3]}") != null) voiceName = $"se{args[3]}";
+                if (voiceName != null) voiceDur = audio.PlayVoice(voiceName);
+            }
+            // auto 的等待：max(1400, 语音时长+300)；语音时长用 manifest 实测值（headless 也一致）
+            var autoMs = Math.Max(1400, (voiceDur > 0 ? voiceDur : 2.0) * 1000 + 300);
+            await t.tcs.Task;                    // 打完再开始等点击（auto 计时也从这里起）
+            if (token != runToken) return;
+            await WaitForAdvance(autoMs);
+            if (token != runToken) return;
+        }
+
+        // ================================================================ op16 CG 装载
+
+        // ShowCGPic @0x216e404：0=清空 / 同 id=切换 / 其它=换页
+        async Task HandleCg(int[] args, int token)
+        {
+            int id = args.Length > 0 ? args[0] : 0;
+            if (id == 0) { HideCg(true); return; }
+            if (id == nowCgId && stage.Page != null)
+            {
+                if (cgVisible) HideCg(false);
+                else { stage.SetWorldVisible(true); cgVisible = true; LogFn($"[cg] 重新显示 cg{id}"); }
+                return;
+            }
+            string key = $"cg{id}";
+            if (!data.HasPage(key)) { LogFn($"[cg] 缺少页面 {key}"); return; }
+            await ShowPage(key, pc);
+            if (token != runToken) return;
+            nowCgId = id;
+            cgVisible = true;
+            stage.SetWorldVisible(true);
+            ApplyCgLoadCamera(args);
+            LogFn($"[cg] show {key}");
+        }
+
+        void HideCg(bool resetId)
+        {
+            stage.SetWorldVisible(false);
+            cgVisible = false;
+            if (resetId) nowCgId = 0;
+            LogFn($"[cg] hide{(resetId ? "（清空）" : "（同 id 切换）")}");
+        }
+
+        // op16 的装载机位：args[1]/100, args[2]/100 → 相机 x/y；args[3]/100 → transCG.z；args[4] → 相机 roll（度）
+        void ApplyCgLoadCamera(int[] args)
+        {
+            float x = Arg(args, 1) / CgCameraFx.DivXY;
+            float y = Arg(args, 2) / CgCameraFx.DivXY;
+            float z = args.Length > 3 ? Arg(args, 3) / CgCameraFx.DivZ : 0;
+            float rot = args.Length > 4 ? Arg(args, 4) : 0;
+            camFx.CamApplyNow(x, y, z, rot);
+            LogFn($"[cg] 装载机位 x={x:F2} y={y:F2} z={camFx.st.z:F2} rot={camFx.st.rot}°");
+        }
+
+        public async Task ShowPage(string key, int fromIndex)
+        {
+            var meta = data.GetPage(key);
+            if (meta == null) throw new InvalidOperationException($"unknown page {key}");
+            stage.DetachPage();
+            var page = CgPage.Create(stage, meta);
+            page.SpineAudioEvent += (ename, audioPath, vol) => { audio.PlaySfx(audioPath, vol); LogFn($"[spine-event] {ename} -> {audioPath}"); };
+            page.LogFn = LogFn;
+            stage.AttachPage(page);
+            if (page.SAnim != null) page.SAnim.timeScale = (fastForward ? FfTimeScale : 1) * SpeedK;
+            var b = stage.pageBounds;
+            LogFn(b != null
+                ? $"[bounds] {key} {b.Value.size.x:F0}x{b.Value.size.y:F0} unit={0.01f * meta.nodeScale:F3}"
+                : $"[bounds] {key} 无法计算包围盒");
+            LogFn($"[page] loaded {key} anims={meta.animations.Count} skins={meta.skins.Count}");
+            LogFn($"[page] show {key} from cmd {fromIndex}");
+            await Task.CompletedTask;
+        }
+
+        TaskCompletionSource<bool> unpauseTcs;
+
+        async Task WaitUnpause()
+        {
+            if (unpauseTcs == null) unpauseTcs = new TaskCompletionSource<bool>();
+            await unpauseTcs.Task;
+        }
+
+        public void SetPaused(bool v)
+        {
+            Paused = v;
+            if (!v) { unpauseTcs?.TrySetResult(true); unpauseTcs = null; }
+        }
+
+        // 探针入口（对齐 web __player.open(scriptId, pageKey)）：先装页，再挂剧本（Paused 时停在第一条前）
+        public async Task ProbeOpen(string scriptId, string pageKey)
+        {
+            await ShowPage(pageKey, 0);
+            if (pageKey.StartsWith("cg") && int.TryParse(pageKey.Substring(2), out var id))
+            {
+                nowCgId = id;
+                cgVisible = true;
+                stage.SetWorldVisible(true);
+            }
+            StartScript(scriptId, resetPage: false);
+        }
+
+        // ================================================================ op9 换背景
+
+        async Task OpChangeBg(int[] args, int token)
+        {
+            int id = args.Length > 0 ? args[0] : 0;
+            int eff = args.Length > 1 ? args[1] : 0;
+            var color = $"#{((uint)(args.Length > 2 ? args[2] : 0) & 0xffffff):x6}";
+            if (eff == 2 || eff == 3)
+            {
+                LogFn($"[bg] 过场 eff={eff} {color} 1500ms");
+                await fx.RunBlindPublic(1500, true, eff == 3, ParseColor(color));
+                if (token != runToken) return;
+            }
+            else if (eff == 1)
+            {
+                LogFn("[bg] 过场 eff=1 Fade(0.0s) —— 瞬时");
+            }
+            bool ok = stage.SetAvgBg(id);
+            if (token != runToken) return;
+            ClearTalkText();
+            LogFn($"[bg] op9 -> {(ok ? $"bg{id:D4}" : "(空)")} (id={id} eff={eff} {color})");
+        }
+
+        internal static Color ParseColor(string hex6)
+        {
+            uint v = Convert.ToUInt32(hex6.TrimStart('#'), 16);
+            return new Color(((v >> 16) & 0xff) / 255f, ((v >> 8) & 0xff) / 255f, (v & 0xff) / 255f, 1f);
+        }
+
+        // ================================================================ 相机 op 包装
+
+        void OpCgPos(int[] a) => camFx.CamPatch(
+            Arg(a, 0) / CgCameraFx.DivXY, Arg(a, 1) / CgCameraFx.DivXY, null, null, null,
+            (int)Arg(a, 2), (int)Arg(a, 3), (int)Arg(a, 4), "op20 CgPos", 5, "pos", LogFn);
+
+        void OpCgScale(int[] a) => camFx.CamPatch(
+            null, null, Arg(a, 0) / CgCameraFx.DivZ, null, null,
+            (int)Arg(a, 1), (int)Arg(a, 2), (int)Arg(a, 3), "op21 CgScale", 5, "push", LogFn);
+
+        void OpCgRotate(int[] a) => camFx.CamPatch(
+            null, null, null, Arg(a, 0) / 100f, null,
+            (int)Arg(a, 1), (int)Arg(a, 2), (int)Arg(a, 3), "op22 CgRotate", 5, "ang", LogFn);
+
+        void OpCgFov(int[] a) => camFx.CamPatch(
+            null, null, null, null, Arg(a, 0, 60),
+            (int)Arg(a, 1), (int)Arg(a, 2), (int)Arg(a, 3), "op27 CgFOV", 4, null, LogFn);
+
+        void OpCgRotateXYZ(int[] a)
+        {
+            float rx = Arg(a, 0) / 100f, ry = Arg(a, 1) / 100f;
+            if (rx != 0 || ry != 0)
+                LogFn($"[cam] op28 忽略 X/Y 旋转 ({rx}°, {ry}°)（需要透视相机 rig 的 X/Y 欧拉；当前只表达 Z 滚转）");
+            camFx.CamPatch(
+                null, null, null, Arg(a, 2) / 100f, null,
+                (int)Arg(a, 3), (int)Arg(a, 4), (int)Arg(a, 5), "op28 CgRotateXYZ", 5, "ang", LogFn);
+        }
+
+        void OpCgCutPos(int[] a)
+        {
+            if (a.Length < 6) { LogFn($"[cgcut] op71 argc={a.Length} < 6，游戏里不执行"); return; }
+            float x = Arg(a, 0) / CgCameraFx.DivXY, y = Arg(a, 1) / CgCameraFx.DivXY, z = Arg(a, 2) / CgCameraFx.DivZ;
+            LogFn($"[cgcut] pos {x:F1},{y:F1},{z:F1} mode={Arg(a, 3)} ease={Arg(a, 4)} {Arg(a, 5)}ms（分格渲染未做，改走主相机）");
+            camFx.CamPatch(x, y, z, null, null, (int)Arg(a, 3), (int)Arg(a, 4), (int)Arg(a, 5), "op71 CgCutPos", 4, null, LogFn);
+        }
+
+        // ================================================================ op61 弹幕
+
+        void AddBullet(int[] args)
+        {
+            int textId = args.Length > 0 ? args[0] : 0;
+            string raw = data.GetText(textId.ToString());
+            if (raw == null) { LogFn($"[bullet] 缺文本 {textId}"); return; }
+            fx.AddBullet(args, CgText.StripTags(raw), data);
+        }
+
+        // op15 的等待（GoNextWait：t<=0 立即；0<t<200 钳到 200）
+        public double OpWait(int[] args)
+        {
+            double ms = args.Length > 0 ? args[0] : 0;
+            if (ms <= 0) return 0;
+            return Math.Max(200, ms);
+        }
+
+        // ================================================================ 日志
+
+        public void Log(string s)
+        {
+            debugLog.Add(s);
+            if (debugLog.Count > 4000) debugLog.RemoveAt(0);
+        }
+
+        // ================================================================ 探针 API（对齐 web __player）
+
+        public object State() => new Dictionary<string, object>
+        {
+            ["page"] = stage.Page?.Meta.key,
+            ["pc"] = pc,
+            ["running"] = running,
+            ["autoMode"] = autoMode,
+            ["awaitingAdvance"] = awaitingAdvance,
+            ["ff"] = fastForward,
+            ["cmds"] = cmds.Count,
+            ["hasSpine"] = stage.Page != null,
+            ["anim"] = stage.Page?.CurrentAnimation(),
+            ["cg"] = new Dictionary<string, object> { ["id"] = nowCgId, ["visible"] = cgVisible },
+            ["cam"] = CamState(),
+            ["endKind"] = EndKind,
+        };
+
+        public Dictionary<string, object> CamState() => new Dictionary<string, object>
+        {
+            ["state"] = new Dictionary<string, object>
+            {
+                ["x"] = camFx.st.x, ["y"] = camFx.st.y, ["z"] = camFx.st.z,
+                ["rot"] = camFx.st.rot, ["fov"] = camFx.st.fov, ["active"] = camFx.active,
+            },
+            ["tween"] = camFx.AnyTween,
+            ["lastFit"] = new Dictionary<string, object>
+            {
+                ["mode"] = camFx.lastFit.mode, ["dist"] = camFx.lastFit.dist,
+                ["halfH"] = camFx.lastFit.halfH, ["mx"] = camFx.lastFit.mx, ["my"] = camFx.lastFit.my,
+                ["th"] = camFx.lastFit.th,
+            },
+        };
+
+        public List<object> VisibleInfo()
+        {
+            var list = new List<object>();
+            var page = stage.Page;
+            if (page == null || page.Skeleton == null) return list;
+            for (int i = 0; i < page.Skeleton.Slots.Count; i++)
+            {
+                var s = page.Skeleton.Slots.Items[i];
+                if (s.A < 1 || s.Attachment == null)
+                    list.Add(new Dictionary<string, object>
+                    {
+                        ["slot"] = i + 1, ["name"] = s.Data.Name,
+                        ["a"] = Math.Round(s.A, 3),
+                        ["att"] = s.Attachment?.Name,
+                    });
+            }
+            return list;
+        }
+
+        public string SlotMap() => stage.Page == null ? "" : string.Join(" ", stage.Page.slotIdxList.ConvertAll(x => x.ToString()));
+
+        // 单条 op 直调（对齐 web __player.exec）：不推进 pc，用于单独验某个 op 的落地
+        public object Exec(int op, int[] args)
+        {
+            switch (op)
+            {
+                case 16: _ = HandleCg(args, runToken); break;
+                case 20: OpCgPos(args); break;
+                case 21: OpCgScale(args); break;
+                case 22: OpCgRotate(args); break;
+                case 26: camFx.OpCamera(args, LogFn); break;
+                case 27: OpCgFov(args); break;
+                case 28: OpCgRotateXYZ(args); break;
+                case 23: stage.Page?.PlayAct(args); break;
+                case 24: stage.Page?.SetSkin(args[0]); break;
+                case 25: stage.Page?.SetSlotVisible(args[0], args[1] != 0, args.Length > 2 && args[2] != 0); break;
+                case 64: stage.Page?.CombineSkin(args[0]); break;
+                case 65: stage.Page?.ApplyCombinedSkin(); break;
+                case 70:
+                    camFx.cgCutOn = args[0] == 1;
+                    break;
+                case 71: OpCgCutPos(args); break;
+                case 61: AddBullet(args); break;
+                case 10: audio.PlayBgm(args[0]); break;
+                case 11: if (args[0] != 0) audio.PlaySfx($"se{args[0]}", 0.8f); break;
+                case 29: audio.PlaySeLoop(args[0] != 0 ? args[0] : 1, args.Length > 1 ? args[1] : 0, args.Length > 2 ? args[2] : 0); break;
+                case 30: audio.PlayLoopVoice(args[0]); break;
+                case 31: audio.PlayLoopSound(args[0]); break;
+                case 17: LogFn("[op17] 未实现（字段语义未确认）[" + Join(args) + "]"); break;
+                case 33: return fx.SetBgMask(args);
+                case 9: return OpChangeBg(args, runToken);
+                case 15: return OpWait(args);
+                case 12: return fx.OpScreenEffect(args);
+                default: return $"unsupported op {op}";
+            }
+            return "ok";
+        }
+    }
+}

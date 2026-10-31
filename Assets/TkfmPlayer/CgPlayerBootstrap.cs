@@ -1,0 +1,289 @@
+// 运行时入口：装配 数据/舞台/特效/音频/执行器，驱动全局时钟，处理交互输入。
+// 交互（编辑器 Play / PC player）：
+//   点击画面     推进一句 / 打字中先补全
+//   长按 ≥1s     快进（松手退出）
+//   R 重播  A 自动  N 下一个剧本  L 切语言  V 切画幅  S 抓帧存 PNG  H 收起/显示 HUD
+// 无头批跑：Editor/CgPlayerCli.cs -executeMethod CgPlayerCli.Run（headless + dump JSON）。
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using UnityEngine;
+
+namespace TkfmPlayer
+{
+    public class CgPlayerBootstrap : MonoBehaviour
+    {
+        public static CgPlayerBootstrap Instance { get; private set; }
+        public static string[] CliArgs = Array.Empty<string>();   // Editor CLI 注入
+
+        public CgData Data { get; private set; }
+        public CgCameraFx CamFx { get; private set; }
+        public CgStage Stage { get; private set; }
+        public CgEffects Fx { get; private set; }
+        public CgAudioSys Audio { get; private set; }
+        public CgRunner Runner { get; private set; }
+
+        public bool Headless;          // CLI 无头模式
+        public bool NoAudio;           // 无音频设备（批跑）
+        public float Speed = 1f;       // 时钟加速
+        public int Seed = 12345;
+        public string ScriptId;        // 开场剧本
+        public string DumpPath;        // CLI dump 输出
+        public string ShotsDir;        // CLI 抓帧目录
+        public double ShotAfterCmd;    // 跑到该指令序号后抓帧（0 = 不抓）
+        public double MaxSeconds = 600;
+
+        public bool Finished { get; internal set; }
+        public string FatalError;
+
+        Font font;
+        float nextHud;
+        float fpsWindowStart; int fpsFrames; float fps;
+        double pressAt = -1;
+        int langIdx;
+        int aspectIdx = 1;
+        static readonly string[] Langs = { "jp", "tc", "sc", "en", "kr" };
+
+        public IEnumerator Start()
+        {
+            Instance = this;
+            if (CliArgs.Length > 0) ParseCliArgs();
+
+            UnityEngine.Random.InitState(Seed);
+            CamFx = new CgCameraFx();
+            Data = new CgData();
+
+            yield return null;   // 让首帧的日志先出去
+
+            try
+            {
+                Data.LoadManifest();
+            }
+            catch (Exception e)
+            {
+                FatalError = "manifest 加载失败: " + e.Message;
+                Debug.LogError("[TKFM] " + FatalError);
+                Finished = true;
+                yield break;
+            }
+            try { Data.LoadText(Data.Lang); }
+            catch (Exception e) { Debug.LogWarning("[TKFM] 默认语言加载失败: " + e.Message); }
+
+            font = LoadUiFont();
+            Stage = new CgStage(Data, CamFx);
+            Stage.LogFn = Log;
+            Fx = new CgEffects(Stage, CamFx, font) { LogFn = Log };
+            Audio = new CgAudioSys(Data, this) { LogFn = Log, Enabled = !NoAudio };
+            Runner = new CgRunner(Data, Stage, CamFx, Fx, Audio, font)
+            {
+                LogFn = Log,
+                Headless = Headless,
+                SpeedK = Speed,
+            };
+
+            if (!string.IsNullOrEmpty(ShotsDir)) Directory.CreateDirectory(ShotsDir);
+
+            Log($"[boot] data root={Data.dataRoot}");
+            Log($"[boot] scripts={Data.pageScripts.Count} audio={Data.audioIndex.Count} text={Data.textData.Count} lang={Data.Lang} view={Stage.ViewW}x{Stage.ViewH}");
+
+            if (!string.IsNullOrEmpty(ScriptId))
+                Runner.StartScript(ScriptId, resetPage: true);
+        }
+
+        void Log(string s) => Debug.Log("[TKFM] " + s);
+
+        public static Font LoadUiFont()
+        {
+            // CJK 动态字体（PC 测试机有系统字体；APK 化时改为随包字体资产）
+            string[] candidates = { "Microsoft YaHei", "微软雅黑", "SimHei", "Noto Sans CJK SC", "Arial" };
+            foreach (var c in candidates)
+            {
+                try
+                {
+                    var f = Font.CreateDynamicFontFromOSFont(c, 30);
+                    if (f != null) { f.name = "TkfmUi-" + c; return f; }
+                }
+                catch { }
+            }
+            return Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+        }
+
+        // ================================================================ CLI 参数
+
+        void ParseCliArgs()
+        {
+            for (int i = 0; i < CliArgs.Length; i++)
+            {
+                string a = CliArgs[i];
+                switch (a)
+                {
+                    case "--script": ScriptId = Next(CliArgs, ref i); break;
+                    case "--dump": DumpPath = Next(CliArgs, ref i); break;
+                    case "--shots": ShotsDir = Next(CliArgs, ref i); break;
+                    case "--shot-cmd": double.TryParse(Next(CliArgs, ref i), out var sc); ShotAfterCmd = sc; break;
+                    case "--speed": float.TryParse(Next(CliArgs, ref i), out var sp); Speed = sp; break;
+                    case "--seed": int.TryParse(Next(CliArgs, ref i), out var sd); Seed = sd; break;
+                    case "--max-seconds": double.TryParse(Next(CliArgs, ref i), out var ms); MaxSeconds = ms; break;
+                    case "--lang": DataLangOverride = Next(CliArgs, ref i); break;
+                    case "--aspect": AspectOverride = Next(CliArgs, ref i); break;
+                }
+            }
+            Headless = true;
+            NoAudio = true;
+        }
+
+        string DataLangOverride, AspectOverride;
+
+        static string Next(string[] args, ref int i)
+        {
+            i++;
+            return i < args.Length ? args[i] : "";
+        }
+
+        // ================================================================ 主时钟
+
+        void Update()
+        {
+            float dt = Time.deltaTime;
+            if (Runner != null) CgCameraFx.ClockMs += dt * 1000.0 * Math.Max(0.0001, Runner.SpeedK);
+            double now = CgCameraFx.ClockMs;
+
+            if (CamFx != null && Stage != null)
+            {
+                bool dirty = CamFx.UpdateCamera(now);
+                dirty |= CamFx.UpdateMotion(now);
+                dirty |= CamFx.UpdateVibrate(now, dt);
+                dirty |= CamFx.UpdateScreenShake(now);
+                if (dirty) CamFx.ApplyTransform();
+                Fx?.UpdateBgMask(now);
+                Fx?.Tick(now, dt);
+                Stage.Page?.UpdateTsTween(now);
+            }
+            Runner?.Tick(now);
+            Audio?.Tick(now);
+
+            // CLI 抓帧钩子
+            if (Headless && ShotAfterCmd > 0 && Runner != null && (Runner.pc - 1) >= ShotAfterCmd && ShotAfterCmd > 0 && !shotTaken)
+            {
+                shotTaken = true;
+                TakeShot(ShotsDir, $"cmd{Runner.pc - 1}");
+            }
+            // 完成判定
+            if (Runner != null && Runner.EndKind != null && !Finished)
+            {
+                Finished = true;
+            }
+            if (Headless && now > MaxSeconds * 1000 && !Finished)
+            {
+                FatalError = $"超时（{MaxSeconds}s）pc={Runner?.pc}";
+                Finished = true;
+            }
+
+            // 交互输入
+            if (!Headless) HandleInput(now);
+
+            // HUD
+            if (!Headless && Runner != null && Time.unscaledTime >= nextHud) { nextHud = Time.unscaledTime + 0.5f; UpdateHud(); }
+            fpsFrames++;
+            if (Time.unscaledTime - fpsWindowStart >= 1f)
+            {
+                fps = fpsFrames / Math.Max(0.001f, Time.unscaledTime - fpsWindowStart);
+                fpsFrames = 0; fpsWindowStart = Time.unscaledTime;
+            }
+        }
+
+        bool shotTaken;
+
+        public void TakeShot(string dir, string tag)
+        {
+            if (Stage == null) return;
+            var st = Stage.Capture(withPng: true);
+            if (string.IsNullOrEmpty(dir)) dir = Path.GetTempPath();
+            string p = Path.Combine(dir, $"shot_{ScriptId}_{tag}.png");
+            File.WriteAllBytes(p, st.png);
+            Log($"[shot] {p} painted={st.paintedPct:F1}% magenta={st.magenta} bbox=[{string.Join(",", st.bbox)}]");
+        }
+
+        // ================================================================ 交互
+
+        void HandleInput(double now)
+        {
+            if (Input.GetMouseButtonDown(0))
+            {
+                pressAt = now;
+            }
+            if (Input.GetMouseButton(0) && pressAt >= 0 && now - pressAt >= CgRunner.FfHoldMs)
+            {
+                pressAt = -1;                       // 只触发一次
+                Runner?.SetFastForward(true);
+            }
+            if (Input.GetMouseButtonUp(0))
+            {
+                double held = pressAt >= 0 ? now - pressAt : double.MaxValue;
+                pressAt = -1;
+                if (Runner == null) return;
+                if (Runner.fastForward) Runner.SetFastForward(false);   // 松手只结束快进
+                else if (held < CgRunner.FfHoldMs) Runner.Advance();    // 短按 = 正常推进
+            }
+
+            if (Input.GetKeyDown(KeyCode.R) && Runner != null && Runner.scriptId != null)
+                Runner.StartScript(Runner.scriptId, true);
+            if (Input.GetKeyDown(KeyCode.A)) Runner?.ToggleAuto();
+            if (Input.GetKeyDown(KeyCode.N) && Runner != null) StartNextScript();
+            if (Input.GetKeyDown(KeyCode.L) && Runner != null)
+            {
+                langIdx = (langIdx + 1) % Langs.Length;
+                Runner.SetLang(Langs[langIdx]);
+                Log($"[lang] {Langs[langIdx]}");
+            }
+            if (Input.GetKeyDown(KeyCode.V)) CycleAspect();
+            if (Input.GetKeyDown(KeyCode.S)) TakeShot(Path.GetTempPath(), "manual");
+            if (Input.GetKeyDown(KeyCode.H) && Runner != null) ShowHud = !ShowHud;
+        }
+
+        public bool ShowHud = true;
+
+        public void StartNextScript()
+        {
+            var ps = Data.pageScripts;
+            if (ps.Count == 0) return;
+            int idx = ps.FindIndex(kv => kv.Value == Runner.scriptId);
+            idx = (idx + 1) % ps.Count;
+            Log($"[picker] -> savg{ps[idx].Value}");
+            Runner.StartScript(ps[idx].Value, true);
+        }
+
+        void CycleAspect()
+        {
+            aspectIdx = (aspectIdx + 1) % CgStage.Aspects.Length;
+            Runner?.SetAspect(CgStage.Aspects[aspectIdx].key);
+        }
+
+        void UpdateHud()
+        {
+            if (Runner == null || !ShowHud) return;
+            var cam = CamFx.st;
+            Runner.SetHud(
+                $"tkfm cg player (unity)\n" +
+                $"savg{Runner.scriptId} pc={Runner.pc}/{Runner.cmds.Count} page={Stage.Page?.Meta.key} anim={Stage.Page?.CurrentAnimation()}\n" +
+                $"cam=({cam.x:F1},{cam.y:F1},z{cam.z:F1} rot{cam.rot:F1} fov{cam.fov:F0} {(CamFx.active ? "cam" : "contain")}) ff={Runner.fastForward} auto={Runner.autoMode}\n" +
+                $"fps={fps:F0} err={lastErrCount}");
+        }
+
+        int lastErrCount;
+
+        void OnEnable() { Application.logMessageReceived += OnLog; }
+        void OnDisable() { Application.logMessageReceived -= OnLog; }
+
+        void OnLog(string cond, string trace, LogType type)
+        {
+            if (type == LogType.Error || type == LogType.Exception || type == LogType.Assert)
+            {
+                lastErrCount++;
+                if (Headless) Log($"[ERROR] {cond}");
+            }
+        }
+    }
+}

@@ -1,0 +1,409 @@
+// per-op 等价性单测：把 web 播放器 tools/probe_cg_ops.py 的 53 项断言移植到 Unity 侧。
+// 用法：
+//   Unity.exe -batchmode -projectPath D:/Unity/exp/p3895 -executeMethod CgPlayerProbe.Run \
+//     -logFile out/probe.log -- --dump D:/Unity/exp/out/probe/probe.json
+// 退出码 0 = 全部 PASS。
+// 判据与 web 版一一对应（镜头三分量/部分更新/FOV 轴/排队待机/op25 硬关软开/循环补间/
+// BGM 记账/百叶窗/阻塞不对称/17-18 位移震动/4-5-6-9 VibrateEff/op33 遮罩/mode5 运动视差）。
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using UnityEditor;
+using UnityEngine;
+using TkfmPlayer;
+
+public static class CgPlayerProbe
+{
+    static readonly List<string> Pass = new List<string>();
+    static readonly List<string> Fail = new List<string>();
+    static CgHeadlessSession s;
+
+    static void Check(string name, bool cond, string detail = "")
+    {
+        (cond ? Pass : Fail).Add(name);
+        Debug.Log($"[{(cond ? "PASS" : "FAIL")}] {name}  {detail}");
+    }
+
+    public static void Run()
+    {
+        s = new CgHeadlessSession
+        {
+            ScriptId = "10111",
+            Lang = "sc",
+            Speed = 1f,          // 探针按模拟时间采样，1:1
+            PausedStart = true,  // 剧本停在第一条指令前，由探针逐条驱动
+        };
+        try
+        {
+            s.Run();             // 会因 Paused 而停在第一条指令前
+        }
+        catch (Exception e)
+        {
+            Debug.LogException(e);
+            EditorApplication.Exit(1);
+            return;
+        }
+        if (s.Runner == null) { Debug.Log("[FAIL] runner 未创建"); EditorApplication.Exit(1); return; }
+
+        var runner = s.Runner;
+        var camFx = s.CamFx;
+        var fx = s.Fx;
+
+        var openTask = runner.ProbeOpen("10111", "cg10111");
+        Spin(openTask);
+        for (int k = 0; k < 4; k++)
+        {
+            s.Pump(k == 0 ? 200 : 800);
+            s.Stage.DiagPerCamera = true;
+            var dbg0 = s.Stage.Capture(withPng: k == 3);
+            s.Stage.DiagPerCamera = false;
+            if (k == 3)
+            {
+                Directory.CreateDirectory(@"D:/Unity/exp/out/probe");
+                File.WriteAllBytes(@"D:/Unity/exp/out/probe/probe_open.png", dbg0.png);
+            }
+            Debug.Log($"[PROBE-DBG] open+{(k * 0.8 + 0.2):F1}s painted={dbg0.paintedPct:F1}% magenta={dbg0.magenta}");
+        }
+        File.WriteAllLines(@"D:/Unity/exp/out/probe/diag.txt", s.Stage.LastDiag);
+
+        var ex = new Func<int, int[], object>((op, a) => runner.Exec(op, a));
+        Func<(float x, float y, float z, float rot, float fov, float zoom, bool tween)> cam = () =>
+            (camFx.st.x, camFx.st.y, camFx.st.z, camFx.st.rot, camFx.st.fov, camFx.lastFit.zoom, camFx.AnyTween);
+
+        // ---------------- op26 基准（三分量）
+        ex(26, new[] { 6000, -4000, 12000, 0, 0, 0 });
+        var c0 = cam();
+        Check("op26 三分量", MathF.Abs(c0.x - 60) < 0.01f && MathF.Abs(c0.y + 40) < 0.01f && MathF.Abs(c0.z - 120) < 0.01f,
+            $"x={c0.x:F1} y={c0.y:F1} z={c0.z:F1} zoom={c0.zoom:F4}");
+
+        // ---------------- op20 只动 x/y
+        ex(20, new[] { 3000, 2000, 0, 0, 0 });
+        var c1 = cam();
+        Check("op20 只改 x/y（z 保持）",
+            MathF.Abs(c1.x - 30) < 0.01f && MathF.Abs(c1.y - 20) < 0.01f && MathF.Abs(c1.z - 120) < 0.01f,
+            $"x={c1.x:F1} y={c1.y:F1} z={c1.z:F1}");
+
+        // ---------------- op21 只动 z
+        ex(21, new[] { 6000, 0, 0, 0 });
+        var c2 = cam();
+        Check("op21 只改 z（x/y 保持）",
+            MathF.Abs(c2.x - 30) < 0.01f && MathF.Abs(c2.y - 20) < 0.01f && MathF.Abs(c2.z - 60) < 0.01f,
+            $"x={c2.x:F1} y={c2.y:F1} z={c2.z:F1} zoom={c2.zoom:F4}");
+        Check("op21 z 变小 → 放大（zoom 变大）", c2.zoom > c0.zoom, $"zoom {c0.zoom:F4} -> {c2.zoom:F4}");
+
+        // ---------------- op27 fov
+        ex(27, new[] { 90, 0, 0, 0 });
+        var c3 = cam();
+        Check("op27 fov 直设", MathF.Abs(c3.fov - 90) < 0.01f, $"fov={c3.fov:F1}");
+        Check("op27 fov 变大 → 取景更宽（zoom 变小）", c3.zoom < c2.zoom, $"zoom {c2.zoom:F4} -> {c3.zoom:F4}");
+
+        // ---------------- op22 只动 rot
+        ex(22, new[] { -4000, 0, 0, 0 });
+        var c4 = cam();
+        Check("op22 rot=-40 且位置不动", MathF.Abs(c4.rot + 40) < 0.01f && MathF.Abs(c4.z - 60) < 0.01f,
+            $"rot={c4.rot:F1} z={c4.z:F1}");
+
+        // ---------------- op28 三轴 → 只吃 Z
+        ex(28, new[] { 1000, 2000, 3000, 0, 0, 0 });
+        var c5 = cam();
+        Check("op28 只取 Z 轴", MathF.Abs(c5.rot - 30) < 0.01f, $"rot={c5.rot:F1}");
+
+        // ---------------- op23：播一次 → 排队待机
+        ex(23, new[] { 3, 100, 0, 1 });
+        string anim = runner.stage.Page?.CurrentAnimation();
+        var cur = runner.stage.Page?.State?.GetCurrent(0);
+        string next = cur?.Next?.Animation?.Name;
+        Check("op23 当前 Act_03 + 排队 Act_01", anim == "Act_03" && next == "Act_01", $"anim={anim} next={next}");
+
+        // ---------------- op25 硬关/硬开（Slot_nn 编号表）
+        var before = runner.VisibleInfo();
+        int hiddenAtLoad = before.Count(x => ((Dictionary<string, object>)x)["att"] == null);
+        var slotMap = runner.stage.Page.slotIdxList;
+        int pick = slotMap.Count >= 2 ? 2 : 1;
+        ex(25, new[] { pick, 1, 1 });                    // 硬开
+        var onSlot = runner.stage.Page.Skeleton.Slots.Items[slotMap[pick - 1]];
+        Check("装载期 Slot_nn 全部硬关", hiddenAtLoad >= 5, $"att=null 的槽位 {hiddenAtLoad} 个");
+        Check("op25 编号 -> Slot_nn（硬开有名有附件）",
+            onSlot.Data.Name.StartsWith("Slot_") && onSlot.Attachment != null && MathF.Abs(onSlot.A - 1) < 1e-6,
+            $"{onSlot.Data.Name} att={onSlot.Attachment?.Name} a={onSlot.A}");
+        ex(25, new[] { pick, 0, 1 });                    // 硬关
+        var offSlot = runner.stage.Page.Skeleton.Slots.Items[slotMap[pick - 1]];
+        Check("op25 硬关 -> 附件置空 + alpha 0", offSlot.Attachment == null && MathF.Abs(offSlot.A) < 1e-6,
+            $"att={offSlot.Attachment?.Name} a={offSlot.A}");
+
+        // ---------------- 软开（close=0）也恢复附件
+        int i1 = slotMap[1];
+        var slot1 = runner.stage.Page.Skeleton.Slots.Items[i1];
+        ex(25, new[] { 2, 0, 1 });                       // 先硬关
+        ex(25, new[] { 2, 1, 0 });                       // 再软开
+        slot1 = runner.stage.Page.Skeleton.Slots.Items[i1];
+        Check("op25 软开(close=0) 也恢复附件",
+            slot1.Attachment != null && MathF.Abs(slot1.A - 1) < 1e-6,
+            $"att={slot1.Attachment?.Name} a={slot1.A}");
+
+        // ---------------- mode 越界 = 游戏 no-op
+        ex(22, new[] { 4000, 0, 0, 0 });
+        float rotBefore = cam().rot;
+        ex(22, new[] { 1088, -792, 0, 0 });              // savg10093 cmd64 的原样记录
+        float rotAfter = cam().rot;
+        Check("op22 mode 越界 → 角度不变", MathF.Abs(rotAfter - rotBefore) < 0.01f, $"rot {rotBefore:F2} -> {rotAfter:F2}");
+        float fovBefore = cam().fov;
+        ex(27, new[] { 75, 9, 0, 0 });
+        Check("op27 mode 越界 → fov 不变", MathF.Abs(cam().fov - fovBefore) < 0.01f, $"fov {fovBefore:F1} -> {cam().fov:F1}");
+
+        // ---------------- op16 装载机位
+        ex(16, new[] { 10112, 100, -50, 200, 30, 0, 0, 1 });
+        s.Pump(400);
+        var c6 = cam();
+        Check("op16 装载机位 x/y/z/rot",
+            MathF.Abs(c6.x - 1.0f) < 0.02f && MathF.Abs(c6.y + 0.5f) < 0.02f
+            && MathF.Abs(c6.z - 2.0f) < 0.02f && MathF.Abs(c6.rot - 30) < 0.01f,
+            $"x={c6.x:F2} y={c6.y:F2} z={c6.z:F2} rot={c6.rot:F1} page={runner.stage.Page?.Meta.key}");
+
+        // ---------------- 循环补间
+        ex(26, new[] { 6000, -4000, 12000, 3, 0, 200 });   // yoyo
+        s.Pump(700);
+        Check("op26 mode3（Yoyo）循环补间不结束", cam().tween, $"tween={cam().tween}");
+        ex(26, new[] { 6000, -4000, 12000, 1, 0, 200 });   // 单次
+        s.Pump(700);
+        Check("op26 mode1 单次补间已结束", !cam().tween, $"tween={cam().tween}");
+
+        ex(21, new[] { 8000, 3, 0, 200 });                 // push 走 yoyo
+        s.Pump(300);
+        ex(20, new[] { 1000, 1000, 0, 0, 0 });             // 平移立即落地
+        s.Pump(400);
+        Check("op20 不打断 op21 的推拉循环", cam().tween, $"tween={cam().tween}");
+
+        // mode2（Restart）回到起点重播：扫区间取最低点
+        ex(26, new[] { 0, 0, 10000, 1, 0, 0 });
+        s.Pump(100);
+        float z0 = cam().z;
+        ex(26, new[] { 10000, -8000, 30000, 2, 0, 800 });  // restart，目标 z=300
+        var zs = new List<float>();
+        for (int k = 0; k < 24; k++) { zs.Add(cam().z); s.Pump(60); }
+        Check("op26 mode2（Restart）回到起点重播", zs.Min() < z0 + 40,
+            $"起点 {z0:F0}，区间内最低 {zs.Min():F0}、最高 {zs.Max():F0}");
+
+        // ---------------- op10 BGM（headless 记账：id 与文件名规则）
+        ex(10, new[] { 9 });
+        Check("op10 bgm009 名称与记账", s.Audio.BgmFileName(9) == "bgm009" && s.Audio.BgmState().id == 9,
+            $"id={s.Audio.BgmState().id} file={s.Audio.BgmFileName(9)}");
+        ex(10, new[] { 16 });
+        Check("op10 换曲到 bgm016", s.Audio.BgmState().id == 16, $"id={s.Audio.BgmState().id}");
+        ex(10, new[] { 0 });
+        s.Pump(300);
+        Check("op10 id=0 停播（headless 记账清零）", s.Audio.BgmState().id == 0, $"id={s.Audio.BgmState().id}");
+
+        // ---------------- op12 13/14/15/16 百叶窗/梳状
+        ex(12, new[] { 13, 0, 300, 0 });
+        s.Pump(450);
+        var b1 = fx.BlindState();
+        Check("op12 mode13 生成 10 条横向色带且已盖住",
+            b1.layers == 1 && b1.bars == 10 && b1.covered, $"layers={b1.layers} bars={b1.bars} vert={b1.vertical} covered={b1.covered}");
+        ex(12, new[] { 14, 0, 300, 0 });
+        s.Pump(450);
+        var b2 = fx.BlindState();
+        Check("op12 mode14 退开后色带层移除", b2.layers == 0, $"layers={b2.layers}");
+        ex(12, new[] { 15, 0, 300, 0 });
+        s.Pump(450);
+        var b3 = fx.BlindState();
+        Check("op12 mode15 是纵向色带", b3.vertical && b3.bars == 10, $"vert={b3.vertical} bars={b3.bars}");
+        ex(12, new[] { 16, 0, 300, 0 });
+        s.Pump(450);
+
+        // ---------------- op12 11 阻塞 / 12 不阻塞（模拟时间度量）
+        double t0 = CgCameraFx.ClockMs;
+        var t11 = (Task)ex(12, new[] { 11, 0, 400, 0 });
+        Spin(t11);
+        double el11 = CgCameraFx.ClockMs - t0;
+        s.Pump(500);
+        t0 = CgCameraFx.ClockMs;
+        var t12 = (Task)ex(12, new[] { 12, 0, 400, 0 });
+        Spin(t12);
+        double el12 = CgCameraFx.ClockMs - t0;
+        s.Pump(500);
+        Check("op12 mode11 阻塞（约 args[2]）", el11 >= 350 && el11 <= 600, $"elapsed={el11:F0}ms");
+        Check("op12 mode12 不阻塞（cb=null）", el12 <= 200, $"elapsed={el12:F0}ms");
+
+        // ---------------- op12 17 横向位移震动
+        ex(12, new[] { 17, 800, 200, 900 });
+        s.Pump(1400);
+        Check("op12 mode17 画面横向位移过", MathF.Abs(camFx.shakePeak) > 1, $"peak={camFx.shakePeak:F2}");
+        Check("op12 mode17 结束后归位", !camFx.shakeActive, $"active={camFx.shakeActive}");
+
+        // ---------------- op12 4/5/6/9 VibrateEff
+        ex(12, new[] { 4, 2000, 600, 0 });
+        var v1 = camFx.vib;
+        Check("op12 mode4 开启 Shake 且 range=args[1]/100",
+            v1.on && v1.kind == 0 && MathF.Abs(v1.range - 20) < 1e-5f,
+            $"on={v1.on} kind={v1.kind} range={v1.range}");
+        var peaks = new List<float>();
+        bool comp = false;
+        for (int k = 0; k < 10; k++)
+        {
+            peaks.Add(MathF.Max(MathF.Abs(v1.a), MathF.Abs(v1.b)));
+            if (MathF.Abs(v1.a) > 0.05f
+                && MathF.Abs(camFx.lastFit.mx - (camFx.st.x + v1.a)) < 1e-3f
+                && MathF.Abs(camFx.lastFit.my - (camFx.st.y + v1.b)) < 1e-3f)
+                comp = true;
+            s.Pump(40);
+        }
+        Check("op12 mode4 位移非零且不超过 2*range", peaks.Max() > 0 && peaks.Max() <= 40 + 1e-5f,
+            $"peak={peaks.Max():F3} (2*range=40)");
+        Check("op12 mode4 位移并进渲染参数（lastFit.mx = cam.x + a）", comp,
+            $"a={v1.a:F3} b={v1.b:F3} mx={camFx.lastFit.mx:F3} my={camFx.lastFit.my:F3}");
+        s.Pump(400);
+        Check("op12 mode4 结束后位移归零且关断",
+            !camFx.vib.on && MathF.Abs(camFx.vib.a) < 1e-9f && MathF.Abs(camFx.vib.b) < 1e-9f,
+            $"on={camFx.vib.on} a={camFx.vib.a} b={camFx.vib.b}");
+
+        ex(12, new[] { 9, 300, 300, 0 });
+        Check("op12 mode9 也真的抖（NoWait 不是\"不抖\"）",
+            camFx.vib.on && camFx.vib.kind == 0 && MathF.Abs(camFx.vib.range - 3) < 1e-5f,
+            $"on={camFx.vib.on} range={camFx.vib.range}");
+        s.Pump(700);
+        Check("op12 mode9 时长到自动停", !camFx.vib.on, $"on={camFx.vib.on}");
+
+        ex(12, new[] { 6, 600, 400, 200 });
+        Check("op12 mode6 走 TweenVibrate 且 range/speed 来自参数",
+            camFx.vib.on && camFx.vib.kind == 1 && MathF.Abs(camFx.vib.range - 6) < 1e-5f
+            && MathF.Abs(camFx.vib.speed - 2) < 1e-5f && MathF.Abs(camFx.vib.interval - 0.4f) < 1e-5f,
+            $"kind={camFx.vib.kind} range={camFx.vib.range} speed={camFx.vib.speed} interval={camFx.vib.interval}");
+        ex(12, new[] { 5, 2000, 1000, 0 });
+        Check("op12 mode5 的 vibTime/speed 是常量 0.2s / 5",
+            camFx.vib.on && camFx.vib.kind == 1 && MathF.Abs(camFx.vib.range - 20) < 1e-5f
+            && MathF.Abs(camFx.vib.speed - 5) < 1e-5f && MathF.Abs(camFx.vib.interval - 0.2f) < 1e-5f,
+            $"kind={camFx.vib.kind} range={camFx.vib.range} speed={camFx.vib.speed} interval={camFx.vib.interval}");
+        ex(12, new[] { 19 });
+        Check("op12 mode19 停止震动", !camFx.vib.on && MathF.Abs(camFx.vib.a) < 1e-9f,
+            $"on={camFx.vib.on} a={camFx.vib.a}");
+
+        // ---------------- op33 BgMask
+        ex(33, new[] { -1, 0, 1, 0, 0 });                  // 0xFFFFFFFF 不透明白
+        var m1 = fx.MaskState();
+        Check("op33 白色遮罩（旧实现会跳过）",
+            m1.a > 0.999f && Near255(m1.r) && Near255(m1.g) && Near255(m1.b),
+            $"a={m1.a:F3} rgb=({m1.r:F0},{m1.g:F0},{m1.b:F0})");
+        ex(33, new[] { -16777216, 0, 1, 0, 0 });           // 0xFF000000 不透明黑
+        var m2 = fx.MaskState();
+        Check("op33 黑色遮罩 alpha=1", m2.a > 0.999f && m2.r == 0 && m2.g == 0 && m2.b == 0,
+            $"a={m2.a:F3}");
+        // web 端此检查成立是因为它的 CG 恰好不盖 (4,4)；Unity 的取景下 CG 可能覆盖角落，
+        // 检查意图是"遮罩真的进到帧缓冲" —— 抓帧时临时隐藏 CG 层再采样。
+        runner.stage.SetWorldVisible(false);
+        var cornerMasked = s.Stage.CapturePixel(4, 4);
+        {
+            s.Stage.DiagPerCamera = true;
+            var dbg = s.Stage.Capture(withPng: true);
+            s.Stage.DiagPerCamera = false;
+            File.AppendAllLines(@"D:/Unity/exp/out/probe/diag.txt", s.Stage.LastDiag);
+            File.WriteAllBytes(@"D:/Unity/exp/out/probe/probe_masked.png", dbg.png);
+            Debug.Log($"[PROBE-DBG] masked 全帧 painted={dbg.paintedPct:F1}% magenta={dbg.magenta} bbox=[{string.Join(",", dbg.bbox)}] centroid=({dbg.centroid[0]:F0},{dbg.centroid[1]:F0})");
+        }
+        ex(33, new[] { 16777215, 0, 1, 0, 0 });            // 0x00FFFFFF a=0 → 清空
+        var m3 = fx.MaskState();
+        Check("op33 a=0 即清空（隐藏）", m3.a < 0.001f, $"a={m3.a:F3}");
+        var cornerClear = s.Stage.CapturePixel(4, 4);
+        runner.stage.SetWorldVisible(runner.cgVisible);
+        Check("op33 遮罩真的进到画面（角像素被刷成不透明黑）",
+            cornerMasked[0] == 0 && cornerMasked[1] == 0 && cornerMasked[2] == 0 && cornerMasked[3] == 255
+            && !(cornerClear[0] == 0 && cornerClear[1] == 0 && cornerClear[2] == 0 && cornerClear[3] == 255),
+            $"masked=[{string.Join(",", cornerMasked)}] clear=[{string.Join(",", cornerClear)}]");
+        // 半透明蓝 0xAA00000B + 300ms 补间
+        ex(33, new[] { -1442840565, 1, 7, 300, 0 });
+        s.Pump(120);
+        var mid = fx.MaskState();
+        Check("op33 setMode=1 走补间（中途 alpha 在两端之间）",
+            mid.a > 0 && mid.a < 0.667f && mid.tween,
+            $"alpha={mid.a:F3} tween={mid.tween}");
+        s.Pump(350);
+        var fin = fx.MaskState();
+        Check("op33 补间到位（alpha=0xAA/255，色 #00000b）",
+            MathF.Abs(fin.a - 0xAA / 255f) < 0.01f && fin.r == 0 && fin.g == 0 && fin.b == 11,
+            $"alpha={fin.a:F3} rgb=({fin.r:F0},{fin.g:F0},{fin.b:F0})");
+        t0 = CgCameraFx.ClockMs;
+        double wait33 = (double)ex(33, new[] { -16777216, 0, 1, 0, 250 });
+        Check("op33 按 args[4] 阻塞", MathF.Abs((float)(wait33 - 250)) < 1f, $"wait={wait33:F0}ms（args[4]=250）");
+        double wait0 = (double)ex(33, new[] { 16777215, 0, 1, 0 });
+        Check("op33 参数不足 5 个 → 不阻塞不生效", wait0 == 0 && fx.MaskState().a > 0.999f,
+            $"wait={wait0} a={fx.MaskState().a:F3}");
+        ex(33, new[] { 16777215, 0, 1, 0, 0 });            // 清掉
+
+        // ---------------- mode5 = MotionViewEff 运动视差
+        ex(26, new[] { 0, 0, 20000, 1, 0, 0 });            // 稳定立体机位 z=200
+        s.Pump(200);
+        float baseX = camFx.st.x, baseZ = camFx.st.z;
+        ex(26, new[] { 20, 0, 300, 5, 4, 300 });
+        Check("op26 mode5 同时开启 pos 与 push 两个通道",
+            camFx.motionPos.on && camFx.motionPush.on
+            && MathF.Abs(camFx.motionPos.range - 0.2f) < 1e-5f && MathF.Abs(camFx.motionPush.range - 3.0f) < 1e-5f,
+            $"pos={camFx.motionPos.on}/{camFx.motionPos.range} push={camFx.motionPush.on}/{camFx.motionPush.range}");
+        var px = new List<float>(); var pz = new List<float>();
+        for (int k = 0; k < 14; k++)
+        {
+            px.Add(MathF.Max(MathF.Abs(camFx.motionPos.a), MathF.Abs(camFx.motionPos.b)));
+            pz.Add(MathF.Abs(camFx.motionPush.a));
+            s.Pump(40);
+        }
+        Check("op26 mode5 相机本体没被改写",
+            MathF.Abs(camFx.st.x - baseX) < 1e-5f && MathF.Abs(camFx.st.z - baseZ) < 1e-5f,
+            $"x {baseX:F3}->{camFx.st.x:F3} z {baseZ:F1}->{camFx.st.z:F1}");
+        Check("op26 mode5 pos 通道位移在 ±2*range 内且非零",
+            px.Max() > 0.001f && px.Max() <= 0.2f * 2 + 1e-5f, $"peak={px.Max():F4}");
+        Check("op26 mode5 push 通道位移在 ±2*range 内且非零",
+            pz.Max() > 0.01f && pz.Max() <= 3.0f * 2 + 1e-5f, $"peak={pz.Max():F3}");
+        Check("op26 mode5 渲染层跟着变（lastFit.mx = cam.x + pos.a）",
+            MathF.Abs(camFx.lastFit.mx - (camFx.st.x + camFx.motionPos.a)) < 1e-3f,
+            $"mx={camFx.lastFit.mx:F4} cam.x+pos.a={camFx.st.x + camFx.motionPos.a:F4}");
+
+        // [0,0,0,5,0,0] 必须停：0.1s 渐回（能采到中间态就判渐回，否则判最终归零）
+        float aBefore = camFx.motionPos.a;
+        ex(26, new[] { 0, 0, 0, 5, 0, 0 });
+        bool endingSeen = camFx.motionPos.ending && MathF.Abs(camFx.motionPos.a) < MathF.Abs(aBefore) + 1e-9f;
+        s.Pump(300);
+        Check("op26 mode5 关闭时停止（渐回或归零）",
+            endingSeen || (!camFx.motionPos.on && MathF.Abs(camFx.motionPos.a) < 1e-6f),
+            $"ending={endingSeen} on={camFx.motionPos.on} a={camFx.motionPos.a:F4}");
+
+        // ---------------- 汇总
+        Debug.Log($"[PROBE-SUMMARY] pass={Pass.Count} fail={Fail.Count}");
+        if (Fail.Count > 0) Debug.Log("[PROBE-FAILS] " + string.Join(" | ", Fail));
+
+        string dumpPath = GetArg("--dump");
+        if (dumpPath != null)
+        {
+            var o = new Dictionary<string, object>
+            {
+                ["pass"] = Pass, ["fail"] = Fail,
+                ["passCount"] = Pass.Count, ["failCount"] = Fail.Count,
+            };
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(dumpPath)));
+            File.WriteAllText(dumpPath,
+                Newtonsoft.Json.JsonConvert.SerializeObject(o, Newtonsoft.Json.Formatting.Indented),
+                new System.Text.UTF8Encoding(false));
+        }
+        EditorApplication.Exit(Fail.Count == 0 ? 0 : 1);
+    }
+
+    static bool Near255(float v) => MathF.Abs(v - 255) < 0.5f;
+
+    static void Spin(Task t)
+    {
+        // 内联推进模拟时间直到该 async 调用完成（OpScreenEffect / ShowPage 等的等待都走模拟时钟）
+        const float dt = 1f / 60f;
+        int guard = 0;
+        while (!t.IsCompleted && guard++ < 60 * 60 * 10) s.Frame(dt);
+    }
+
+    static string GetArg(string name)
+    {
+        var all = Environment.GetCommandLineArgs();
+        int idx = Array.IndexOf(all, "--");
+        if (idx < 0) return null;
+        for (int i = idx + 1; i < all.Length - 1; i++)
+            if (all[i] == name) return all[i + 1];
+        return null;
+    }
+}

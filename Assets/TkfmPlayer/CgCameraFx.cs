@@ -1,0 +1,467 @@
+// 相机 rig + 补间 + 运动视差(mode5) + 震动(op12 4/5/6/9)。
+//
+// 与 web 播放器的差异（有意为之）：
+//   web 在 pixi 2D 里模拟透视（halfH=tan(fov/2)*dist、ySign=-1、世界层 2D 变换）；
+//   Unity 直接用真相机：CgCamera 透视 + localPosition=(x,y,-100) + eulerZ=rot + fieldOfView，
+//   transCG（WorldRoot）只吃 push z —— 这正是 il2cpp 反汇编里 DoCgSetPos/Scale/Rotate 的落点，
+//   不再需要 pageUnit 换算（prefab 已把 skeleton scale × node scale 烤进世界单位）。
+//   y 不取反（Unity 与游戏同为 y-up）；旋转符号与游戏一致：camera euler z = +rot。
+using System;
+using UnityEngine;
+
+namespace TkfmPlayer
+{
+    public class CgCameraFx
+    {
+        // ---- 依赖（Stage 注入）
+        public Camera cam;               // CgCamera（透视）
+        public Transform camT => cam.transform;
+        public Transform worldRoot;      // transCG：push z 的落点
+        public Func<Bounds?> boundsProvider;   // contain 取景用（页面 setup pose 的世界 AABB）
+        public float viewAspect = 720f / 1600f;
+        public Action<float, float> screenShake;   // op12 17/18 的画面位移（px，UiCamera 平移）
+
+        // ---- 常量（web CAM）
+        public const int DivXY = 100, DivZ = 100, ZOffset = 100;
+        public const float FovDefault = 60f, FovMin = 1f, FovMax = 179f;
+
+        // ---- 状态
+        public Vec st;                  // x,y（世界单位，/100）、z（push，/100，>=1）、rot（度，/100）、fov（度）
+        public bool active;              // false = contain 取景（还没收到带 z 的镜头指令）
+        public bool enabled = true;      // 镜头开关（调试）
+        public bool cgCutOn;             // op70 状态（日志用）
+
+        // 四条独立补间（对应 UI_Avg 的 mCgTweenPos/Scale/Rotate/FOV，各 Kill 各的）
+        public CgTween twPan, twPush, twRot, twFov;
+        Vec twPanTo, twPushTo, twRotTo, twFovTo;
+        public bool AnyTween => twPan != null || twPush != null || twRot != null || twFov != null;
+        public void KillTweens() { twPan = twPush = twRot = twFov = null; }
+
+        static float ClampZ(float z) => Math.Max(1f, z);
+        static float ClampFov(float v) => Math.Min(FovMax, Math.Max(FovMin, v));
+
+        // ------------------------------------------------------------ 立即落地
+
+        public void CamSetPan(float x, float y) { st.x = x; st.y = y; twPan = null; active = true; ApplyTransform(); }
+        public void CamSetPush(float z) { st.z = ClampZ(z); twPush = null; active = true; ApplyTransform(); }
+        public void CamSetRot(float rot) { st.rot = rot; twRot = null; ApplyTransform(); }
+        public void CamSetFov(float fov) { st.fov = ClampFov(fov); twFov = null; ApplyTransform(); }
+
+        public void CamApplyNow(float x, float y, float z, float rot, float fov = float.NaN)
+        {
+            st.x = x; st.y = y; st.z = ClampZ(z); st.rot = rot;
+            if (!float.IsNaN(fov)) st.fov = ClampFov(fov);
+            active = true;
+            KillTweens();
+            ApplyTransform();
+        }
+
+        public void CamReset()
+        {
+            active = false;
+            KillTweens();
+            StopAllMotion();
+            StopVibrate(null);
+            st.fov = FovDefault;
+            ApplyTransform();
+        }
+
+        // ------------------------------------------------------------ op 落点
+
+        static bool ModeInRange(float mode, int max = 5) => !float.IsNaN(mode) && !float.IsInfinity(mode) && mode >= 0 && mode <= max;
+        static bool IsResetPos(float x, float y, float z) => x == 0 && y == 0 && z == 0;
+        public const int EffectMode = 5;
+
+        // op26 = CGPosScale：[x, y, z, mode, ease, ms] —— pan(x,y) 与 push(z) 两条独立 tween
+        public void OpCamera(int[] a, Action<string> log)
+        {
+            float rx = Arg(a, 0), ry = Arg(a, 1), rz = Arg(a, 2);
+            float x = rx / DivXY, y = ry / DivXY, z = ClampZ(rz / DivZ);
+            int mode = a.Length > 3 ? a[3] : 0;
+            int ease = a.Length > 4 ? a[4] : 0;
+            int ms = a.Length > 5 ? a[5] : 0;
+            if (!ModeInRange(mode, 5)) { log($"[cam] op26 mode={mode} 越界（游戏 cmp #5; b.hi → no-op）"); return; }
+            if (mode == EffectMode)
+            {
+                SetMotionPos(x, ms / 1000f, ease);
+                SetMotionPush(rz / DivZ, ms / 1000f, ease);   // 不 clamp：全零要原样进去才能判"停"
+                return;
+            }
+            if (IsResetPos(rx, ry, rz)) { CamReset(); log("[cam] reset"); return; }
+            if (!active || mode == 0 || ms <= 0)
+            {
+                CamSetPan(x, y); CamSetPush(z);
+                log($"[cam] op26 立即 ({x:F1},{y:F1},{z:F1})");
+                return;
+            }
+            int loop = CgLoop.OfMode(mode);
+            StartTween(ref twPan, ref twPanTo, Vec.Of(x: st.x, y: st.y), Vec.Of(x: x, y: y), ms, ease, loop);
+            StartTween(ref twPush, ref twPushTo, Vec.Of(z: st.z), Vec.Of(z: z), ms, ease, loop);
+            log($"[cam] op26 补间 ({x:F1},{y:F1},{z:F1}) {ms}ms ease={ease} loop={loop}");
+        }
+
+        // 部分字段更新：op20 只 x/y、op21 只 z、op22/28 只 rot、op27 只 fov
+        public void CamPatch(float? px, float? py, float? pz, float? prot, float? pfov,
+                             int mode, int ease, int ms, string label, int maxMode = 5, string motionKind = null,
+                             Action<string> log = null)
+        {
+            if (!ModeInRange(mode, maxMode)) { log?.Invoke($"[cam] {label} mode={mode} 越界（游戏 cmp #{maxMode}; b.hi → no-op）"); return; }
+            if (mode == EffectMode)
+            {
+                if (motionKind == "pos") SetMotionPos(px ?? 0, ms / 1000f, ease);
+                else if (motionKind == "push") SetMotionPush(pz ?? 0, ms / 1000f, ease);
+                else if (motionKind == "ang") SetMotionAng(prot ?? 0, ms / 1000f, ease);
+                else log?.Invoke($"[cam] {label} mode=5 但未声明 motion 通道");
+                return;
+            }
+            bool hasZ = pz.HasValue;
+            if (!active && !hasZ)
+            {
+                if (prot.HasValue) st.rot = prot.Value;
+                if (pfov.HasValue) st.fov = ClampFov(pfov.Value);
+                log?.Invoke($"[cam] {label} 记录 rot={st.rot:F2} fov={st.fov:F1}（等待 z）");
+                return;
+            }
+            bool instant = !active || mode == 0 || ms <= 0;
+            int loop = CgLoop.OfMode(mode);
+            if (px.HasValue || py.HasValue)
+            {
+                float x = px ?? st.x, y = py ?? st.y;
+                if (instant) CamSetPan(x, y);
+                else { StartTween(ref twPan, ref twPanTo, Vec.Of(x: st.x, y: st.y), Vec.Of(x: x, y: y), ms, ease, loop); }
+            }
+            if (hasZ)
+            {
+                float z = ClampZ(pz.Value);
+                if (instant) CamSetPush(z);
+                else StartTween(ref twPush, ref twPushTo, Vec.Of(z: st.z), Vec.Of(z: z), ms, ease, loop);
+            }
+            if (prot.HasValue)
+            {
+                if (instant) CamSetRot(prot.Value);
+                else StartTween(ref twRot, ref twRotTo, Vec.Of(rot: st.rot), Vec.Of(rot: prot.Value), ms, ease, loop);
+            }
+            if (pfov.HasValue)
+            {
+                float fov = ClampFov(pfov.Value);
+                if (instant) CamSetFov(fov);
+                else StartTween(ref twFov, ref twFovTo, Vec.Of(fov: st.fov), Vec.Of(fov: fov), ms, ease, loop);
+            }
+            active = true;
+            ApplyTransform();
+        }
+
+        static void StartTween(ref CgTween slot, ref Vec toSlot, Vec from, Vec to, int ms, int ease, int loop)
+        {
+            slot = new CgTween { t0 = ClockMs, dur = Math.Max(0, ms), ease = ease, loop = loop, from = from, to = to };
+            toSlot = to;
+        }
+
+        // 全局实时钟（毫秒）——由 Bootstrap.Update / Editor Step 驱动，headless 下可加速
+        public static double ClockMs;
+
+        // ------------------------------------------------------------ 每帧推进
+
+        public bool UpdateCamera(double now)
+        {
+            if (!AnyTween) return false;
+            bool dirty = false;
+            if (twPan != null)
+            {
+                var s = twPan.At(now);
+                st.x = twPan.from.x + (twPanTo.x - twPan.from.x) * s.k;
+                st.y = twPan.from.y + (twPanTo.y - twPan.from.y) * s.k;
+                if (s.done) twPan = null;
+                dirty = true;
+            }
+            if (twPush != null)
+            {
+                var s = twPush.At(now);
+                st.z = ClampZ(twPush.from.z + (twPushTo.z - twPush.from.z) * s.k);
+                if (s.done) twPush = null;
+                dirty = true;
+            }
+            if (twRot != null)
+            {
+                var s = twRot.At(now);
+                st.rot = twRot.from.rot + (twRotTo.rot - twRot.from.rot) * s.k;
+                if (s.done) twRot = null;
+                dirty = true;
+            }
+            if (twFov != null)
+            {
+                var s = twFov.At(now);
+                st.fov = ClampFov(twFov.from.fov + (twFovTo.fov - twFov.from.fov) * s.k);
+                if (s.done) twFov = null;
+                dirty = true;
+            }
+            if (dirty) ApplyTransform();
+            return dirty;
+        }
+
+        // ------------------------------------------------------------ 落地到 Unity 变换
+
+        public (string mode, float dist, float halfH, float mx, float my, float th, float zoom) lastFit;
+
+        public void ApplyTransform()
+        {
+            if (cam == null || worldRoot == null) return;
+            if (!enabled || !active)
+            {
+                // 未收到 op26 之前：整页适配（contain，0.98 边距）—— 对应 web 的 contain 分支
+                Bounds? bb = boundsProvider?.Invoke();
+                if (bb == null) return;
+                var b = bb.Value;
+                float tanHalf = MathF.Tan((st.fov / 2f) * MathF.PI / 180f);
+                if (tanHalf <= 0.0001f) return;
+                float aspect = viewAspect;                       // 半宽 = 半高 × 画幅比
+                float halfHNeed = b.extents.y / 0.98f;
+                float halfWNeed = b.extents.x / 0.98f;
+                float dist = Math.Max(halfHNeed / tanHalf, halfWNeed / (tanHalf * aspect));
+                // 注意：contain 模式不停止 motion/vibrate —— 它们的值照常推进，只是不被应用（与 web 一致）
+                camT.SetPositionAndRotation(new Vector3(b.center.x, b.center.y, -dist), Quaternion.identity);
+                worldRoot.localPosition = new Vector3(0, 0, 0);
+                cam.fieldOfView = st.fov;
+                screenShake?.Invoke(0, 0);
+                float zoomC = 1f / (2f * tanHalf * dist);   // 世界单位→屏幕的相对缩放（越大越放大）
+                lastFit = ("contain", dist, b.extents.y / 0.98f, b.center.x, b.center.y, 0, zoomC);
+                return;
+            }
+            float mx = st.x + motionPos.a + vib.a;
+            float my = st.y + motionPos.b + vib.b;              // Unity y-up，与游戏一致，不取反
+            float rotDeg = st.rot + motionAng.a;
+            float pushZ = st.z + motionPush.a;
+            camT.SetPositionAndRotation(
+                new Vector3(mx, my, -ZOffset),
+                Quaternion.Euler(0, 0, rotDeg));
+            worldRoot.localPosition = new Vector3(0, 0, pushZ);  // transCG.z（推拉）
+            cam.fieldOfView = ClampFov(st.fov);
+            screenShake?.Invoke(0, 0);
+            float dist2 = Math.Max(1, pushZ) + ZOffset;
+            float tanH2 = MathF.Tan(st.fov / 2f * MathF.PI / 180f);
+            lastFit = ("camera", dist2, tanH2 * dist2, mx, my, rotDeg, 1f / (2f * tanH2 * dist2));
+        }
+
+        // ============================================================ MotionViewEff（mode5）
+
+        public class MotionState
+        {
+            public bool on, ending;
+            public float range, interval, tween;
+            public int ease;
+            public float a, b, sa, sb, ta, tb;
+            public double t0, nextT, e0;
+            public float ea, eb;
+            public int last = -1;
+        }
+
+        public const float MotionDefaultRange = 0.2f;    // range<=0 时的常量（0xbe1a38）
+        public const float MotionDefaultInterval = 0.1f;
+        public const float MotionEndMs = 100;            // PositionEnd 的 LocalMove(...,0.1f)
+
+        public MotionState motionPos = new MotionState();
+        public MotionState motionPush = new MotionState();
+        public MotionState motionAng = new MotionState();
+
+        // GetRandomVector3XY 跳转表（轴向 ±2*range、对角 ±range）
+        public static readonly (int dx, int dy)[] MotionDirsXY =
+        {
+            (1,1), (-2,0), (2,0), (1,-1), (0,2), (0,-2), (-1,1), (-1,-1),
+        };
+        // GetRandomVector3Z 的位移系数
+        public static readonly float[] MotionDirsZ = { 1.33f, -2f, 2f, 1f, 1.66f, -1.66f, -1f, -1.33f };
+
+        static int MotionPick(int last)
+        {
+            int i = UnityEngine.Random.Range(0, 8);
+            if (i == last) i = (i + 1) % 8;   // 与上次相同则 +1
+            return i;
+        }
+
+        void EndMotion(MotionState m)
+        {
+            if (!m.on && !m.ending) return;
+            m.on = false; m.ending = true;
+            m.e0 = ClockMs;
+            m.ea = m.a; m.eb = m.b;
+            m.nextT = 0;
+        }
+
+        public void StopAllMotion()
+        {
+            foreach (var m in new[] { motionPos, motionPush, motionAng })
+            {
+                m.on = false; m.ending = false;
+                m.a = m.b = 0; m.nextT = 0; m.last = -1;
+            }
+        }
+
+        void SetMotion(MotionState m, float range, float time, int ease, float? tweenOverride)
+        {
+            if (range <= 0 && time <= 0) { EndMotion(m); return; }
+            if (!m.on && !m.ending)
+            {
+                m.on = true;
+                m.a = m.b = m.sa = m.sb = m.ta = m.tb = 0;
+                m.last = -1;
+                m.nextT = 0;                       // SetPosSwitch 尾部直接 GetNextTargetPos()
+            }
+            m.ending = false;
+            m.on = true;
+            m.range = range > 0 ? range : MotionDefaultRange;
+            m.interval = time > 0 ? time : MotionDefaultInterval;
+            m.tween = tweenOverride.HasValue ? tweenOverride.Value : (time > 0 ? time : 1f);
+            m.ease = ease;
+        }
+
+        public void SetMotionPos(float range, float time, int ease) => SetMotion(motionPos, range, time, ease, null);
+        public void SetMotionPush(float range, float time, int ease) => SetMotion(motionPush, range, time, ease, null);
+        public void SetMotionAng(float range, float time, int ease) => SetMotion(motionAng, range, time, ease, 1f); // SetAngSwitch 的 tween 恒 1.0
+
+        public bool UpdateMotion(double now)
+        {
+            bool dirty = false;
+            foreach (var m in new[] { motionPos, motionPush, motionAng })
+            {
+                if (m.ending)
+                {
+                    float t = Mathf.Min(1f, (float)((now - m.e0) / MotionEndMs));
+                    m.a = m.ea * (1 - t);
+                    m.b = m.eb * (1 - t);
+                    if (t >= 1) { m.ending = false; m.a = m.b = 0; }
+                    dirty = true;
+                    continue;
+                }
+                if (!m.on) continue;
+                if (now >= m.nextT)
+                {
+                    int i = MotionPick(m.last);
+                    m.last = i;
+                    if (m == motionPos)
+                    {
+                        var (dx, dy) = MotionDirsXY[i];
+                        m.ta = dx * m.range; m.tb = dy * m.range;
+                    }
+                    else
+                    {
+                        m.ta = MotionDirsZ[i] * m.range; m.tb = 0;
+                    }
+                    m.sa = m.a; m.sb = m.b;
+                    m.t0 = now;
+                    m.nextT = now + Math.Max(16, m.interval * 1000);
+                }
+                float tt = m.tween > 0 ? Mathf.Min(1f, (float)((now - m.t0) / (m.tween * 1000))) : 1f;
+                float e = CgEase.At(m.ease, tt);
+                m.a = m.sa + (m.ta - m.sa) * e;
+                m.b = m.sb + (m.tb - m.sb) * e;
+                dirty = true;
+            }
+            if (dirty) ApplyTransform();
+            return dirty;
+        }
+
+        // ============================================================ VibrateEff（op12 4/5/6/9）
+
+        public class VibrateState
+        {
+            public bool on; public int kind;
+            public float range, speed = 5, interval = 0.2f;
+            public double until, nextT; public int last = -1;
+            public float a, b, tx, ty;
+        }
+
+        public VibrateState vib = new VibrateState();
+
+        public void StartVibrate(int kind, float range, double ms, float speed = 0, float interval = 0)
+        {
+            vib.kind = kind;
+            vib.range = range > 0 ? range : (kind == 0 ? 0.5f : 0.2f);
+            vib.speed = speed > 0 ? speed : 5;
+            vib.interval = interval > 0 ? interval : 0.2f;
+            vib.until = ClockMs + Math.Max(16, ms);
+            vib.on = true;
+            vib.last = -1;
+            vib.nextT = 0;
+            vib.a = vib.b = vib.tx = vib.ty = 0;
+        }
+
+        public bool StopVibrate(string reason)
+        {
+            if (!vib.on && vib.a == 0 && vib.b == 0) return false;
+            vib.on = false;
+            vib.a = vib.b = 0;
+            vib.tx = vib.ty = 0;
+            return true;
+        }
+
+        public bool UpdateVibrate(double now, float dt)
+        {
+            if (!vib.on) return false;
+            if (now >= vib.until) { StopVibrate("时长到"); return true; }
+            if (vib.kind == 0)
+            {
+                int i = MotionPick(vib.last);
+                vib.last = i;
+                var (dx, dy) = MotionDirsXY[i];
+                vib.a = dx * vib.range;
+                vib.b = dy * vib.range;
+            }
+            else
+            {
+                if (now >= vib.nextT)
+                {
+                    int i = MotionPick(vib.last);
+                    vib.last = i;
+                    var (dx, dy) = MotionDirsXY[i];
+                    vib.tx = dx * vib.range;
+                    vib.ty = dy * vib.range;
+                    vib.nextT = now + Math.Max(16, vib.interval * 1000);
+                }
+                float k = Mathf.Min(1f, MathF.Max(0f, dt) * vib.speed);
+                vib.a += (vib.tx - vib.a) * k;
+                vib.b += (vib.ty - vib.b) * k;
+            }
+            return true;
+        }
+
+        // ============================================================ op12 17/18 PlayCameraShake
+
+        int shakeGen;
+        public bool shakeActive;
+        public float shakePeak;
+        double shakeT0; double shakeMs; float shakePx; bool shakeH;
+
+        public void StartCameraShake(bool horizontal, float amount, double ms)
+        {
+            if (ms <= 0) return;
+            int gen = ++shakeGen;
+            shakeActive = true;
+            shakePeak = 0;
+            shakeH = horizontal; shakeMs = ms; shakeT0 = ClockMs;
+            // web: px = max(0, amount/1000) * 720（逻辑宽）；UiCamera 1 单位 = 1px
+            shakePx = MathF.Max(0, amount / 1000f) * 720f;
+        }
+
+        public bool UpdateScreenShake(double now)
+        {
+            if (!shakeActive) return false;
+            float t = Mathf.Min(1f, (float)((now - shakeT0) / shakeMs));
+            float amp = shakePx * MathF.Sin(t * MathF.PI * 6) * (1 - t);
+            if (MathF.Abs(amp) > MathF.Abs(shakePeak)) shakePeak = amp;
+            float dx = shakeH ? amp : 0, dy = shakeH ? 0 : amp;
+            screenShake?.Invoke(dx, dy);
+            if (t >= 1) { shakeActive = false; screenShake?.Invoke(0, 0); }
+            return true;
+        }
+
+        public void StopCameraShake()
+        {
+            shakeGen++;
+            shakeActive = false;
+            shakePeak = 0;
+            screenShake?.Invoke(0, 0);
+        }
+
+        static float Arg(int[] a, int i) => a.Length > i ? a[i] : 0;
+    }
+}
