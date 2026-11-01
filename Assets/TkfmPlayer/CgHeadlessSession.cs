@@ -70,6 +70,7 @@ namespace TkfmPlayer
                 SpeedK = Speed,
             };
             Runner.particles.ManualSim = true;   // 无头批处理无 PlayerLoop，粒子手动模拟
+            Runner.actors.ManualSim = true;      // 角色层 spine 动画同理手动泵
             // 同时进 debugLog（dump / 错误计数 / 等价性对照）与 Unity 日志
             Runner.LogFn = s2 =>
             {
@@ -152,6 +153,7 @@ namespace TkfmPlayer
             Fx.UpdateBgMask(now);
             Fx.Tick(now, animDt);
             Runner.particles.Update(now, animDt);   // op51-55/62：粒子补间/组播/自动停止（docs §5.7）
+            Runner.actors.Update(now, animDt);      // op17/63/66：角色补间 + spine 手动泵（docs §5.8）
             var page = Stage.Page;
             if (page != null && page.SAnim != null)
             {

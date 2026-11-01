@@ -18,6 +18,7 @@ namespace TkfmPlayer
         public CgEffects fx;
         public CgAudioSys audio;
         public CgParticles particles;               // op51-55/62（docs §5.7）
+        public CgActors actors;                     // op17/63/66 角色层（docs §5.8）
         public Action<string> LogFn = s => { };
 
         // ---- 配置（与 web 一致的常量）
@@ -66,6 +67,7 @@ namespace TkfmPlayer
             fx.SleepMs = Sleep;
             fx.SleepRawMs = SleepRaw;
             particles = new CgParticles(stage, data.ParticleBundleFiles()) { LogFn = s => LogFn(s) };
+            actors = new CgActors(stage, stage.UiRoot) { LogFn = s => LogFn(s) };
             BuildDialogUi(font);
         }
 
@@ -373,6 +375,7 @@ namespace TkfmPlayer
             // 粒子库装载（<PlayAvg>d__321 的 mParticleList 构建，docs §5.7）：
             // particleAy 来自 savg 尾部（avgdata.json）；空表 = 真值无粒子。
             particles.Load(data.GetScriptExtra(sid)?.particles);
+            actors.Load(data.GetScriptExtra(sid)?.actors);
 
             if (resetPage) ClearCg();
             var first = FirstCgPage();
@@ -487,7 +490,32 @@ namespace TkfmPlayer
                     case 27: OpCgFov(args); break;
                     case 28: OpCgRotateXYZ(args); break;
                     case 17:
-                        LogFn("[op17] 未实现 [" + Join(args) + "]（字段语义未确认）");
+                    {
+                        /* docs §5.8.1：DoCharPosScaleSet(actorIdx, posX, posY 原值,
+                         * charScale=args[3]/100, moveTime=args[4]/1000, ease=args[5],
+                         * nextCmdTime=args[6]/1000 缺 0)；argc≥6（不足=真值抛 IndexOutOfRange，
+                         * 播放器按 op71 先例记日志跳过）。
+                         * 阻塞：next>0 → max(next,0.2)s；next<=0 → 位移补间完推进（b__205_0）。 */
+                        if (args.Length < 6)
+                        {
+                            LogFn($"[op17] argc={args.Length} < 6，游戏里抛 IndexOutOfRange（D16：跳过）");
+                            break;
+                        }
+                        double wait = actors.CharPosScale((int)Arg(args, 0),
+                            Arg(args, 1), Arg(args, 2), Arg(args, 3) / 100f,
+                            (float)(Arg(args, 4) / 1000.0), (int)Arg(args, 5), (float)(Arg(args, 6) / 1000.0));
+                        if (wait > 0) await Sleep(wait);
+                        break;
+                    }
+                    case 63:
+                        /* docs §5.8.2：DoSetActorColor(actorIdx-10, GetColorFromBGR(args[1]))；
+                         * 越界静默；收尾 ++ + return。 */
+                        actors.SetColor((int)Arg(args, 0), (int)Arg(args, 1));
+                        break;
+                    case 66:
+                        /* DoSetActorLerpColor(actorIdx, BGRA(args[1]), isEnable=(args[2]==1) 严格判等) */
+                        actors.SetLerpColor((int)Arg(args, 0), (int)Arg(args, 1),
+                            args.Length > 2 && args[2] == 1);
                         break;
                     case 51:
                     {
@@ -626,6 +654,9 @@ namespace TkfmPlayer
         async Task HandleCg(int[] args, int token)
         {
             int id = args.Length > 0 ? args[0] : 0;
+            // ShowCGPic 固定动作（docs §4.3）：mIsCgMode 为真时 HideAllActor()（+ HideTalk）。
+            // 角色层为空时无操作，不影响 30/30 对账基线。
+            if (cgModeOpen) actors.HideAll();
             if (id == 0)
             {
                 // 真值：隐藏当前 CG → OpenCGMode(false) → mNowCgPicID=0；
@@ -765,10 +796,13 @@ namespace TkfmPlayer
             LogFn($"[bg] op9 -> {(ok ? $"bg{id:D4}" : "(空)")} (id={id} eff={eff} {color})");
         }
 
+        /* GColor.GetColorFromBGR @0x2792678 真值：r=v&0xff（**R 在低字节**）。
+         * 旧实现按 r=高字节解析（web 同款）——灰色值碰巧无差，57/1882 个非回文颜色
+         * 会 R/B 互换（docs §10.1 D18）。 */
         internal static Color ParseColor(string hex6)
         {
             uint v = Convert.ToUInt32(hex6.TrimStart('#'), 16);
-            return new Color(((v >> 16) & 0xff) / 255f, ((v >> 8) & 0xff) / 255f, (v & 0xff) / 255f, 1f);
+            return new Color((v & 0xff) / 255f, ((v >> 8) & 0xff) / 255f, ((v >> 16) & 0xff) / 255f, 1f);
         }
 
         // ================================================================ 相机 op 包装
@@ -849,8 +883,27 @@ namespace TkfmPlayer
             ["cg"] = new Dictionary<string, object> { ["id"] = nowCgId, ["visible"] = cgVisible },
             ["cam"] = CamState(),
             ["particles"] = ParticleState(),
+            ["actors"] = ActorState(),
             ["endKind"] = EndKind,
         };
+
+        // 角色层状态（探针用）
+        public List<object> ActorState()
+        {
+            var l = new List<object>();
+            foreach (var a in actors.list)
+                l.Add(new Dictionary<string, object>
+                {
+                    ["charID"] = a.charID, ["cloth"] = a.cloth, ["name"] = a.assetName,
+                    ["loaded"] = a.Root != null, ["visible"] = a.visible,
+                    ["pos"] = a.transChar == null ? null : new[] { a.transChar.localPosition.x, a.transChar.localPosition.y, a.transChar.localPosition.z },
+                    ["scale"] = a.transChar == null ? null : new[] { a.transChar.localScale.x, a.transChar.localScale.y, a.transChar.localScale.z },
+                    ["color"] = new[] { a.setColor.r, a.setColor.g, a.setColor.b, a.setColor.a },
+                    ["skelRGB"] = a.SAnim?.skeleton == null ? null : new[] { a.SAnim.skeleton.R, a.SAnim.skeleton.G, a.SAnim.skeleton.B, a.SAnim.skeleton.A },
+                    ["mover"] = a.mover != null, ["scaler"] = a.scaler != null,
+                });
+            return l;
+        }
 
         // 粒子层状态（探针用，对齐 TParticle 字段）
         public List<object> ParticleState()
@@ -940,7 +993,13 @@ namespace TkfmPlayer
                     if (!cgModeOpen) { LogFn("[voice3d] 非 CG 模式（mIsCgMode=false），跳过"); break; }
                     audio.PlayLoopVoice(args[0]); break;
                 case 31: audio.PlayLoopSound(args[0]); break;
-                case 17: LogFn("[op17] 未实现（字段语义未确认）[" + Join(args) + "]"); break;
+                case 17:
+                    if (args.Length < 6) { LogFn($"[op17] argc={args.Length} < 6，跳过"); return -1d; }
+                    return actors.CharPosScale((int)Arg(args, 0),
+                        Arg(args, 1), Arg(args, 2), Arg(args, 3) / 100f,
+                        (float)(Arg(args, 4) / 1000.0), (int)Arg(args, 5), (float)(Arg(args, 6) / 1000.0));
+                case 63: actors.SetColor((int)Arg(args, 0), (int)Arg(args, 1)); break;
+                case 66: actors.SetLerpColor((int)Arg(args, 0), (int)Arg(args, 1), args.Length > 2 && args[2] == 1); break;
                 case 51:
                     return particles.SetParticle((int)Arg(args, 0), (int)Arg(args, 1),
                         Arg(args, 2) / 100f, Arg(args, 3) / 100f, Arg(args, 4) / 100f,

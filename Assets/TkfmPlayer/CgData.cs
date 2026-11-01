@@ -217,6 +217,14 @@ namespace TkfmPlayer
                 .ToArray();
         }
 
+        // 角色层 bundle（op17/63/66，docs §5.8）：bundles/ 下 cb*_assets_all_*.bundle
+        public string[] ActorBundleFiles()
+        {
+            var dir = Path.Combine(dataRoot, "bundles");
+            if (!Directory.Exists(dir)) return new string[0];
+            return Directory.GetFiles(dir, "cb*.bundle").Select(Path.GetFileName).OrderBy(n => n).ToArray();
+        }
+
         public float AudioDurationOf(string name) => audioDuration.TryGetValue(name, out var d) ? d : 0f;
 
         // 语音解析规则与 web resolveAudio 一致：name -> name_jp -> name_zh

@@ -160,6 +160,7 @@ namespace TkfmPlayer
                 Fx?.UpdateBgMask(now);
                 Fx?.Tick(now, dt);
                 Runner?.particles.Update(now, dt);   // op51-55/62 粒子（docs §5.7）
+                Runner?.actors.Update(now, dt);      // op17/63/66 角色层（spine 在 Play 模式自更新，这里只跑补间）
                 Stage.Page?.UpdateTsTween(now);
             }
             Runner?.Tick(now);

@@ -76,10 +76,11 @@ namespace TkfmPlayer
         //   shader 不支持 → 换 Spine/Skeleton + straight RGBA（与桌面 ab3/post_alpha 同管线）。
         // 同一对象被图集页/blend 表/renderer 共享，就地改一次全部生效。
         // 真机 GLES3 上游戏 shader supported → 原样保留（与 APK 探针同分支）。
-        public int FixAllMaterialsInPlace()
+        // 【静态版】全局扫描（Resources.FindObjectsOfTypeAll）——CgActor 装载后复用同一修复。
+        public static int FixAllMaterialsInPlace(CgStage stage, Action<string> log)
         {
             var fallback = Shader.Find("Spine/Skeleton");
-            if (fallback == null) { LogFn("[mat] 无 Spine/Skeleton 可用，跳过材质替换"); return 0; }
+            if (fallback == null) { log("[mat] 无 Spine/Skeleton 可用，跳过材质替换"); return 0; }
             int fixedCount = 0;
             // 只替换"shader 不支持"的材质 —— bundle 里 Android blob 的游戏 shader / blend 变体；
             // 工程与编辑器自带的材质都是 supported，不会被动到。
@@ -91,18 +92,20 @@ namespace TkfmPlayer
                 m.shader = fallback;
                 if (mt != null)
                 {
-                    var tex = Stage.LoadPng(Stage.Data.AlphaPngPath(mt.name));
+                    var tex = stage.LoadPng(stage.Data.AlphaPngPath(mt.name));
                     if (tex != null) { tex.name = mt.name; m.mainTexture = tex; }
                     else if (mt.format == TextureFormat.ETC_RGB4 || mt.format == TextureFormat.ETC2_RGBA8)
-                        LogFn($"[mat] {m.name} 无 straight PNG {mt.name}（保留 {mt.format}）");
+                        log($"[mat] {m.name} 无 straight PNG {mt.name}（保留 {mt.format}）");
                 }
                 if (m.IsKeywordEnabled("SPINE_ALPHA_TEXTURE")) m.DisableKeyword("SPINE_ALPHA_TEXTURE");
                 if (m.IsKeywordEnabled("_ALPHATEXTURE_ON")) m.DisableKeyword("_ALPHATEXTURE_ON");
                 fixedCount++;
             }
-            LogFn($"[mat] 就地替换不支持 shader 的材质 x{fixedCount}（图集页/blend 变体/renderer 共享同对象）");
+            log($"[mat] 就地替换不支持 shader 的材质 x{fixedCount}（图集页/blend 变体/renderer 共享同对象）");
             return fixedCount;
         }
+
+        public int FixAllMaterialsInPlace() => FixAllMaterialsInPlace(Stage, LogFn);
 
         // 兜底：材质回退后仍然没有任何贴图的 renderer（马赛克占位四边形等）一律关掉 ——
         // 正常 spine mesh / 背景四边形都有贴图；无贴图的就是"运行时才指派贴图"的节点。

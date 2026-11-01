@@ -748,6 +748,95 @@ public static class CgPlayerProbe
         s.Stage.SetWorldVisible(true);
         s.Stage.RestoreBgLayers(avgWasOn, pageWasOn, maskWasOn);
 
+        // ---------------- op17/63/66 角色层（docs §5.8）
+        // 装载真链：cb10009（savg10091 的 actor charID=50009 → -40000）、cb10028（savg10282）、
+        // charID=59001（→cb19001 不在本地 → 真值回退 cb00000_0）。
+        runner.actors.Load(new[] { new[] { 50009, 0 }, new[] { 50028, 0 }, new[] { 59001, 0 } });
+        var alist = runner.actors.list;
+        var a0 = alist[0]; var a1 = alist[1]; var aFb = alist[2];
+        Check("actor 装载 cb10009_0（charID-40000 两层规则）",
+            a0.Root != null && a0.SAnim != null && a0.assetName == "cb10009_0",
+            $"name={a0.assetName} sanim={a0.SAnim != null}");
+        Check("actor 装载 cb10028_0", a1.Root != null && a1.assetName == "cb10028_0", $"name={a1.assetName}");
+        Check("actor 缺失走真值回退 cb00000_0（IsAssetExists 兜底）", aFb.Root != null && aFb.assetName == "cb00000_0",
+            $"name={aFb.assetName}");
+        Check("actor 创建后隐藏（CreateActor 只创建不 Show）", !a0.visible && !a0.Root.activeSelf);
+
+        // op17 CharPosScale：显示（探针原语，等价 Show()）→ 位移 + 缩放 + 阻塞
+        runner.actors.ProbeShow(0);
+        var r17 = (double)ex(17, new[] { 10, -2000, -200, 130, 1000, 5 });
+        Check("op17 位移+缩放补间启动（pos 原值、scale/100）",
+            a0.mover != null && a0.scaler != null
+            && MathF.Abs(a0.mover.to.x + 2000) < 1e-3 && MathF.Abs(a0.scaler.to.x - 1.3f) < 1e-4,
+            $"moverTo.x={a0.mover?.to.x:F0} scalerTo.x={a0.scaler?.to.x:F2}");
+        Check("op17 next=0 → 阻塞 = 位移补间时长（b__205_0 补间完推进）", MathF.Abs((float)r17 - 1000) < 1e-3,
+            $"wait={r17:F1}ms");
+        s.Pump(1100);
+        Check("op17 补间到位（transChar 原值坐标 + scale 1.3）",
+            MathF.Abs(a0.transChar.localPosition.x + 2000) < 1e-2
+            && MathF.Abs(a0.transChar.localPosition.y + 200) < 1e-2
+            && MathF.Abs(a0.transChar.localScale.x - 1.3f) < 1e-3
+            && a0.mover == null && a0.scaler == null,
+            $"pos=({a0.transChar.localPosition.x:F0},{a0.transChar.localPosition.y:F0}) scale={a0.transChar.localScale.x:F2}");
+        // nextCmdTime>0：阻塞 = max(next, 0.2)s（GoNextWait immediate:false）
+        r17 = (double)ex(17, new[] { 10, 0, 0, 100, 300, 3, 80 });
+        Check("op17 next=80ms 钳到 200ms（GoNextWait fmax）", MathF.Abs((float)r17 - 200) < 1e-3, $"wait={r17:F1}");
+        s.Pump(250);
+        r17 = (double)ex(17, new[] { 10, 500, -300, 100, 400, 1, 1500 });
+        Check("op17 next=1500ms 阻塞 1500ms", MathF.Abs((float)r17 - 1500) < 1e-3, $"wait={r17:F1}");
+        // 越界 actorIdx（<10 或超出 mActorCharAy）→ 静默（CheckIdxInAyRange）
+        var rOob17 = ex(17, new[] { 5, 0, 0, 100, 0, 1 });
+        Check("op17 越界 actorIdx 静默（返回 -1）", rOob17 is double dd && dd == -1, $"ret={rOob17}");
+        var rOob17b = ex(17, new[] { 20, 0, 0, 100, 0, 1 });
+        Check("op17 越界（>10+len）静默", rOob17b is double dd2 && dd2 == -1, $"ret={rOob17b}");
+
+        // op63 ActorColor：BGR 24bit、非说话者 ×0.5（GSpineCharObj.SetColor 真值）
+        ex(63, new[] { 10, 16777215 });                       // 0xFFFFFF = 白
+        Check("op63 白色 ×0.5（非说话者变暗）",
+            a0.SAnim.skeleton.R > 0.499f && a0.SAnim.skeleton.R < 0.501f
+            && MathF.Abs(a0.SAnim.skeleton.A - 1f) < 1e-4,
+            $"skelRGB=({a0.SAnim.skeleton.R:F3},{a0.SAnim.skeleton.G:F3},{a0.SAnim.skeleton.B:F3})");
+        ex(63, new[] { 10, 5921371 });                        // 语料样本 0x5A5A5B
+        Check("op63 BGR 样本 0x5A5A5B → R=0x5B/255×0.5",
+            MathF.Abs(a0.SAnim.skeleton.R - (0x5b / 255f) * 0.5f) < 1e-4
+            && MathF.Abs(a0.SAnim.skeleton.G - (0x5a / 255f) * 0.5f) < 1e-4,
+            $"skelRGB=({a0.SAnim.skeleton.R:F3},{a0.SAnim.skeleton.G:F3})");
+        Check("op63 setColor 缓存不衰减（原始色 ×0.5 只在应用时）",
+            MathF.Abs(a0.setColor.r - 0x5b / 255f) < 1e-4,
+            $"setColor.r={a0.setColor.r:F3}");
+        // 越界静默
+        var rOob63 = ex(63, new[] { 5, 255 });
+        Check("op63 越界 actorIdx 静默", rOob63 == "ok" && alist[0].setColor.r > 0.35f && alist[0].setColor.r < 0.36f,
+            $"ret={rOob63} setColor.r={alist[0].setColor.r:F3} 不变（缓存=原始色，×0.5 只在应用时）");
+
+        // op66 ActorColorLerp：BGRA + enable 走静态色（[未取到]，占位灰）
+        ex(66, new[] { 10, unchecked((int)0xFF00FF00u), 0 }); // BGRA：B=0x00 G=0xFF R=0x00 A=0xFF
+        Check("op66 BGRA 解色（0xFF00FF00 → B=0x00,G=0xFF,R=0x00）",
+            MathF.Abs(a0.setColor.r) < 1e-4 && MathF.Abs(a0.setColor.g - 1f) < 1e-4,
+            $"setColor=({a0.setColor.r:F2},{a0.setColor.g:F2},{a0.setColor.b:F2})");
+        ex(66, new[] { 10, 0, 1 });
+        Check("op66 enable=true → 静态 lerp 色（占位灰 0.5）",
+            MathF.Abs(a0.setColor.r - 0.5f) < 1e-4, $"setColor.r={a0.setColor.r:F2}");
+
+        // op16 装载 CG 的固定动作含 HideAllActor（docs §4.3）。此处 cgModeOpen=true
+        // （D14 重显示后粒on段未动 op16）；cg10112 当前可见 → 这条 op16 走"同 id 隐藏"分支，
+        // 但固定动作（HideAllActor）在该分支之前。
+        runner.actors.ProbeShow(0);
+        Check("op16 前置：actor 已点亮", a0.visible);
+        ex(16, new[] { 10112, 0, 0, 0, 0, 0, 0, 1 });
+        s.Pump(100);
+        Check("op16 装载 CG 隐藏全部角色（ShowCGPic 固定动作）", !a0.visible && !a0.Root.activeSelf,
+            $"visible={a0.visible} active={a0.Root.activeSelf}");
+
+        // 渲染检查：点亮 cb10009_0 + 移到画面中央 → 有像素、无品红
+        runner.actors.ProbeShow(0);
+        ex(17, new[] { 10, 0, 0, 100, 0, 1 });                // 瞬移回原点、scale 1.0
+        s.Pump(300);
+        var fsA = s.Stage.Capture(withPng: true);
+        File.WriteAllBytes(@"D:/Unity/exp/out/probe/probe_actor.png", fsA.png);
+        Check("op17 渲染：角色立绘进画面（painted>0）", fsA.painted > 0, $"painted={fsA.painted}");
+        Check("op17 渲染：无品红（spine 材质管线复用）", fsA.magenta == 0, $"magenta={fsA.magenta}");
+
         // ---------------- 汇总
         Debug.Log($"[PROBE-SUMMARY] pass={Pass.Count} fail={Fail.Count}");
         if (Fail.Count > 0) Debug.Log("[PROBE-FAILS] " + string.Join(" | ", Fail));
