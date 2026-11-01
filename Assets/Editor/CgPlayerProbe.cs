@@ -194,6 +194,33 @@ public static class CgPlayerProbe
             d13s.Attachment == null && runner.stage.Page.hardHidden.Count == d13HardBefore,
             $"att={d13s.Attachment?.Name} hardHidden={runner.stage.Page.hardHidden.Count}（before={d13HardBefore}）");
 
+        // ---------------- D17（docs §10.1）：op24 换肤装回全部 setup 附件后，游戏（SetSkin
+        // 0x028648f8-0x02864990）按 slotStateAy 补刀把硬关槽位的附件重新摘掉。
+        // cg10111 的 Slot_11 setup 附件是 'Air'（呼气热气；动画只带 alpha 时间轴）——
+        // 旧实现没有补刀，Air 被每次换肤"复活"，cg10111（savg10111）全程不该有的热气一直显示。
+        {
+            var air = runner.stage.Page.Skeleton.Slots.Items[slotMap[10]];   // Slot_11 → 'Air'
+            string setupName = air.Data.AttachmentName;
+            ex(25, new[] { 1, 1, 1 });                   // 硬开 Slot_01（对照组）
+            ex(25, new[] { 11, 0, 1 });                  // 硬关 Slot_11（Air 摘除，进硬关表）
+            string afterHide = air.Attachment?.Name;
+            ex(24, new[] { 1 });                         // op24 换 Face_01（补刀应把 Air 摘回去）
+            string afterSkin = air.Attachment?.Name;
+            var ctlSlot = runner.stage.Page.Skeleton.Slots.Items[slotMap[0]];
+            string ctl = ctlSlot.Attachment?.Name;       // 对照组：非硬关槽位被装回 setup 附件
+            ex(25, new[] { 11, 1, 1 });                  // op25 show：Air 唯一的装回路
+            float showA = air.A;
+            string showAtt = air.Attachment?.Name;
+            ex(25, new[] { 1, 0, 1 });                   // 恢复装载期状态
+            ex(25, new[] { 11, 0, 1 });
+            Check("D17 op24 换肤不复活硬关槽位（Air 保持摘除）",
+                setupName == "Air" && afterHide == null && afterSkin == null,
+                $"setup={setupName} afterHide={afterHide} afterSkin={afterSkin}");
+            Check("D17 op24 装回非硬关槽位的 setup 附件", ctl != null, $"Slot_01 att={ctl}");
+            Check("D17 op25 show 是 Air 唯一装回路（setup 附件 + alpha 1）",
+                showAtt == "Air" && MathF.Abs(showA - 1) < 1e-6, $"att={showAtt} a={showA}");
+        }
+
         // ---------------- D9（docs §10.1）：op33 setMode 2=Restart、3=Yoyo，都是无限循环
         ex(33, new[] { 16777215, 0, 1, 0, 0 });          // 清成 a=0
         ex(33, new[] { -16777216, 2, 7, 120, 0 });       // 黑色 a=1，120ms 补间（Restart）

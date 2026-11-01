@@ -360,8 +360,12 @@ namespace TkfmPlayer
         // ------------------------------------------------------------ op24 换肤
 
         // GSpineCGObj.SetSkin（0x028648d4）：SetSkin + SetSlotAttachmentsToSetupPose + AnimationState.Apply
-        // 只装附件不动 color/alpha —— 恢复路（SetSlotsToSetupPose）只有装载 / op64 应用时走。
-        // 【D13，docs §10.1】op24 **不写 slotStateAy**：只做上述三步，不碰硬关记录 ——
+        // + **slotStateAy 补刀循环**（0x028648f8-0x02864990：位=1 的槽位把 Attachment 重新置 null）。
+        // 【D17，docs §10.1】少了补刀这一步，SetSlotAttachmentsToSetupPose 会把硬关时摘掉的
+        // setup 附件装回去 —— Slot_01/Slot_11 的 'Air'（呼气热气）就是这样被换表情"复活"的：
+        // 两副 CG10011 骨架的 Air 都是 Slot_nn 的 setup 附件、动画只带 alpha 呼吸时间轴
+        // （skel 解析见 work/player/tools/skel_inspect.py），没有任何动画时间轴挂/摘它。
+        // 【D13，docs §10.1】op24 只按位表**消费**（补刀），不写位表 —— 不清位、不置位，
         // 否则后续 op65 的"复位硬关"会少算（旧实现在这里 hardHidden.Clear()）。
         public void SetSkin(int face)
         {
@@ -370,7 +374,15 @@ namespace TkfmPlayer
             Skeleton.SetSkin(name);
             for (int i = 0; i < Skeleton.Slots.Count; i++) SetSetupAttachment(i);
             State.Apply(Skeleton);
-            LogFn($"[skin] {name}（只装附件，alpha 保持不变；硬关记录不动）");
+            int reNulled = 0;
+            foreach (var slotNo in hardHidden)
+            {
+                int k = slotNo - 1;
+                if (k < 0 || k >= slotIdxList.Count) continue;
+                var s = Skeleton.Slots.Items[slotIdxList[k]];
+                if (s != null) { s.Attachment = null; reNulled++; }
+            }
+            LogFn($"[skin] {name}（只装附件，alpha 保持不变；硬关复位附件 {reNulled} 个）");
         }
 
         // 等价 spine-unity 的 Slot.SetToSetupAttachment()：只动 attachment 不动 color/alpha
