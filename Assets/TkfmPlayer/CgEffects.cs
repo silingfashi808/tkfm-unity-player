@@ -134,19 +134,27 @@ namespace TkfmPlayer
                 }
                 case 11:
                 {
+                    /* 【验收修复】必须在覆盖 color **之前**采 from：旧实现先 `fadeImage.color = color`
+                     * （alpha 顶到 1）再采 from=1 → 补间 1→1 无效 = FadeOut 瞬切黑。
+                     * web 端 CSS transition 之所以对，是浏览器自动从"当前透明度"动画 —— 这里对齐：
+                     * 只换色不动 alpha，补间 当前a → 1。 */
                     float ms = Math.Max(16, args.Length > 2 ? args[2] : 300);
-                    fadeImage.color = color;
-                    uiTweens.Add((fadeImage, Now, ms, fadeImage.color.a, 1));
+                    float from = fadeImage.color.a;
+                    fadeImage.color = new Color(color.r, color.g, color.b, from);
+                    uiTweens.Add((fadeImage, Now, ms, from, 1));
                     await Sleep(ms);
-                    LogFn($"[eff] {name} #{ColorHex(color)} {ms}ms（阻塞）");
+                    LogFn($"[eff] {name} #{ColorHex(color)} {ms}ms（阻塞，a {from:F2}→1）");
                     return;
                 }
                 case 12:
                 {
+                    /* FadeIn：从**当前** alpha 补间到 0（web 同款语义：CSS opacity → '0'）。
+                     * 紧跟 mode 11 之后时当前=1 → 1→0 黑幕升起；单发时当前=0 → 无视觉（对齐 web）。 */
                     float ms = Math.Max(16, args.Length > 2 ? args[2] : 300);
-                    fadeImage.color = color;
-                    uiTweens.Add((fadeImage, Now, ms, fadeImage.color.a, 0));
-                    LogFn($"[eff] {name} #{ColorHex(color)} {ms}ms（不阻塞：cb=null）");
+                    float from = fadeImage.color.a;
+                    fadeImage.color = new Color(color.r, color.g, color.b, from);
+                    uiTweens.Add((fadeImage, Now, ms, from, 0));
+                    LogFn($"[eff] {name} #{ColorHex(color)} {ms}ms（不阻塞：cb=null，a {from:F2}→0）");
                     return;
                 }
                 case 2:

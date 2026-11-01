@@ -165,7 +165,21 @@ namespace TkfmPlayer
         // 首选游戏主力同款内置加色 shader，没有再退 Standard Unlit。
         static readonly Shader FallbackShader =
             Shader.Find("Legacy Shaders/Particles/Additive") ?? Shader.Find("Particles/Additive") ?? Shader.Find("Particles/Standard Unlit");
-        static Texture2D blobTex;   // 原材质 shader 报错读不到 _MainTex 时的软圆点兜底
+        static Texture2D blobTex;   // 原材质既没合成图也没贴图时的软圆点最后兜底
+
+        /* 贴图真相（docs §5.7.5）：游戏粒子 shader 是**双贴图**——RGB 存 `_MainTex`/`_Texture`、
+         * alpha 形状掩码存 `_AlphaTex`/`_AlphaTexture`（粉爱心/「啾」字的形状在掩码里）。
+         * 单拷 _MainTex 会把全帧 RGB 当形状 → 白色光晕（首版验收暴露）。
+         * export_unity.py 已把双贴图预合成为 RGBA PNG（alpha_png/particles/<材质名>.png），
+         * 取图顺序：合成图 → 原材质 mainTexture/_Texture → BlobTex。 */
+        Texture2D FallbackTexFor(Material m)
+        {
+            var comp = stage.LoadPng(stage.Data.AlphaPngPath("particles/" + m.name));
+            if (comp != null) return comp;
+            if (m.HasProperty("_MainTex") && m.mainTexture is Texture2D t2) return t2;
+            if (m.HasProperty("_Texture") && m.GetTexture("_Texture") is Texture2D t3) return t3;
+            return BlobTex();
+        }
 
         static Texture2D BlobTex()
         {
@@ -203,8 +217,7 @@ namespace TkfmPlayer
                         : Shader.Find("Particles/Additive");
                     if (fb == null) continue;
                     var fixedMat = new Material(fb) { name = m.name + "(fallback)" };
-                    if (m.HasProperty("_MainTex") && m.mainTexture != null) fixedMat.mainTexture = m.mainTexture;
-                    else fixedMat.mainTexture = BlobTex();   // InternalErrorShader 等读不到贴图 → 软圆点
+                    fixedMat.mainTexture = FallbackTexFor(m);
                     if (m.HasProperty("_TintColor")) fixedMat.SetColor("_TintColor", m.GetColor("_TintColor"));
                     if (m.HasProperty("_Color")) fixedMat.color = m.color;
                     mats[i] = fixedMat;
