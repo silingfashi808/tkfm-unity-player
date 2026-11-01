@@ -585,6 +585,169 @@ public static class CgPlayerProbe
             $"logs={logCount("[loop-voice]")}");
         s.Audio.LogFn = savedAudioLog;
 
+        // ---------------- op51–55/62 粒子（docs §5.7，Unity 复刻的 per-op 断言）
+        // 装载真库：ef61009/ef61001（savg10282 主力，particles bundle）+ ef999999（确定不存在，
+        // 验"装载失败占位保持 effIdx 对齐"——savg10282 语料里 11 个 effIdx 全在库内，占位路径对应缺口）。
+        runner.particles.Load(new[] { 61009, 61001, 999999 });
+        var plist = runner.particles.list;
+        var p0 = plist[0]; var p1 = plist[1]; var pMissing = plist[2];
+        Check("粒子装载 ef61009（bundle + _jp 变体）", p0.gObj != null && p0.particleSys != null,
+            $"gObj={p0.gObj?.name} ps={p0.particleSys != null} subs={p0.subSystems?.Length ?? 0}");
+        Check("粒子装载 ef61001", p1.gObj != null && p1.particleSys != null, $"gObj={p1.gObj?.name}");
+        Check("粒子缺失占位保持 effIdx 对齐（ef999999 不存在）", pMissing.gObj == null && pMissing.name == "ef999999",
+            $"name={pMissing.name} gObj={pMissing.gObj == null}");
+        Check("装载后初始停止（MoveNext 尾部 Stop）", p0.particleSys != null && !p0.particleSys.isPlaying);
+
+        // op51 SetParticle：挂载点 + 直设（/100）
+        var r51 = (double)ex(51, new[] { 0, 0, 10000, -5000, 0 });          // effPos=0 Camera
+        Check("op51 直设 pos（/100）+ 返回等待 0",
+            r51 == 0 && p0.objTrans.parent == s.Stage.cgCamera.transform
+            && MathF.Abs(p0.objTrans.localPosition.x - 100) < 1e-4
+            && MathF.Abs(p0.objTrans.localPosition.y + 50) < 1e-4,
+            $"wait={r51} parent={p0.objTrans.parent?.name} pos=({p0.objTrans.localPosition.x:F2},{p0.objTrans.localPosition.y:F2})");
+        ex(51, new[] { 0, 1, 0, 0, 0 });
+        Check("op51 effPos=1 → transCG", p0.objTrans.parent == s.Stage.worldRoot, $"parent={p0.objTrans.parent?.name}");
+        ex(51, new[] { 0, 2, 1000, 0, 0 });
+        Check("op51 effPos=2 → mCgCutTrans（镜像 op70 的 transCG 下结构）",
+            p0.objTrans.parent?.name == "mCgCutTrans" && p0.objTrans.parent.parent == s.Stage.worldRoot,
+            $"parent={p0.objTrans.parent?.name}");
+        ex(51, new[] { 0, 5, 0, 0, 0 });
+        Check("op51 effPos=5 落 WithCG 分支（cbnz 同分支）", p0.objTrans.parent == s.Stage.worldRoot);
+
+        // op51 补间 + 阻塞（playTime=2s、nextTime=1s）：先摆一个非零起点
+        ex(51, new[] { 0, 0, 10000, -5000, 0 });
+        r51 = (double)ex(51, new[] { 0, 0, 0, 0, 0, 1, 2000, 1000 });
+        Check("op51 playTime>0 → mover 补间启动", p0.mover != null, $"mover={p0.mover != null}");
+        Check("op51 nextTime>0 → 阻塞 ms 原值（GoNextWait immediate=true）", MathF.Abs((float)r51 - 1000) < 1e-3, $"wait={r51:F1}");
+        s.Pump(500);
+        var midPos = p0.objTrans.localPosition;
+        Check("op51 补间中点向目标推进（未到、未完）",
+            midPos.x > 60 && midPos.x < 90 && p0.mover != null,
+            $"mid=({midPos.x:F2},{midPos.y:F2},{midPos.z:F2})（线性 0.25 处 ≈ 75）");
+        s.Pump(1700);
+        Check("op51 补间到位后 mover 清空", p0.mover == null
+            && MathF.Abs(p0.objTrans.localPosition.x) < 1e-4
+            && MathF.Abs(p0.objTrans.localPosition.y) < 1e-4,
+            $"pos=({p0.objTrans.localPosition.x:F3},{p0.objTrans.localPosition.y:F3})");
+
+        // op51 nextTime 80ms 钳到 200ms（GoNextWait 的 fmax(t,0.2)）
+        r51 = (double)ex(51, new[] { 0, 0, 0, 0, 0, 1, 0, 80 });
+        Check("op51 nextTime 80ms 钳到 200ms", MathF.Abs((float)r51 - 200) < 1e-3, $"wait={r51:F1}");
+        // 越界 effIdx：CheckIdxInAyRange 静默 return（真值不推进，播放器跳过）
+        var rOob = ex(51, new[] { 9, 0, 1000, 1000, 0 });
+        Check("op51 越界 effIdx 静默跳过（返回 -1）", rOob is double d1 && d1 == -1, $"ret={rOob}");
+        var rMiss = ex(52, new[] { 2, 100, 100, 100 });
+        Check("op52 缺失占位条目静默跳过", rMiss is double d2 && d2 == -1, $"ret={rMiss}");
+
+        // op52 scale：直设 + 补间
+        ex(52, new[] { 0, 200, 200, 200 });
+        Check("op52 直设 scale（/100）",
+            MathF.Abs(p0.objTrans.localScale.x - 2) < 1e-4 && MathF.Abs(p0.objTrans.localScale.z - 2) < 1e-4,
+            $"scale={p0.objTrans.localScale.x:F2}");
+        var r52 = (double)ex(52, new[] { 0, 100, 100, 100, 1, 1000, 0 });
+        Check("op52 补间启动（scaler 独立通道）", p0.scaler != null && r52 == 0, $"scaler={p0.scaler != null} wait={r52}");
+        s.Pump(1100);
+        Check("op52 补间到位", p0.scaler == null && MathF.Abs(p0.objTrans.localScale.x - 1) < 1e-4,
+            $"scale={p0.objTrans.localScale.x:F3}");
+
+        // op53 rotate：直设（-45°；Euler 归一化到 [0,360)）
+        ex(53, new[] { 0, 0, 0, -4500 });
+        float rz = p0.objTrans.localEulerAngles.z;
+        Check("op53 直设 rotate（/100，-45°）", MathF.Abs(rz + 45) < 1e-3 || MathF.Abs(rz - 315) < 1e-3, $"rot.z={rz:F2}");
+        // op52/53 补间互不干扰（Kill 各自的通道，真值三个 Kill 独立）
+        ex(52, new[] { 0, 150, 150, 150, 1, 5000, 0 });                    // scaler 长补间
+        ex(53, new[] { 0, 0, 0, 9000, 1, 5000, 0 });                       // rotater 长补间
+        Check("op52/53 补间互不干扰（Kill 各自的）", p0.scaler != null && p0.rotater != null && p0.mover == null,
+            $"scaler={p0.scaler != null} rotater={p0.rotater != null} mover={p0.mover == null}");
+        ex(53, new[] { 0, 0, 0, 0 });                                      // 直设覆盖 → Kill rotater，scaler 保留
+        Check("op53 直设 Kill rotater、scaler 保留", p0.rotater == null && p0.scaler != null,
+            $"rotater={p0.rotater == null} scaler={p0.scaler != null}");
+
+        // op54 PlayParticle：play / stop / 速度
+        ex(54, new[] { 0, 1, 1, 1, 100 });                                 // force=1（绕过开关）、speed=1.0
+        Check("op54 play（isPlaying）", p0.particleSys.isPlaying, $"isPlaying={p0.particleSys.isPlaying}");
+        Check("op54 simulationSpeed=args[4]/100=1.0", MathF.Abs(p0.particleSys.main.simulationSpeed - 1f) < 0.02,
+            $"speed={p0.particleSys.main.simulationSpeed:F2}");
+        ex(54, new[] { 0, 0 });
+        Check("op54 isPlay<1 → StopEmittingAndClear", !p0.particleSys.isPlaying && p0.particleSys.particleCount == 0,
+            $"isPlaying={p0.particleSys.isPlaying} count={p0.particleSys.particleCount}");
+        // 非 loop：mPlayEndTime = mGameSec + duration，过点自动停（EffectItem.Update 语义）
+        double secBefore = CgCameraFx.ClockMs / 1000.0;
+        ex(54, new[] { 0, 1, 0, 1, 100 });
+        Check("op54 非 loop 记 playEndTime=mGameSec+duration", p0.playEndTime > secBefore + 0.1,
+            $"end={p0.playEndTime:F2} now={secBefore:F2}");
+        s.Pump(7000);
+        Check("op54 非 loop 到点自动停止", !p0.particleSys.isPlaying && p0.playEndTime == 0,
+            $"isPlaying={p0.particleSys.isPlaying} end={p0.playEndTime}");
+        // playSpeed /100 与缺参缺省 1.0
+        ex(54, new[] { 0, 1, 1, 1, 250 });
+        Check("op54 playSpeed=250/100=2.5", MathF.Abs(p0.particleSys.main.simulationSpeed - 2.5f) < 0.02,
+            $"speed={p0.particleSys.main.simulationSpeed:F2}");
+        ex(54, new[] { 0, 1, 1, 1 });
+        Check("op54 缺 speed → 缺省 1.0", MathF.Abs(p0.particleSys.main.simulationSpeed - 1f) < 0.02,
+            $"speed={p0.particleSys.main.simulationSpeed:F2}");
+        ex(54, new[] { 0, 0 });
+
+        // op55 组播：Loop → 周期推进 → playType=0 组停 → PingPong 回弹 → Random
+        ex(55, new[] { 0, 2, 2, 500, 1 });                                 // Loop [0,2] 每 0.5s，force
+        Check("op55 Loop 立即播第一个（PlayGroupParticle 尾调 UpdateGroup）", p0.particleSys.isPlaying,
+            $"isPlaying={p0.particleSys.isPlaying}");
+        var loopLogs0 = runner.debugLog.Count(l => l.Contains("组 Loop"));
+        s.Pump(1100);
+        var loopLogs1 = runner.debugLog.Count(l => l.Contains("组 Loop"));
+        Check("op55 Loop 每 updateTime 重播（≥2 个新周期）", loopLogs1 - loopLogs0 >= 2, $"logs {loopLogs0}->{loopLogs1}");
+        ex(55, new[] { 0, 3, 0, 0, 0 });                                   // playType=0 组停 [0,3)
+        Check("op55 playType=0 → 组内全停 + groupType 清零",
+            !p0.particleSys.isPlaying && !p1.particleSys.isPlaying && runner.particles.groupType == 0,
+            $"p0={p0.particleSys.isPlaying} p1={p1.particleSys.isPlaying} type={runner.particles.groupType}");
+        ex(55, new[] { 0, 2, 3, 300, 0 });                                 // PingPong [0,2]
+        s.Pump(700);                                                       // 0,1,2 → 回弹 1-endIdx=-1 …
+        Check("op55 PingPong 过端点回弹（pra 变负）", runner.particles.groupPra < 0,
+            $"pra={runner.particles.groupPra}");
+        ex(55, new[] { 0, 3, 0, 0, 0 });
+        UnityEngine.Random.InitState(12345);
+        ex(55, new[] { 0, 2, 1, 200, 0 });                                 // Random [0,2]
+        var rndLogs0 = runner.debugLog.Count(l => l.Contains("组 Random"));
+        s.Pump(700);
+        var rndLogs1 = runner.debugLog.Count(l => l.Contains("组 Random"));
+        Check("op55 Random 按 updateTime 随机播", rndLogs1 - rndLogs0 >= 3, $"logs {rndLogs0}->{rndLogs1}");
+        ex(55, new[] { 0, 3, 0, 0, 0 });
+        // 组播边界：effIdxE <= effIdxS 直接 return（连 playType 都不写）
+        var praBefore = runner.particles.groupPra;
+        ex(55, new[] { 2, 0, 2, 300, 0 });
+        Check("op55 effIdxE<=effIdxS 什么都不做", runner.particles.groupPra == praBefore && runner.particles.groupType == 0,
+            $"pra={runner.particles.groupPra} type={runner.particles.groupType}");
+
+        // op62 sortOrder：ef61009 无 SortingGroup → 真值直接忽略（bookkeeping 不写）
+        ex(62, new[] { 0, 77 });
+        Check("op62 无 SortingGroup 的 prefab 忽略（真值路径）", p0.sortOrder == 0,
+            $"bookkeeping={p0.sortOrder}（日志见 [particle] 无 SortingGroup）");
+
+        // 渲染检查：藏掉页面与背景精灵只留粒子层（黑底），对比基线（粒子真的画进画面）且无品红
+        bool avgWasOn = s.Stage.BgLayerState().avg, pageWasOn = s.Stage.BgLayerState().page, maskWasOn = s.Stage.BgLayerState().mask;
+        s.Stage.SetWorldVisible(false);
+        s.Stage.SetBgLayersVisible(false);
+        s.Pump(100);
+        var fsBase = s.Stage.Capture();
+        ex(51, new[] { 0, 1, 0, 0, 0 });                                   // 挂 transCG 原点
+        ex(54, new[] { 0, 1, 1, 1, 100 });                                 // 播 ef61009（loop 保活）
+        s.Pump(600);
+        var fsP = s.Stage.Capture(withPng: true);
+        Directory.CreateDirectory(@"D:/Unity/exp/out/probe");
+        File.WriteAllBytes(@"D:/Unity/exp/out/probe/probe_particles.png", fsP.png);
+        var diagR = p0.gObj.GetComponentsInChildren<ParticleSystemRenderer>();
+        var diagPs = p0.gObj.GetComponentsInChildren<ParticleSystem>();
+        string psDesc = string.Join(",", System.Linq.Enumerable.Select(diagPs, x =>
+            x.name + ":" + (x.isPlaying ? "P" : "s") + x.particleCount + (x.enableEmission ? "" : "!em")));
+        string renDesc = string.Join(",", System.Linq.Enumerable.Select(diagR, x =>
+            x.name + ":" + (x.enabled ? "on" : "off") + "@" + (int)x.transform.position.x + "," + (int)x.transform.position.y));
+        Check("op54 渲染：黑底上粒子层有像素（painted 明显 > 基线）", fsP.painted > fsBase.painted + 100,
+            $"base={fsBase.painted} with={fsP.painted} rootCount={p0.particleSys.particleCount} ps=[{psDesc}] ren=[{renDesc}] "
+            + $"cam=({s.Stage.cgCamera.transform.position.x:F0},{s.Stage.cgCamera.transform.position.y:F0},{s.Stage.cgCamera.transform.position.z:F0})");
+        Check("op54 渲染：无品红（shader 兜底生效）", fsP.magenta == 0, $"magenta={fsP.magenta}");
+        s.Stage.SetWorldVisible(true);
+        s.Stage.RestoreBgLayers(avgWasOn, pageWasOn, maskWasOn);
+
         // ---------------- 汇总
         Debug.Log($"[PROBE-SUMMARY] pass={Pass.Count} fail={Fail.Count}");
         if (Fail.Count > 0) Debug.Log("[PROBE-FAILS] " + string.Join(" | ", Fail));

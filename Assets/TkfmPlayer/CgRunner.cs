@@ -17,6 +17,7 @@ namespace TkfmPlayer
         public CgCameraFx camFx;
         public CgEffects fx;
         public CgAudioSys audio;
+        public CgParticles particles;               // op51-55/62（docs §5.7）
         public Action<string> LogFn = s => { };
 
         // ---- 配置（与 web 一致的常量）
@@ -64,6 +65,7 @@ namespace TkfmPlayer
             this.data = data; this.stage = stage; this.camFx = camFx; this.fx = fx; this.audio = audio;
             fx.SleepMs = Sleep;
             fx.SleepRawMs = SleepRaw;
+            particles = new CgParticles(stage, data.ParticleBundleFiles()) { LogFn = s => LogFn(s) };
             BuildDialogUi(font);
         }
 
@@ -368,6 +370,10 @@ namespace TkfmPlayer
             }
             pc = 0;
 
+            // 粒子库装载（<PlayAvg>d__321 的 mParticleList 构建，docs §5.7）：
+            // particleAy 来自 savg 尾部（avgdata.json）；空表 = 真值无粒子。
+            particles.Load(data.GetScriptExtra(sid)?.particles);
+
             if (resetPage) ClearCg();
             var first = FirstCgPage();
             if (first != null && !data.HasPage(first)) LogFn($"[preload] 缺少页面 {first}");
@@ -482,6 +488,53 @@ namespace TkfmPlayer
                     case 28: OpCgRotateXYZ(args); break;
                     case 17:
                         LogFn("[op17] 未实现 [" + Join(args) + "]（字段语义未确认）");
+                        break;
+                    case 51:
+                    {
+                        /* docs §5.7.1：SetParticle(effIdx, effPos, x/100, y/100, z/100,
+                         * ease=args[5] 缺 1, playTime=args[6]/1000 缺 0, nextTime=args[7]/1000 缺 0)。
+                         * 收尾 = GoNextWait(nextTime, immediate:true)：t≤0 立即推进、t>0 等 max(t,0.2)s。 */
+                        double wait = particles.SetParticle(
+                            (int)Arg(args, 0), (int)Arg(args, 1),
+                            Arg(args, 2) / 100f, Arg(args, 3) / 100f, Arg(args, 4) / 100f,
+                            (int)Arg(args, 5, 1), (float)(Arg(args, 6) / 1000.0), (float)(Arg(args, 7) / 1000.0));
+                        if (wait > 0) await Sleep(wait);
+                        break;
+                    }
+                    case 52:
+                    {
+                        /* SetParticleScale：三分量全 /100，其余同 op51（docs §5.7.1） */
+                        double wait = particles.SetParticleScale(
+                            (int)Arg(args, 0),
+                            Arg(args, 1) / 100f, Arg(args, 2) / 100f, Arg(args, 3) / 100f,
+                            (int)Arg(args, 4, 1), (float)(Arg(args, 5) / 1000.0), (float)(Arg(args, 6) / 1000.0));
+                        if (wait > 0) await Sleep(wait);
+                        break;
+                    }
+                    case 53:
+                    {
+                        /* SetParticleRotate：同 op52 结构（docs §5.7.1） */
+                        double wait = particles.SetParticleRotate(
+                            (int)Arg(args, 0),
+                            Arg(args, 1) / 100f, Arg(args, 2) / 100f, Arg(args, 3) / 100f,
+                            (int)Arg(args, 4, 1), (float)(Arg(args, 5) / 1000.0), (float)(Arg(args, 6) / 1000.0));
+                        if (wait > 0) await Sleep(wait);
+                        break;
+                    }
+                    case 54:
+                        /* PlayParticle(isPlay<1 → Stop)：合并点 0x216497c = ++ + 递归 DoAvgEvt，
+                         * 播放器顺序模型里就是直接继续，不等待（docs §5.7.1 收尾表）。 */
+                        particles.PlayParticle((int)Arg(args, 0), Arg(args, 1) >= 1, Arg(args, 2) > 0,
+                            Arg(args, 3) > 0, Arg(args, 4, 100) / 100f);
+                        break;
+                    case 55:
+                        /* PlayGroupParticle(effIdxS, effIdxE, playType, updateTime/1000, forcePlay 缺 0)；
+                         * 合并点 0x2164844 = ++ + return → 继续不等待。 */
+                        particles.PlayGroupParticle((int)Arg(args, 0), (int)Arg(args, 1), (int)Arg(args, 2),
+                            (float)(Arg(args, 3) / 1000.0), (int)Arg(args, 4));
+                        break;
+                    case 62:
+                        particles.SetParticleSortOrder((int)Arg(args, 0), (int)Arg(args, 1));
                         break;
                     case 65535:
                         LogFn("[script] fade-do-stop（op65535 = FadeDoStop，游戏里淡出并终止 AVG）");
@@ -795,8 +848,30 @@ namespace TkfmPlayer
             ["anim"] = stage.Page?.CurrentAnimation(),
             ["cg"] = new Dictionary<string, object> { ["id"] = nowCgId, ["visible"] = cgVisible },
             ["cam"] = CamState(),
+            ["particles"] = ParticleState(),
             ["endKind"] = EndKind,
         };
+
+        // 粒子层状态（探针用，对齐 TParticle 字段）
+        public List<object> ParticleState()
+        {
+            var l = new List<object>();
+            foreach (var e in particles.list)
+                l.Add(new Dictionary<string, object>
+                {
+                    ["name"] = e.name,
+                    ["loaded"] = e.gObj != null,
+                    ["playing"] = e.particleSys != null && e.particleSys.isPlaying,
+                    ["effPos"] = e.effPos,
+                    ["pos"] = e.objTrans == null ? null : new[] { e.objTrans.localPosition.x, e.objTrans.localPosition.y, e.objTrans.localPosition.z },
+                    ["scale"] = e.objTrans == null ? null : new[] { e.objTrans.localScale.x, e.objTrans.localScale.y, e.objTrans.localScale.z },
+                    ["rot"] = e.objTrans == null ? null : new[] { e.objTrans.localEulerAngles.x, e.objTrans.localEulerAngles.y, e.objTrans.localEulerAngles.z },
+                    ["parent"] = e.objTrans == null || e.objTrans.parent == null ? null : e.objTrans.parent.name,
+                    ["sortOrder"] = e.sortOrder,
+                    ["mover"] = e.mover != null, ["scaler"] = e.scaler != null, ["rotater"] = e.rotater != null,
+                });
+            return l;
+        }
 
         public Dictionary<string, object> CamState() => new Dictionary<string, object>
         {
@@ -866,6 +941,29 @@ namespace TkfmPlayer
                     audio.PlayLoopVoice(args[0]); break;
                 case 31: audio.PlayLoopSound(args[0]); break;
                 case 17: LogFn("[op17] 未实现（字段语义未确认）[" + Join(args) + "]"); break;
+                case 51:
+                    return particles.SetParticle((int)Arg(args, 0), (int)Arg(args, 1),
+                        Arg(args, 2) / 100f, Arg(args, 3) / 100f, Arg(args, 4) / 100f,
+                        (int)Arg(args, 5, 1), (float)(Arg(args, 6) / 1000.0), (float)(Arg(args, 7) / 1000.0));
+                case 52:
+                    return particles.SetParticleScale((int)Arg(args, 0),
+                        Arg(args, 1) / 100f, Arg(args, 2) / 100f, Arg(args, 3) / 100f,
+                        (int)Arg(args, 4, 1), (float)(Arg(args, 5) / 1000.0), (float)(Arg(args, 6) / 1000.0));
+                case 53:
+                    return particles.SetParticleRotate((int)Arg(args, 0),
+                        Arg(args, 1) / 100f, Arg(args, 2) / 100f, Arg(args, 3) / 100f,
+                        (int)Arg(args, 4, 1), (float)(Arg(args, 5) / 1000.0), (float)(Arg(args, 6) / 1000.0));
+                case 54:
+                    particles.PlayParticle((int)Arg(args, 0), Arg(args, 1) >= 1, Arg(args, 2) > 0,
+                        Arg(args, 3) > 0, Arg(args, 4, 100) / 100f);
+                    break;
+                case 55:
+                    particles.PlayGroupParticle((int)Arg(args, 0), (int)Arg(args, 1), (int)Arg(args, 2),
+                        (float)(Arg(args, 3) / 1000.0), (int)Arg(args, 4));
+                    break;
+                case 62:
+                    particles.SetParticleSortOrder((int)Arg(args, 0), (int)Arg(args, 1));
+                    break;
                 case 33: return fx.SetBgMask(args);
                 case 9: return OpChangeBg(args, runToken);
                 case 15: return OpWait(args);

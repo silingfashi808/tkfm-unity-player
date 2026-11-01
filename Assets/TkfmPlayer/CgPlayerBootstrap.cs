@@ -159,6 +159,7 @@ namespace TkfmPlayer
                 if (dirty) CamFx.ApplyTransform();
                 Fx?.UpdateBgMask(now);
                 Fx?.Tick(now, dt);
+                Runner?.particles.Update(now, dt);   // op51-55/62 粒子（docs §5.7）
                 Stage.Page?.UpdateTsTween(now);
             }
             Runner?.Tick(now);

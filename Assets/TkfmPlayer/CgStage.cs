@@ -251,6 +251,26 @@ namespace TkfmPlayer
             if (pageBgSprite != null) pageBgSprite.enabled = false;
         }
 
+        // 探针用：bg 相机层的三个精灵整体显隐（粒子渲染检查要把背景清干净）
+        public (bool avg, bool page, bool mask) BgLayerState() =>
+            (avgBgSprite != null && avgBgSprite.enabled,
+             pageBgSprite != null && pageBgSprite.enabled,
+             maskSprite != null && maskSprite.enabled);
+
+        public void SetBgLayersVisible(bool v)
+        {
+            if (avgBgSprite != null) avgBgSprite.enabled = v && avgBgSprite.sprite != null;
+            if (pageBgSprite != null) pageBgSprite.enabled = v && pageBgSprite.sprite != null;
+            if (maskSprite != null && !v) maskSprite.enabled = false;
+        }
+
+        public void RestoreBgLayers(bool avg, bool page, bool mask)
+        {
+            if (avgBgSprite != null) avgBgSprite.enabled = avg && avgBgSprite.sprite != null;
+            if (pageBgSprite != null) pageBgSprite.enabled = page && pageBgSprite.sprite != null;
+            if (maskSprite != null) maskSprite.enabled = mask;
+        }
+
         // op33 BgMask：整屏实色四边形（ImgBGMask 无贴图，只被 color 染色）
         public void ApplyBgMask(float r, float g, float b, float a)
         {

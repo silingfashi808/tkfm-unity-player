@@ -14,6 +14,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using UnityEngine;
@@ -46,6 +47,14 @@ namespace TkfmPlayer
         // ---- page_scripts：页键 -> 剧本号
         public readonly List<KeyValuePair<string, string>> pageScripts = new List<KeyValuePair<string, string>>();
         public List<string> avgbgNames = new List<string>();
+        // ---- avgdata.json（export_unity.py 从 savg 二进制尾部解出，docs §5.7/§5.8）：
+        //      sid -> particleAy / (actorAy+actorClothAy)。没有条目的剧本 = 真值里两表为空。
+        public class ScriptExtra
+        {
+            public int[][] actors = new int[0][];      // [charID, cloth]
+            public int[] particles = new int[0];       // effID[]
+        }
+        readonly Dictionary<string, ScriptExtra> scriptExtras = new Dictionary<string, ScriptExtra>();
 
         public string Lang = "sc";
 
@@ -95,7 +104,40 @@ namespace TkfmPlayer
             avgbgNames.Clear();
             if (man["avgbg"] is JArray ab)
                 foreach (var t in ab) avgbgNames.Add(t.ToString());
+
+            scriptExtras.Clear();
+            string ap = Path.Combine(dataRoot, "avgdata.json");
+            if (File.Exists(ap))
+            {
+                var ad = JObject.Parse(File.ReadAllText(ap));
+                foreach (var kv in ad)
+                {
+                    var se = new ScriptExtra();
+                    if (kv.Value is JObject o)
+                    {
+                        if (o["actors"] is JArray ac)
+                        {
+                            se.actors = new int[ac.Count][];
+                            for (int i = 0; i < ac.Count; i++)
+                            {
+                                var a = (JArray)ac[i];
+                                se.actors[i] = new[] { (int)a[0], (int)a[1] };
+                            }
+                        }
+                        if (o["particles"] is JArray pt)
+                        {
+                            se.particles = new int[pt.Count];
+                            for (int i = 0; i < pt.Count; i++) se.particles[i] = (int)pt[i];
+                        }
+                    }
+                    scriptExtras[kv.Key] = se;
+                }
+            }
         }
+
+        // 剧本的 particleAy / actorAy（无条目 = 真值空表）
+        public ScriptExtra GetScriptExtra(string sid) =>
+            scriptExtras.TryGetValue($"savg{sid}", out var se) ? se : null;
 
         public void LoadText(string lang)
         {
@@ -158,6 +200,22 @@ namespace TkfmPlayer
         public string AlphaPngPath(string texName) => Path.Combine(dataRoot, "alpha_png", texName + ".png");
 
         public string BundlePath(string bundleFile) => Path.Combine(dataRoot, "bundles", bundleFile);
+
+        // 粒子库 bundle（op51-55/op62，docs §5.7）：bundles/ 下 particles_* 与 maindata_*
+        public string[] ParticleBundleFiles()
+        {
+            var dir = Path.Combine(dataRoot, "bundles");
+            if (!Directory.Exists(dir)) return new string[0];
+            return Directory.GetFiles(dir, "*.bundle")
+                .Where(f =>
+                {
+                    var n = Path.GetFileName(f);
+                    return n.StartsWith("particles") || n.StartsWith("maindata");
+                })
+                .Select(Path.GetFileName)
+                .OrderBy(n => n.StartsWith("particles") ? 0 : 1)   // particles 优先
+                .ToArray();
+        }
 
         public float AudioDurationOf(string name) => audioDuration.TryGetValue(name, out var d) ? d : 0f;
 
