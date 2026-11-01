@@ -591,7 +591,7 @@ public static class CgPlayerProbe
         runner.particles.Load(new[] { 61009, 61001, 999999 });
         var plist = runner.particles.list;
         var p0 = plist[0]; var p1 = plist[1]; var pMissing = plist[2];
-        Check("粒子装载 ef61009（bundle + _jp 变体）", p0.gObj != null && p0.particleSys != null,
+        Check("粒子装载 ef61009（bundle + 语言变体）", p0.gObj != null && p0.particleSys != null,
             $"gObj={p0.gObj?.name} ps={p0.particleSys != null} subs={p0.subSystems?.Length ?? 0}");
         Check("粒子装载 ef61001", p1.gObj != null && p1.particleSys != null, $"gObj={p1.gObj?.name}");
         Check("粒子缺失占位保持 effIdx 对齐（ef999999 不存在）", pMissing.gObj == null && pMissing.name == "ef999999",

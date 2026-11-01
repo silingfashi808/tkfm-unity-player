@@ -374,6 +374,7 @@ namespace TkfmPlayer
 
             // 粒子库装载（<PlayAvg>d__321 的 mParticleList 构建，docs §5.7）：
             // particleAy 来自 savg 尾部（avgdata.json）；空表 = 真值无粒子。
+            particles.Suffix = CgParticles.SuffixForLang(data.Lang);   // 语言变体（字体粒子选错=日文字形）
             particles.Load(data.GetScriptExtra(sid)?.particles);
             actors.Load(data.GetScriptExtra(sid)?.actors);
 

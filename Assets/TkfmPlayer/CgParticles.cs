@@ -40,6 +40,20 @@ namespace TkfmPlayer
         public CgStage stage;
         public Action<string> LogFn = s => { };
         public bool FlagOn = true;                 // GData.mAvgParticleFlag（游戏默认开；forcePlay 绕过）
+        /* 语言变体后缀（GetLanguageTranslateName 的播放器等价）。
+         * 粒子库的字体粒子按语言分树：ef61003_jp=日文字形、ef61003(_ct)=HCGText_Chu_ct=粉色「啾」。
+         * base（无后缀）资产本身就是繁中（台湾源资产，base 树里挂 HCGText_*_ct）——库中没有 _cn，
+         * 简中在游戏里走 IsAssetExists 回退到 base，效果同 _ct。默认 _ct 对齐繁中/简中表现。 */
+        public string Suffix = "_ct";
+
+        // 播放器语言 → 粒子变体后缀（CgData.Lang：sc/tc=中、jp、en、kr）
+        public static string SuffixForLang(string lang) => lang switch
+        {
+            "jp" => "_jp",
+            "en" => "_en",
+            "kr" => "_kr",
+            _ => "_ct",                           // sc / tc / 其它 → 中文字形（base 即 _ct 材质）
+        };
         /* 无头批处理没有 PlayerLoop，ParticleSystem 的自动模拟不跑（同 DestroyImmediate 坑，
          * AGENTS.md 踩坑 #8 同类）——CgHeadlessSession 置 true 后由 Update() 手动 Simulate；
          * Play 模式（CgPlayerBootstrap）保持 false 走引擎自动模拟。 */
@@ -153,8 +167,9 @@ namespace TkfmPlayer
                     nameCaches[ab.name] = cache;
                     LogFn($"[particle] {ab.name} 索引 {cache.Count} 个 prefab");
                 }
-                // _jp 变体优先（PlayLanguage=JP 的真值），不过再回退原名
-                if (cache.TryGetValue(name + "_jp", out var p)) return p;
+                // 语言变体优先（GetLanguageTranslateName：origin+后缀），不过回退原名；
+                // 字体粒子（ef61003 等）的语言字形在变体树里，选错后缀会把「啾」放成日文字形
+                if (!string.IsNullOrEmpty(Suffix) && cache.TryGetValue(name + Suffix, out var p)) return p;
                 if (cache.TryGetValue(name, out p)) return p;
             }
             return null;
