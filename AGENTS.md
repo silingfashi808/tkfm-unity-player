@@ -35,6 +35,8 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 | `CgAudioSys.cs` | op10 BGM / op1 语音 / op11/29/30/31 | headless 只记账（Enabled=false）；语音时长用 manifest 实测值 |
 | `CgData.cs` | manifest/剧本/文本/音频索引 | 剧本 JSON 是 `[i, op, [args...]]`；数据目录定位顺序 env → 文件 → 默认路径 |
 | `CgEase.cs` | DOTween Ease 0..31 + 循环类型 | 数值照官方实现，别"优化" |
+| `CgParticles.cs` | op51-55/62 粒子：TParticle 等价、三挂载点、组播 Random/Loop/PingPong、EffectItem 自动停止 | 无头必须 ManualSim（Simulate 会把系统置 paused，守卫用自维护 playing）；PC shader 兜底 Legacy Shaders/Particles/Additive |
+| `CgActors.cs` | op17/63/66 角色层：GSpineCharObj 等价、cb 两层解析+cb00000 兜底、SetColor 非说话者×0.5 | actorRoot 桥接缩放 1600/2688，op 内保持剧本原值；GColor 解色 r=低字节（D18） |
 | `CgHeadlessSession.cs` | 自泵帧无头会话：时钟/spine Update/抓帧/逐 pc 快照/dump/视频 | `Frame()` 的推进顺序 = web 的 requestAnimationFrame 顺序 |
 | `CgPlayerBootstrap.cs` | 交互入口（Play 模式）+ 键位 | 与无头会话共享 Runner/Stage |
 
@@ -64,7 +66,8 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 
 数据目录：`D:/Unity/exp/playerdata`（`TKFM_PLAYERDATA` 环境变量或工程根 `playerdata-path.txt` 可覆盖；
 由工作区 `work/tools/export_unity.py` 生成，**不在本仓库**）。`scripts/ text/ audio/` 引用
-`work/player/public`（只读复用）。
+`work/player/public`（只读复用）。粒子库（particles/maindata bundle）与角色 cb bundle 由
+export_unity.py 拷入 `bundles/`，剧本的 particleAy/actorAy 在 `avgdata.json`（savg 二进制尾部解析）。
 
 与 web 播放器对账（改行为后必跑）：
 
@@ -78,7 +81,7 @@ python work/player/tools/compare_unity_baseline.py   # 30 项全 PASS 为干净
 
 | 项 | 基线 |
 |---|---|
-| CgPlayerProbe | **83/83 PASS**（含 §10.1 D1–D16 差异项断言，2026-10-31 批次1–5） |
+| CgPlayerProbe | **144/144 PASS**（D1–D16 + D18、op51-55/62 粒子 37 条、op17/63/66 角色层 21 条，2026-11-01） |
 | 6 剧本无头全跑（10091/10092/10093/10111/10112/10113） | 全部到结尾、0 错误、pc == cmds |
 | 与 web 逐 pc 对账 | 30/30 PASS（endKind/opCounts/相机 1e-3/页面/显隐结构） |
 | 渲染品红 | 0 |
