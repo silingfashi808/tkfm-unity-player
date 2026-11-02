@@ -490,6 +490,28 @@ namespace TkfmPlayer
                     case 22: OpCgRotate(args); break;
                     case 27: OpCgFov(args); break;
                     case 28: OpCgRotateXYZ(args); break;
+                    case 2:
+                    {
+                        /* docs §5.9（DoShowActor @0x2166214 的 op 块 0x2162ce8 装配）：
+                         *   [actorIdx, showKind, posIdx, scale(缺省 /100=1), actionMs(缺省 kind9?常量:1000),
+                         *    nextEventMs(缺省 0), isGoNext(缺省 0)]。
+                         *   posIdx 必须 ∈ mActorPosAy（预设 [未取到]→校准表）；收尾 = nextEvent>0 且
+                         *   非 isGoNext 时 DelayedCall 推进、否则立即（公共尾部 0x2166974 = ++ + DoAvgEvt）。
+                         *   mTalkWaitMSecs/mTalkTextColor（args[5]/args[6] 的旁路写入）属对白链路，播放器不消费。 */
+                        if (args.Length < 3)
+                        {
+                            LogFn($"[op2] argc={args.Length} < 3，游戏里抛 IndexOutOfRange（D16：跳过）");
+                            break;
+                        }
+                        double wait = actors.ShowActor(
+                            (int)Arg(args, 0), (int)Arg(args, 1), (int)Arg(args, 2),
+                            Arg(args, 3, 100) / 100f,
+                            (float)(Arg(args, 4) / 1000.0),
+                            (float)(Arg(args, 5) / 1000.0),
+                            args.Length > 6 && args[6] == 1);
+                        if (wait > 0) await Sleep(wait);
+                        break;
+                    }
                     case 17:
                     {
                         /* docs §5.8.1：DoCharPosScaleSet(actorIdx, posX, posY 原值,
@@ -994,6 +1016,13 @@ namespace TkfmPlayer
                     if (!cgModeOpen) { LogFn("[voice3d] 非 CG 模式（mIsCgMode=false），跳过"); break; }
                     audio.PlayLoopVoice(args[0]); break;
                 case 31: audio.PlayLoopSound(args[0]); break;
+                case 2:
+                    if (args.Length < 3) { LogFn($"[op2] argc={args.Length} < 3，跳过"); return -1d; }
+                    return actors.ShowActor((int)Arg(args, 0), (int)Arg(args, 1), (int)Arg(args, 2),
+                        Arg(args, 3, 100) / 100f,
+                        (float)(Arg(args, 4) / 1000.0),
+                        (float)(Arg(args, 5) / 1000.0),
+                        args.Length > 6 && args[6] == 1);
                 case 17:
                     if (args.Length < 6) { LogFn($"[op17] argc={args.Length} < 6，跳过"); return -1d; }
                     return actors.CharPosScale((int)Arg(args, 0),

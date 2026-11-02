@@ -38,6 +38,9 @@ namespace TkfmPlayer
         public CgTween mover, scaler;          // op17 的位移/缩放（游戏不 Kill 旧的，播放器按
                                                // "新补间覆盖"单槽处理——视觉等价，语料无叠发场景）
         public Vec moverTo, scalerTo;
+        public CgTween fader;                  // op2 的 FadeAlpha（skeleton.A from→to）
+        public float fadeFrom, fadeTo;
+        public bool pendingHide;               // 淡出/滑出补间完成后 SetActive(false)
         public float CalibK = 1f;              // 立绘显示高度校准系数（[未取到] showScale 的替代）
     }
 
@@ -337,7 +340,117 @@ namespace TkfmPlayer
 
         // ---------------------------------------------------------------- 显隐 / 每帧
 
-        // GSpineCharObj.Show/Hide = SetGobjActive（op2 的最小原语；op2 的完整 9 kind 在后续迭代）
+        // ---------------------------------------------------------------- op2 DoShowActor
+
+        // 位置预设（mActorPosAy [未取到] 的校准表）：语料 posIdx 只有 0/1/2。
+        // 游戏 UI 像素系（2688 高），三机位 x=-400/0/+400、y=-500（立绘中腰偏下）。
+        // 滑入/滑出的屏外起点也是 GData 静态 [未取到]，按屏外 ±1400 校准（半宽 605 的 2.3 倍）。
+        public static readonly (float x, float y)[] PosPresets = { (-400f, -500f), (0f, -500f), (400f, -500f) };
+        public const float OffscreenX = 1400f, OffscreenY = -2000f;
+
+        // DoShowActor @0x2166214（docs §5.9）。actionSec/nextSec 单位秒（op 块已 /1000）。
+        // 返回阻塞 ms：nextSec>0 且 !isGoNext → nextSec*1000（DelayedCall 推进）；否则 0（立即）。
+        public double ShowActor(int actorIdx, int kind, int posIdx, float scaleX, float actionSec, float nextSec, bool isGoNext)
+        {
+            var a = InRange(actorIdx);
+            if (a == null || a.transChar == null) return -1;   // CheckIdxInAyRange 静默
+            if (posIdx < 0 || posIdx >= PosPresets.Length)
+            {
+                LogFn($"[op2] posIdx={posIdx} 超出预设表（语料只用 0..2），按 0 处理");
+                posIdx = 0;
+            }
+            var (px, py) = PosPresets[posIdx];
+            // actionSecond：kind1 强制 0.2（0x21663a4 块的 fcsel s8, 0.2, arg，常量 0xbe1a38）；
+            // 其余 >0 取 arg，<=0 缺省：kind9 的合并点常量 [未取到] 按 0.3、其它 1.0（0x21649c4）
+            float dur = kind == 1 ? 0.2f
+                      : actionSec > 0 ? actionSec
+                      : kind == 9 ? 0.3f : 1.0f;
+            a.mover = null; a.scaler = null; a.fader = null; a.pendingHide = false;
+            var cur = a.transChar.localPosition;
+            Vec slideFrom = Vec.Of(cur.x, cur.y, 0), slideTo = Vec.Of(px, py, 0);
+
+            switch (kind)
+            {
+                case 1: // Show：SetPosScale + Show + FadeAlpha(0→1, 0.2s 固定)
+                case 7: // FadeIn：同块；fade 时长取 actionSec（缺省 1.0）
+                    PlaceAndShow(a, px, py, scaleX);
+                    StartFade(a, 0f, 1f, dur);
+                    break;
+                case 2: // Hide：SetGobjActive(false)，无补间（0x21664f0 块）
+                    a.Root.SetActive(false);
+                    a.visible = false;
+                    break;
+                case 3: // RtoLShow：从屏右滑入（起点=GData 静态 Vector3 [未取到]→校准屏外）
+                    PlaceAndShow(a, OffscreenX, py, scaleX);
+                    StartFade(a, 0f, 1f, dur);
+                    slideFrom = Vec.Of(OffscreenX, py, 0);
+                    break;
+                case 4: // LtoRShow：从屏左滑入
+                    PlaceAndShow(a, -OffscreenX, py, scaleX);
+                    StartFade(a, 0f, 1f, dur);
+                    slideFrom = Vec.Of(-OffscreenX, py, 0);
+                    break;
+                case 5: // HideToR：滑向屏右 + 淡出 + 落幕 Hide
+                case 6: // HideToL：滑向屏左
+                {
+                    float sx = kind == 5 ? OffscreenX : -OffscreenX;
+                    slideFrom = Vec.Of(cur.x, cur.y, 0);
+                    slideTo = Vec.Of(sx, cur.y, 0);
+                    StartFade(a, 1f, 0f, dur);
+                    a.pendingHide = true;
+                    break;
+                }
+                case 8: // FadeOut：原地淡出 + 落幕 Hide
+                    StartFade(a, 1f, 0f, dur);
+                    a.pendingHide = true;
+                    break;
+                case 9: // HideToD：滑向屏下 + 淡出 + 落幕 Hide
+                    slideFrom = Vec.Of(cur.x, cur.y, 0);
+                    slideTo = Vec.Of(cur.x, OffscreenY, 0);
+                    StartFade(a, 1f, 0f, dur);
+                    a.pendingHide = true;
+                    break;
+                default:
+                    LogFn($"[op2] kind={kind} 未定义，按 Show 处理");
+                    PlaceAndShow(a, px, py, scaleX);
+                    StartFade(a, 0f, 1f, dur);
+                    break;
+            }
+            if (kind is 3 or 4 or 5 or 6 or 9)
+            {
+                a.mover = new CgTween
+                {
+                    t0 = CgCameraFx.ClockMs, dur = Math.Max(1, dur * 1000.0),
+                    ease = 1, loop = CgLoop.None, from = slideFrom, to = slideTo,
+                };
+                a.moverTo = slideTo;
+            }
+            LogFn($"[op2] {a.assetName} kind={kind} pos={posIdx}({px:F0},{py:F0}) scale={scaleX:F2} dur={dur:F2}s "
+                  + $"next={nextSec:F3}s isGoNext={isGoNext}");
+            return nextSec > 0 && !isGoNext ? nextSec * 1000.0 : 0;
+        }
+
+        void PlaceAndShow(CgActor a, float px, float py, float scaleX)
+        {
+            a.transChar.localPosition = new Vector3(px, py, 0);
+            a.transChar.localScale = new Vector3(scaleX, scaleX, 1f);   // SetPosScale：localPosition+localScale
+            a.Root.SetActive(true);
+            a.visible = true;
+        }
+
+        // GSpineCharObj.FadeAlpha(from, to, spendSecs, cb)：skeleton.A 补间
+        void StartFade(CgActor a, float from, float to, float dur)
+        {
+            if (a.SAnim != null && a.SAnim.skeleton != null) a.SAnim.skeleton.A = from;
+            a.fader = new CgTween
+            {
+                t0 = CgCameraFx.ClockMs, dur = Math.Max(1, dur * 1000.0),
+                ease = 1, loop = CgLoop.None, from = Vec.Of(from), to = Vec.Of(to),
+            };
+            a.fadeFrom = from; a.fadeTo = to;
+        }
+
+        // GSpineCharObj.Show/Hide = SetGobjActive（探针/内部原语）
         public void SetVisible(int actorIdx, bool v)
         {
             var a = InRange(actorIdx);
@@ -395,6 +508,17 @@ namespace TkfmPlayer
                     if (s.done) a.scaler = null;
                     touched = true;
                 }
+                if (a.fader != null && a.SAnim != null && a.SAnim.skeleton != null)
+                {
+                    var fs = a.fader.At(now);
+                    a.SAnim.skeleton.A = a.fadeFrom + (a.fadeTo - a.fadeFrom) * fs.k;
+                    if (fs.done)
+                    {
+                        a.fader = null;
+                        if (a.pendingHide) { a.Root.SetActive(false); a.visible = false; a.pendingHide = false; }
+                    }
+                    touched = true;
+                }
                 if (a.SAnim != null && a.visible)
                 {
                     if (ManualSim)
@@ -402,7 +526,7 @@ namespace TkfmPlayer
                         a.SAnim.Update(animDt);
                         a.SAnim.LateUpdate();
                     }
-                    touched |= a.mover != null || a.scaler != null;
+                    touched |= a.mover != null || a.scaler != null || a.fader != null;
                 }
                 dirty |= touched;
             }

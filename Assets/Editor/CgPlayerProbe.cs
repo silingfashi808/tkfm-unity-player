@@ -837,6 +837,46 @@ public static class CgPlayerProbe
         Check("op17 渲染：角色立绘进画面（painted>0）", fsA.painted > 0, $"painted={fsA.painted}");
         Check("op17 渲染：无品红（spine 材质管线复用）", fsA.magenta == 0, $"magenta={fsA.magenta}");
 
+        // ---------------- op2 ShowActor（docs §5.9，9 种 kind）
+        double exWaitMs = 0;
+        var r2 = (double)ex(2, new[] { 10, 1, 1 });                       // kind1 Show，posIdx=1
+        Check("op2 kind1 Show：立即可见 + 校准机位（0,-500）", a0.visible
+            && MathF.Abs(a0.transChar.localPosition.x) < 1e-3
+            && MathF.Abs(a0.transChar.localPosition.y + 500) < 1e-3,
+            $"visible={a0.visible} pos=({a0.transChar.localPosition.x:F0},{a0.transChar.localPosition.y:F0}) wait={r2}");
+        s.Pump(350);
+        Check("op2 kind1 Show：0.2s 淡入完成（skeleton.A≈1）", MathF.Abs(a0.SAnim.skeleton.A - 1f) < 0.02f,
+            $"A={a0.SAnim.skeleton.A:F3}");
+        ex(2, new[] { 10, 2, 1 });                                        // kind2 Hide
+        Check("op2 kind2 Hide：立即隐藏", !a0.visible && !a0.Root.activeSelf);
+        ex(2, new[] { 10, 3, 1, 0, 600 });                                // kind3 RtoLShow
+        Check("op2 kind3 RtoLShow：从屏右起点出发", a0.visible
+            && MathF.Abs(a0.transChar.localPosition.x - CgActors.OffscreenX) < 1e-3,
+            $"pos.x={a0.transChar.localPosition.x:F0}");
+        s.Pump(750);
+        Check("op2 kind3 滑入到位（x→0）+ 不透明", MathF.Abs(a0.transChar.localPosition.x) < 1f
+            && a0.mover == null && a0.SAnim.skeleton.A > 0.98f,
+            $"pos.x={a0.transChar.localPosition.x:F1} A={a0.SAnim.skeleton.A:F3}");
+        ex(2, new[] { 10, 5, 1, 0, 400 });                                // kind5 HideToR
+        s.Pump(550);
+        Check("op2 kind5 HideToR：滑出后落幕隐藏", !a0.visible
+            && MathF.Abs(a0.transChar.localPosition.x - CgActors.OffscreenX) < 1f,
+            $"visible={a0.visible} pos.x={a0.transChar.localPosition.x:F0}");
+        exWaitMs = (double)ex(2, new[] { 10, 7, 1, 0, 0, 800, 0 });       // kind7 FadeIn + nextEvent=800ms
+        Check("op2 kind7 nextEvent>0 → 阻塞 800ms（DelayedCall 推进）", MathF.Abs((float)exWaitMs - 800) < 1e-3,
+            $"wait={exWaitMs}");
+        s.Pump(900);
+        exWaitMs = (double)ex(2, new[] { 10, 7, 1, 0, 0, 800, 1 });       // isGoNext=1 → 立即
+        Check("op2 isGoNext=1 → 立即推进", MathF.Abs((float)exWaitMs) < 1e-3, $"wait={exWaitMs}");
+        s.Pump(200);
+        ex(2, new[] { 10, 9, 1, 0, 400 });                                // kind9 HideToD
+        s.Pump(550);
+        Check("op2 kind9 HideToD：滑向屏下并落幕", !a0.visible
+            && MathF.Abs(a0.transChar.localPosition.y - CgActors.OffscreenY) < 1f,
+            $"visible={a0.visible} pos.y={a0.transChar.localPosition.y:F0}");
+        var rOob2 = ex(2, new[] { 99, 1, 1 });
+        Check("op2 越界 actorIdx 静默（返回 -1）", rOob2 is double db9 && db9 == -1, $"ret={rOob2}");
+
         // ---------------- 汇总
         Debug.Log($"[PROBE-SUMMARY] pass={Pass.Count} fail={Fail.Count}");
         if (Fail.Count > 0) Debug.Log("[PROBE-FAILS] " + string.Join(" | ", Fail));
