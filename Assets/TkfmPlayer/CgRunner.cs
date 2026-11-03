@@ -676,10 +676,13 @@ namespace TkfmPlayer
         // ShowCGPic @0x216e404：0=卸载 / 同 id=切换（显隐翻转 + 机位照跑）/ 其它=换页
         async Task HandleCg(int[] args, int token)
         {
+            /* ShowCGPic 固定动作的精确序（docs §4.3，2026-11-03 修正）：三个 id 分支先走，
+             * 分支尾部的 OpenCGMode 在 0x216e630 的 mIsCgMode 门**之前**——
+             *   新装载 / 同 id 重显示（OpenCGMode(true)）→ 门开 → HideAllActor 等固定动作执行
+             *   同 id 可见→隐藏 / 卸载（OpenCGMode(false)）→ 门关 → 固定动作整段跳过
+             * 旧实现用分支前的旧 cgModeOpen 判定：首载 CG 时错跳 HideAllActor（验收反馈
+             * 'cg10282 角色 spine 全程不消失'的根因），同 id 隐藏分支又错跑。 */
             int id = args.Length > 0 ? args[0] : 0;
-            // ShowCGPic 固定动作（docs §4.3）：mIsCgMode 为真时 HideAllActor()（+ HideTalk）。
-            // 角色层为空时无操作，不影响 30/30 对账基线。
-            if (cgModeOpen) actors.HideAll();
             if (id == 0)
             {
                 // 真值：隐藏当前 CG → OpenCGMode(false) → mNowCgPicID=0；
@@ -697,10 +700,11 @@ namespace TkfmPlayer
                 }
                 else
                 {
-                    // Show + OpenCGMode(true) → 机位/收尾照跑（in-dict：push/roll 都写）
+                    // Show + OpenCGMode(true) → 门开 → 固定动作（HideAllActor）+ 机位/收尾照跑
                     stage.SetWorldVisible(true);
                     cgVisible = true;
                     cgModeOpen = true;
+                    actors.HideAll();
                     ApplyCgLoadCamera(args, inDict: true);
                     LogFn($"[cg] 重新显示 cg{id}（机位照跑）");
                 }
@@ -718,6 +722,7 @@ namespace TkfmPlayer
             cgModeOpen = true;
             stage.SetWorldVisible(true);
             cgCreated.Add(id);
+            actors.HideAll();                 // OpenCGMode(true) 在门之前 → 首载也执行 HideAllActor
             ApplyCgLoadCamera(args, inDict);
             LogFn($"[cg] show {key}{(inDict ? "（重显示：push 写入）" : "（新装载：transCG 从 (0,0,0) 起）")}");
         }

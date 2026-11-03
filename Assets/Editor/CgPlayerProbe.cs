@@ -818,14 +818,27 @@ public static class CgPlayerProbe
         Check("op66 enable=true → 静态 lerp 色（占位灰 0.5）",
             MathF.Abs(a0.setColor.r - 0.5f) < 1e-4, $"setColor.r={a0.setColor.r:F2}");
 
-        // op16 装载 CG 的固定动作含 HideAllActor（docs §4.3）。此处 cgModeOpen=true
-        // （D14 重显示后粒on段未动 op16）；cg10112 当前可见 → 这条 op16 走"同 id 隐藏"分支，
-        // 但固定动作（HideAllActor）在该分支之前。
+        // op16 的 HideAllActor 门（docs §4.3 精确序：分支内 OpenCGMode → 0x216e630 门）。
+        // 进入本段时 cg10112 = 可见（D14 重显示后无人动过 op16）。
         runner.actors.ProbeShow(0);
         Check("op16 前置：actor 已点亮", a0.visible);
-        ex(16, new[] { 10112, 0, 0, 0, 0, 0, 0, 1 });
+        ex(16, new[] { 10112, 0, 0, 0, 0, 0, 0, 1 });      // 同 id 当前可见 → 隐藏分支（OpenCGMode(false)）
         s.Pump(100);
-        Check("op16 装载 CG 隐藏全部角色（ShowCGPic 固定动作）", !a0.visible && !a0.Root.activeSelf,
+        Check("op16 同 id 隐藏分支不跑 HideAllActor（门关，真值如此）", a0.visible,
+            $"visible={a0.visible}");
+        ex(16, new[] { 0, 0, 0 });                          // 卸载（OpenCGMode(false)，门关）
+        s.Pump(50);
+        runner.actors.ProbeShow(0);
+        ex(16, new[] { 10112, 0, 0, 0, 0, 0, 0, 1 });      // nowCgId=0 → 新装载分支（OpenCGMode(true)）
+        s.Pump(100);
+        Check("op16 新装载分支执行 HideAllActor（首载也隐藏，cg10282 验收项）", !a0.visible && !a0.Root.activeSelf,
+            $"visible={a0.visible} active={a0.Root.activeSelf}");
+        runner.actors.ProbeShow(0);
+        ex(16, new[] { 10112, 0, 0, 0, 0, 0, 0, 1 });      // 同 id 可见 → 隐藏分支（CG 隐藏、actor 保持）
+        s.Pump(100);
+        ex(16, new[] { 10112, 0, 0, 0, 0, 0, 0, 1 });      // 同 id 当前已隐藏 → 重显示分支（OpenCGMode(true)）
+        s.Pump(100);
+        Check("op16 重显示分支执行 HideAllActor（门开）", !a0.visible && !a0.Root.activeSelf,
             $"visible={a0.visible} active={a0.Root.activeSelf}");
 
         // 渲染检查：点亮 cb10009_0 + 移到画面中央 → 有像素、无品红

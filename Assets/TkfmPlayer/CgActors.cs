@@ -461,11 +461,13 @@ namespace TkfmPlayer
 
         public void HideAll()
         {
+            int n = 0;
             foreach (var a in list)
             {
-                if (a.Root != null && a.visible) { a.Root.SetActive(false); }
+                if (a.Root != null && a.visible) { a.Root.SetActive(false); n++; }
                 a.visible = false;
             }
+            if (n > 0) LogFn($"[actor] HideAllActor x{n}（ShowCGPic 固定动作）");
         }
 
         // 探针钩子：绕过 op2 直接点亮某个 actor（等价 Show()），只用于单 op 验证
