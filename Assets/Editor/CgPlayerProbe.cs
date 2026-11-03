@@ -890,6 +890,35 @@ public static class CgPlayerProbe
         var rOob2 = ex(2, new[] { 99, 1, 1 });
         Check("op2 越界 actorIdx 静默（返回 -1）", rOob2 is double db9 && db9 == -1, $"ret={rOob2}");
 
+        // ---------------- 开场 initBg/initBgm（PlayAvg 装载完成态，d__321.MoveNext @0x21afadc–0x21afc14）
+        // 独立暂停会话：StartScript 同步段（装载+开场应用）跑完即停在第一条指令前，可直接断言。
+        var s2 = new CgHeadlessSession { ScriptId = "10282", Lang = "sc", Speed = 1f, PausedStart = true };
+        s2.Run();
+        if (s2.Runner == null)
+        {
+            Check("initBg 开场应用", false, "session 未创建");
+        }
+        else
+        {
+            var ex2 = s2.Data.GetScriptExtra("10282");
+            Check("avgdata 解析 initBg/initBgm（savg10282 = 18/7）",
+                ex2 != null && ex2.initBg == 18 && ex2.initBgm == 7,
+                $"initBg={ex2?.initBg} initBgm={ex2?.initBgm}");
+            Check("开场 initBg 上屏（bg0018）", s2.Stage.AvgBgLoaded == "bg0018",
+                $"AvgBgLoaded={s2.Stage.AvgBgLoaded}");
+            Check("开场 initBgm 记账（bgm007）", s2.Audio.BgmState().id == 7,
+                $"bgmId={s2.Audio.BgmState().id}");
+            // op9 真图装载（playerdata/avgbg 现已 166 张全量）+ id=0 = 清空（bg0000 无图 → null）
+            var t9 = s2.Runner.Exec(9, new[] { 4 });
+            if (t9 is Task tt9) Spin(tt9);
+            Check("op9 装载真实背景（bg0004）", s2.Stage.AvgBgLoaded == "bg0004",
+                $"AvgBgLoaded={s2.Stage.AvgBgLoaded}");
+            var t9z = s2.Runner.Exec(9, new[] { 0 });
+            if (t9z is Task tt9z) Spin(tt9z);
+            Check("op9 id=0 清空（bg0000 无图 → null）", s2.Stage.AvgBgLoaded == null,
+                $"AvgBgLoaded={s2.Stage.AvgBgLoaded}");
+        }
+
         // ---------------- 汇总
         Debug.Log($"[PROBE-SUMMARY] pass={Pass.Count} fail={Fail.Count}");
         if (Fail.Count > 0) Debug.Log("[PROBE-FAILS] " + string.Join(" | ", Fail));

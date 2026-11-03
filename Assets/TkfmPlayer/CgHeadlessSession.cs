@@ -77,6 +77,14 @@ namespace TkfmPlayer
                 Runner.Log(s2);
                 Stage.LogFn(s2);
             };
+            // Stage/Audio 自身的日志（[bg] set / [actor] 装载 / [slots] 等）也要进 debugLog，
+            // 否则 dump / 剧本级单测（script_checks）看不到它们（2026-11-04：之前只进控制台）
+            Stage.LogFn = s2 =>
+            {
+                UnityEngine.Debug.Log("[TKFM] " + s2);
+                Runner.Log(s2);
+            };
+            Audio.LogFn = Stage.LogFn;           // Audio 的 [bgm]/[se] 行同样进 debugLog
 
             if (!string.IsNullOrEmpty(ShotsDir)) Directory.CreateDirectory(ShotsDir);
             if (!string.IsNullOrEmpty(Aspect) && Aspect != "20:9") Stage.SetAspect(Aspect);

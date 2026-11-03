@@ -47,12 +47,15 @@ namespace TkfmPlayer
         // ---- page_scripts：页键 -> 剧本号
         public readonly List<KeyValuePair<string, string>> pageScripts = new List<KeyValuePair<string, string>>();
         public List<string> avgbgNames = new List<string>();
-        // ---- avgdata.json（export_unity.py 从 savg 二进制尾部解出，docs §5.7/§5.8）：
-        //      sid -> particleAy / (actorAy+actorClothAy)。没有条目的剧本 = 真值里两表为空。
+        // ---- avgdata.json（export_unity.py 从 savg 二进制头部+尾部解出，docs §5.7/§5.8）：
+        //      sid -> initBgPicID/initBgmID / particleAy / (actorAy+actorClothAy)。
+        //      没有条目的剧本 = 真值里各表为空、开场不设背景。
         public class ScriptExtra
         {
             public int[][] actors = new int[0][];      // [charID, cloth]
             public int[] particles = new int[0];       // effID[]
+            public int initBg;                         // savg 头部 initBgPicID（TAvgData+0x16）
+            public int initBgm;                        // savg 头部 initBgmID（TAvgData+0x18）
         }
         readonly Dictionary<string, ScriptExtra> scriptExtras = new Dictionary<string, ScriptExtra>();
 
@@ -129,6 +132,8 @@ namespace TkfmPlayer
                             se.particles = new int[pt.Count];
                             for (int i = 0; i < pt.Count; i++) se.particles[i] = (int)pt[i];
                         }
+                        se.initBg = (int?)o["initBg"] ?? 0;
+                        se.initBgm = (int?)o["initBgm"] ?? 0;
                     }
                     scriptExtras[kv.Key] = se;
                 }

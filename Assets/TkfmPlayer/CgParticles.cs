@@ -141,14 +141,22 @@ namespace TkfmPlayer
                 {
                     try
                     {
-                        var bytes = File.ReadAllBytes(stage.Data.BundlePath(f));
+                        var path = stage.Data.BundlePath(f);
+                        // 进程级缓存（CgStage.SharedBundles）：多剧本批跑会话 2+ 的粒子库
+                        // bundle 不复用就 LoadFromMemory 返回 null（2026-11-04）
+                        if (CgStage.SharedBundles.TryGetValue(path, out var cached) && cached)
+                        {
+                            bundles.Add(cached);
+                            continue;
+                        }
+                        var bytes = File.ReadAllBytes(path);
                         if (bytes.Length > 8 && bytes[1] == 'U' && System.Text.Encoding.ASCII.GetString(bytes, 1, 7) == "UnityFS")
                         {
                             var b2 = new byte[bytes.Length - 1];
                             Buffer.BlockCopy(bytes, 1, b2, 0, b2.Length);
                             bytes = b2;                     // 资源解密：1 字节前缀
                         }
-                        var ab = AssetBundle.LoadFromMemory(bytes);
+                        var ab = CgStage.LoadBundleShared(path, bytes);
                         if (ab != null) bundles.Add(ab);
                         else LogFn($"[particle] bundle 加载失败 {f}");
                     }

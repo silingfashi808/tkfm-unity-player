@@ -208,7 +208,10 @@ namespace TkfmPlayer
             Fit(avgBgSprite, avgBgSprite.sprite.texture.width, avgBgSprite.sprite.texture.height);
         }
 
-        // op9 ChangeBgPic：SetBGPic(id) → bg{0:D4}；id 找不到 = 空白（真值贴图 null）
+        // op9 ChangeBgPic / 开场 initBg 共用的落点：SetBGPic(id) → bg{0:D4}。
+        // id 找不到 = 空白（真值贴图 null）。AvgBgLoaded 供探针/剧本级断言读取（两侧同名标记 [bg] set）。
+        public string AvgBgLoaded { get; private set; }   // 当前已装载的 bgNNNN；未装载/清空 = null
+
         public bool SetAvgBg(int id)
         {
             string name = $"bg{id:D4}";
@@ -217,18 +220,22 @@ namespace TkfmPlayer
             if (tex == null)
             {
                 if (avgBgSprite != null) avgBgSprite.enabled = false;
+                AvgBgLoaded = null;
                 LogFn($"[bg] 未导出 {name}（真值此时贴图为 null）");
                 return false;
             }
             avgBgSprite.sprite = MakeSprite(tex);
             avgBgSprite.enabled = true;
             FitAvgBg();
+            AvgBgLoaded = name;
+            LogFn($"[bg] set {name}");
             return true;
         }
 
         public void ClearAvgBg()
         {
             if (avgBgSprite != null) avgBgSprite.enabled = false;
+            AvgBgLoaded = null;
         }
 
         // 页面背景：cgbg<pageid>（manifest.background，已导出 straight PNG）
@@ -291,10 +298,30 @@ namespace TkfmPlayer
 
         // ------------------------------------------------------------ bundle / prefab
 
+        // 进程级 AssetBundle 缓存（2026-11-04）：Unity 同一进程里同一内容的 bundle 只能
+        // LoadFromMemory 一次，第二次直接返回 null —— 多剧本批跑（CgPlayerCli --scripts）从
+        // 第 2 个会话起，cb/粒子库/上一会话已载过的 bundle 全部"加载失败"（单剧本模式永远
+        // 只跑一个会话，所以之前从没暴露）。无头批跑复用 bundle 对象是安全的：prefab 都是
+        // Instantiate 出来的实例，源资产只读；编辑器域重载会清掉静态表。
+        public static readonly Dictionary<string, AssetBundle> SharedBundles = new Dictionary<string, AssetBundle>();
+
+        public static AssetBundle LoadBundleShared(string path, byte[] stripped)
+        {
+            if (SharedBundles.TryGetValue(path, out var cached) && cached) return cached;
+            var loaded = AssetBundle.LoadFromMemory(stripped);
+            if (loaded != null) SharedBundles[path] = loaded;
+            return loaded;
+        }
+
         public AssetBundle LoadBundle(string bundleFile)
         {
             if (bundles.TryGetValue(bundleFile, out var ab) && ab) return ab;
             string path = data.BundlePath(bundleFile);
+            if (SharedBundles.TryGetValue(path, out var shared) && shared)
+            {
+                bundles[bundleFile] = shared;
+                return shared;
+            }
             byte[] bytes = File.ReadAllBytes(path);
             if (bytes.Length > 8 && bytes[1] == 'U' && System.Text.Encoding.ASCII.GetString(bytes, 1, 7) == "UnityFS")
             {
@@ -302,7 +329,7 @@ namespace TkfmPlayer
                 Buffer.BlockCopy(bytes, 1, b, 0, b.Length);
                 bytes = b;                               // 资源解密：1 字节前缀
             }
-            var loaded = AssetBundle.LoadFromMemory(bytes);
+            var loaded = LoadBundleShared(path, bytes);
             if (loaded == null) throw new InvalidOperationException("AssetBundle.LoadFromMemory 失败: " + bundleFile);
             bundles[bundleFile] = loaded;
             LogFn($"[bundle] {bundleFile} loaded ({bytes.Length} B)");

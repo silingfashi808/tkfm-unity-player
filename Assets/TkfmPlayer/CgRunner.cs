@@ -382,6 +382,24 @@ namespace TkfmPlayer
             var first = FirstCgPage();
             if (first != null && !data.HasPage(first)) LogFn($"[preload] 缺少页面 {first}");
 
+            // PlayAvg 装载完成态的固定开场（d__321.MoveNext @0x21afadc–0x21afc14，先于任何指令）：
+            //   PlayMusic(initBgmID) 无条件（0x24f6a28）；initBgPicID != 0 → SetBGPic(initBg, fadeAlpha:true)
+            //   （0x216e2d0 w2=1）。initBg == 0 是 cbz 跳过 = "不动背景"，与 op9 的 id=0=清空语义不同。
+            //   游戏的 fade 走 FadeAlpha(0.5s)：两侧播放器统一直设 alpha=1（对账确定性，偏差记录 docs §10.2）。
+            //   op7 ChangeAvg 每次都重跑 PlayAvg，所以这条不问 resetPage，每次 StartScript 都应用。
+            var extra = data.GetScriptExtra(sid);
+            audio.PlayBgm(extra?.initBgm ?? 0);
+            LogFn($"[initbgm] bgm{(extra?.initBgm ?? 0):D3}");
+            if ((extra?.initBg ?? 0) != 0)
+            {
+                stage.SetAvgBg(extra.initBg);
+                LogFn($"[initbg] bg{extra.initBg:D4}");
+            }
+            else
+            {
+                LogFn("[initbg] -");
+            }
+
             running = true;
             try { await Execute(token); }
             catch (Exception e) { LogFn($"[error] {(e is OperationCanceledException ? "canceled" : e.ToString())}"); running = false; }

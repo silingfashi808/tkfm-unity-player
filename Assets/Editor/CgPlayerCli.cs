@@ -2,6 +2,8 @@
 //   Unity.exe -batchmode -projectPath D:/Unity/exp/p3895 \
 //     -executeMethod CgPlayerCli.Run -logFile out/cli.log \
 //     -- --script 10091 --dump D:/Unity/exp/out/cli/10091.json --shots D:/Unity/exp/out/cli
+// 多剧本循环（剧本级回归一次 Unity 启动跑完；--dump 用 {sid} 占位）：
+//   -- --scripts 10091,10282,11302 --dump "D:/Unity/exp/out/cli/{sid}.json"
 // 退出码：0 = 剧本跑到结尾（natural / fade-do-stop）且无 fatal；1 = 失败。
 using System;
 using UnityEditor;
@@ -13,7 +15,32 @@ public static class CgPlayerCli
     public static void Run()
     {
         var args = ParseAfterDashDash();
+        // 多剧本模式：--scripts a,b,c（--dump 里 {sid} 会被替换；其余参数逐会话复用）
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "--scripts")
+            {
+                RunScripts(Next(args, ref i), args);
+                return;
+            }
+        }
         var s = new CgHeadlessSession();
+        Apply(s, args);
+        try
+        {
+            s.Run();
+        }
+        catch (Exception e)
+        {
+            Debug.LogException(e);
+            s.Fatal = e.ToString();
+        }
+        Debug.Log($"[CLI] exit={s.ExitCode} endKind={s.EndKind} fatal={s.Fatal}");
+        EditorApplication.Exit(s.ExitCode);
+    }
+
+    static void Apply(CgHeadlessSession s, string[] args)
+    {
         for (int i = 0; i < args.Length; i++)
         {
             switch (args[i])
@@ -35,17 +62,37 @@ public static class CgPlayerCli
                 case "--video-max-seconds": s.VideoMaxSeconds = double.Parse(Next(args, ref i)); break;
             }
         }
-        try
+    }
+
+    // 多剧本循环：每个剧本一个独立会话（fresh CgData/CgStage，等价于逐次单跑）；
+    // --dump 的 {sid} 占位符替换成剧本号。任一剧本失败 → 整体退出码 1。
+    static void RunScripts(string list, string[] args)
+    {
+        int bad = 0;
+        foreach (var raw in list.Split(','))
         {
-            s.Run();
+            var sid = raw.Trim();
+            if (sid.Length == 0) continue;
+            var s = new CgHeadlessSession();
+            Apply(s, args);
+            s.ScriptId = sid;
+            if (!string.IsNullOrEmpty(s.DumpPath) && s.DumpPath.Contains("{sid}"))
+                s.DumpPath = s.DumpPath.Replace("{sid}", sid);
+            var t0 = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                s.Run();
+            }
+            catch (Exception e)
+            {
+                Debug.LogException(e);
+                s.Fatal = e.ToString();
+            }
+            t0.Stop();
+            Debug.Log($"[CLI] savg{sid} exit={s.ExitCode} endKind={s.EndKind} fatal={s.Fatal} wall={t0.ElapsedMilliseconds}ms");
+            if (s.ExitCode != 0) bad++;
         }
-        catch (Exception e)
-        {
-            Debug.LogException(e);
-            s.Fatal = e.ToString();
-        }
-        Debug.Log($"[CLI] exit={s.ExitCode} endKind={s.EndKind} fatal={s.Fatal}");
-        EditorApplication.Exit(s.ExitCode);
+        EditorApplication.Exit(bad == 0 ? 0 : 1);
     }
 
     // 会话内延迟应用的画幅（Stage 建好后再 SetAspect）

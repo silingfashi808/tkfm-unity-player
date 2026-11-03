@@ -27,7 +27,7 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 
 | 文件 | 职责 | 改动高风险点 |
 |---|---|---|
-| `CgRunner.cs` | execute() 主循环 + 全部 op 分派 + 打字机/推进/自动/快进 | op 语义必须与 web 播放器 `work/player/src/main.js` 逐行对应；阻塞/非阻塞规则在注释里有机器码出处 |
+| `CgRunner.cs` | execute() 主循环 + 全部 op 分派 + 打字机/推进/自动/快进 + **StartScript 开场应用（D21：PlayMusic(initBgm) + initBg≠0 时 SetAvgBg）** | op 语义必须与 web 播放器 `work/player/src/main.js` 逐行对应；阻塞/非阻塞规则在注释里有机器码出处；开场时序出处 d__321.MoveNext @0x21afadc–0x21afc14 |
 | `CgCameraFx.cs` | 相机 rig + 四条独立补间 + 32 种 Ease + mode5 运动视差 + 震动 | op26/20/21/22/27/28 的 mode 边界（0..5 / 0..4）；**越界 = 冻结该通道**（Kill 在 cmp 之前，docs §10.1 D15） |
 | `CgPage.cs` | 单页：prefab 实例化、Slot_nn 编号表+装载期硬关、op23/24/25/64/65 | **`FixAllMaterialsInPlace()` 是就地替换**——不要改回"克隆赋回 renderer"（会被 mesh 重建覆盖成品红） |
 | `CgStage.cs` | 三相机分层、背景/遮罩精灵、bundle 加载（剥前缀）、抓帧 | op33 遮罩要 `FitMask()` 铺满；`Background`/`Censors` 节点禁用逻辑 |
@@ -52,6 +52,14 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
   -executeMethod CgPlayerCli.Run -logFile out/cli.log -- \
   --script 10091 --dump D:/Unity/exp/out/cli/10091.json --shots D:/Unity/exp/out/cli --shot-cmd 40
 
+# 多剧本批（一次 Unity 启动串行跑完，--dump 用 {sid} 占位；剧本级单测见
+# work/player/tools/check_script_unity.py + script_checks.json）
+"...Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
+  -executeMethod CgPlayerCli.Run -logFile out/cli_scripts.log -- \
+  --scripts 10091,10282,11302,11761,12021,12071,11961,11912 \
+  --dump "D:/Unity/exp/out/cli_scripts/{sid}.json"
+python D:/手游文件夹/tkfm/work/player/tools/check_script_unity.py   # 8 条 spec 断言
+
 # showcase 视频录制（自动推进对白、打字机可见、ffmpeg 直写 mp4、无音轨）
 "...Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
   -executeMethod CgPlayerCli.Run -logFile out/vid.log -- \
@@ -60,7 +68,7 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
   --ffmpeg "<imageio_ffmpeg 的 ffmpeg.exe>" \
   --video-start-cmd 13 --video-max-seconds 100
 
-# 全部 CLI 参数：--script --lang --aspect --speed --seed --dump --shots --shot-cmd
+# 全部 CLI 参数：--script | --scripts（多剧本循环） --lang --aspect --speed --seed --dump --shots --shot-cmd
 #               --max-sim --diag --showcase --video --ffmpeg --video-start-cmd --video-max-seconds
 ```
 
@@ -81,8 +89,8 @@ python work/player/tools/compare_unity_baseline.py   # 30 项全 PASS 为干净
 
 | 项 | 基线 |
 |---|---|
-| CgPlayerProbe | **156/156 PASS**（D1–D20、op51-55/62 粒子 37 条、op17/63/66 角色层 21 条、op2 十条、D20 op16 门序三条，2026-11-03） |
-| 6 剧本无头全跑（10091/10092/10093/10111/10112/10113） | 全部到结尾、0 错误、pc == cmds |
+| CgPlayerProbe | **161/161 PASS**（D1–D21、op51-55/62 粒子 37 条、op17/63/66 角色层 21 条、op2 十条、D20 op16 门序三条、D21 开场 initBg/initBgm 五条，2026-11-04） |
+| 8 剧本无头批跑（10091/10282/11302/11761/12021/12071/11961/11912，`--scripts`） | 全部到结尾、0 错误、pc == cmds，`check_script_unity.py` spec 断言全过 |
 | 与 web 逐 pc 对账 | 30/30 PASS（endKind/opCounts/相机 1e-3/页面/显隐结构） |
 | 渲染品红 | 0 |
 | 单剧本耗时（speed 8） | ~3s |
