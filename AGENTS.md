@@ -81,7 +81,7 @@ python work/player/tools/compare_unity_baseline.py   # 30 项全 PASS 为干净
 
 | 项 | 基线 |
 |---|---|
-| CgPlayerProbe | **154/154 PASS**（D1–D19、op51-55/62 粒子 37 条、op17/63/66 角色层 21 条、op2 十条，2026-11-01） |
+| CgPlayerProbe | **156/156 PASS**（D1–D20、op51-55/62 粒子 37 条、op17/63/66 角色层 21 条、op2 十条、D20 op16 门序三条，2026-11-03） |
 | 6 剧本无头全跑（10091/10092/10093/10111/10112/10113） | 全部到结尾、0 错误、pc == cmds |
 | 与 web 逐 pc 对账 | 30/30 PASS（endKind/opCounts/相机 1e-3/页面/显隐结构） |
 | 渲染品红 | 0 |
