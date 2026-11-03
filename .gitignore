@@ -26,3 +26,6 @@ Desktop.ini
 
 # 本地覆盖（数据目录指针因机器而异）
 playerdata-path.txt
+
+# 运行日志与渲染产物（cli_*.log / vid_*.log / probe_*.log / out/video 等，不入库）
+out/
