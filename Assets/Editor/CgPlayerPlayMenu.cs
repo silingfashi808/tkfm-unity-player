@@ -34,6 +34,24 @@ public static class CgPlayerPlayMenu
         EditorApplication.isPlaying = true;
     }
 
+    [MenuItem("TkfmPlayer/▶ 播放指定剧本…", false, 2)]
+    public static void PlayScriptDialog() => CgPlayScriptWindow.Open();
+
+    // 指定剧本播放：写进场景里 CgPlayerBootstrap.ScriptId 并保存，然后进 Play。
+    public static void PlayScript(string scriptId)
+    {
+        EnsureScene();
+        var scene = EditorSceneManager.OpenScene(ScenePath);
+        var boot = UnityEngine.Object.FindObjectOfType<CgPlayerBootstrap>();
+        if (boot == null) boot = new GameObject("TkfmPlayer").AddComponent<CgPlayerBootstrap>();
+        boot.ScriptId = scriptId;
+        BootScript = scriptId;
+        EditorSceneManager.MarkSceneDirty(scene);
+        EditorSceneManager.SaveScene(scene, ScenePath);   // 持久化，下次直接 Play 也是这个剧本
+        Debug.Log($"[play] 剧本 savg{scriptId}（已写入 {ScenePath}）");
+        EditorApplication.isPlaying = true;
+    }
+
     [MenuItem("TkfmPlayer/构建 Windows 播放器…", false, 20)]
     public static void BuildWindows()
     {
@@ -111,5 +129,41 @@ public static class CgPlayerPlayMenu
         for (int i = idx + 1; i < all.Length - 1; i++)
             if (all[i] == name) return all[i + 1];
         return null;
+    }
+}
+
+// 输入剧本号的小窗口：savgNNNNN 的 NNNNN（如 10091 / 10282 / 11302）。
+public class CgPlayScriptWindow : EditorWindow
+{
+    string sid = "10091";
+
+    public static void Open()
+    {
+        var w = GetWindow<CgPlayScriptWindow>(true, "播放指定剧本");
+        w.minSize = new Vector2(320, 100);
+    }
+
+    void OnEnable() => sid = CgPlayerPlayMenu.BootScript;
+
+    void OnGUI()
+    {
+        EditorGUILayout.LabelField("剧本号 = scripts/savgNNNNN.json 的 NNNNN", EditorStyles.miniLabel);
+        sid = EditorGUILayout.TextField("savg", sid);
+        EditorGUILayout.Space();
+        using (new EditorGUILayout.HorizontalScope())
+        {
+            if (GUILayout.Button("▶ 播放"))
+            {
+                var t = (sid ?? "").Trim();
+                if (!int.TryParse(t, out _))
+                {
+                    EditorUtility.DisplayDialog("剧本号无效", "请输入纯数字，例如 10091", "好");
+                    return;
+                }
+                Close();
+                CgPlayerPlayMenu.PlayScript(t);
+            }
+            if (GUILayout.Button("取消")) Close();
+        }
     }
 }
