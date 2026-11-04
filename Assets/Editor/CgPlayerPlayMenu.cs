@@ -29,8 +29,15 @@ public static class CgPlayerPlayMenu
     public static void Play()
     {
         EnsureScene();
-        EditorSceneManager.OpenScene(ScenePath);
-        Debug.Log($"[play] 场景 {ScenePath}（开场剧本 savg{BootScript}；N 切下一个，L 切语言）");
+        var scene = EditorSceneManager.OpenScene(ScenePath);
+        var boot = UnityEngine.Object.FindObjectOfType<CgPlayerBootstrap>();
+        if (boot != null)
+        {
+            // 默认入口是 CG 图鉴：不启动剧本，先让用户选角色 / CG（G 可再开关，Esc 关闭）
+            boot.ScriptId = "";
+            boot.OpenGalleryOnStart = true;
+        }
+        Debug.Log($"[play] 场景 {ScenePath}（打开 CG 图鉴；G 开关图鉴，Esc 关闭）");
         EditorApplication.isPlaying = true;
     }
 
@@ -45,6 +52,7 @@ public static class CgPlayerPlayMenu
         var boot = UnityEngine.Object.FindObjectOfType<CgPlayerBootstrap>();
         if (boot == null) boot = new GameObject("TkfmPlayer").AddComponent<CgPlayerBootstrap>();
         boot.ScriptId = scriptId;
+        boot.OpenGalleryOnStart = false;   // 指定剧本 = 直接看片，不被图鉴遮住
         BootScript = scriptId;
         EditorSceneManager.MarkSceneDirty(scene);
         EditorSceneManager.SaveScene(scene, ScenePath);   // 持久化，下次直接 Play 也是这个剧本
@@ -90,7 +98,8 @@ public static class CgPlayerPlayMenu
         var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
         var go = new GameObject("TkfmPlayer");
         var boot = go.AddComponent<CgPlayerBootstrap>();
-        boot.ScriptId = BootScript;
+        boot.ScriptId = "";
+        boot.OpenGalleryOnStart = true;
         new GameObject("AudioListener").AddComponent<AudioListener>();
         Directory.CreateDirectory(Path.GetDirectoryName(ScenePath));
         EditorSceneManager.SaveScene(scene, ScenePath);
@@ -110,6 +119,12 @@ public static class CgPlayerPlayMenu
         }
         EnsureScene();
         EditorSceneManager.OpenScene(ScenePath);
+        var boot = UnityEngine.Object.FindObjectOfType<CgPlayerBootstrap>();
+        if (boot != null)
+        {
+            boot.ScriptId = BootScript;
+            boot.OpenGalleryOnStart = false;   // 批跑直接看片
+        }
 
         // 批跑驱动：玩家循环里推进/抓帧/退出（batchmode 下 EditorApplication.update 不可靠）
         var drv = new GameObject("SmokeDriver").AddComponent<CgPlayDriver>();

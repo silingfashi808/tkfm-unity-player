@@ -1,0 +1,862 @@
+// CG 图鉴（Unity 侧）—— 对齐游戏内的三维筛选与原生 CG 预览
+//
+// 数据（web/Unity 共用 work/player/public/gallery.json）：
+//   chars[]: id/name/short/portrait + rarity/element/kind（Character_C）
+//            + cgs[] 槽位 1..3（前 3 个主角色剧本）
+//   cgs[]:   script/page/preview/previewNative/title/lines/cast
+//   filters: 属性/稀有度/职业取值表（N 稀有度 disabled：无 CG）
+//
+// 交互：底部角色条点击选中；上方 CG 宽卡（原生 cgs<id>_<slot> 512×128）点击播放；
+// 搜索 + 属性/稀有度/职业三组筛选（AND）。
+//
+// 打开图鉴时暂停剧本（Runner.Paused + AudioListener.pause），关闭恢复。
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using Newtonsoft.Json.Linq;
+using UnityEngine;
+using UnityEngine.EventSystems;
+using UnityEngine.UI;
+
+namespace TkfmPlayer
+{
+    public class CgGallery : MonoBehaviour
+    {
+        class CgEntry
+        {
+            public string script, page, preview, title;
+            public int lines, cmds, slot;
+            public bool previewNative;
+            public List<string> cast = new List<string>();
+        }
+
+        class CharEntry
+        {
+            public int id;
+            public string name, jp, shortName, tag, portrait;
+            public int rarity, element, kind;
+            public string rarityLabel, elementLabel, kindLabel;
+            public List<CgEntry> cgs = new List<CgEntry>();
+        }
+
+        class FilterOption
+        {
+            public int value;
+            public string label;
+            public bool disabled;
+            public string note;
+        }
+
+        class Chip
+        {
+            public string group;
+            public int value;
+            public Button button;
+            public Text text;
+            public Image bg;
+        }
+
+        CgPlayerBootstrap boot;
+        CgData data;
+        CgRunner runner;
+        Font font;
+        string galleryRoot;
+
+        readonly List<CharEntry> chars = new List<CharEntry>();
+        readonly Dictionary<int, CharEntry> byId = new Dictionary<int, CharEntry>();
+        readonly Dictionary<string, List<FilterOption>> filters = new Dictionary<string, List<FilterOption>>();
+        readonly Dictionary<string, Texture2D> texCache = new Dictionary<string, Texture2D>();
+        readonly List<Chip> chips = new List<Chip>();
+
+        int selectedId = -1;
+        int activeElement, activeRarity, activeKind;
+        string query = "";
+        bool dirty;
+        float rebuildAt;
+        float lastMainWidth = -1f;
+
+        // UI
+        GameObject canvasGo, root;
+        RectTransform mainRect, gridContent, stripContent;
+        RectTransform headRect, titleRect, searchRect, closeRect, filtersRect, stripPanelRect;
+        ScrollRect gridScroll, stripScroll;
+        GridLayoutGroup grid;
+        Text charNameText, charMetaText, countText, emptyText;
+        InputField searchInput;
+        readonly Dictionary<int, Image> stripCards = new Dictionary<int, Image>();
+
+        public bool Visible { get; private set; }
+
+        // ================================================================ 初始化
+
+        public void Initialize(CgPlayerBootstrap boot, CgData data, CgRunner runner, Font font)
+        {
+            this.boot = boot;
+            this.data = data;
+            this.runner = runner;
+            this.font = font;
+            LoadData();
+            BuildUi();
+            if (root != null) root.SetActive(false);
+        }
+
+        void LoadData()
+        {
+            galleryRoot = null;
+            foreach (var rootDir in new[] { data.webPublic, data.dataRoot })
+            {
+                if (string.IsNullOrEmpty(rootDir)) continue;
+                if (File.Exists(Path.Combine(rootDir, "gallery.json"))) { galleryRoot = rootDir; break; }
+            }
+            if (galleryRoot == null)
+            {
+                Debug.LogWarning("[TKFM] [gallery] 找不到 gallery.json（先跑 work/tools/build_gallery.py）");
+                return;
+            }
+            var jo = JObject.Parse(File.ReadAllText(Path.Combine(galleryRoot, "gallery.json")));
+            foreach (var gname in new[] { "element", "rarity", "kind" })
+            {
+                var list = new List<FilterOption>();
+                if (jo["filters"]?[gname] is JArray arr)
+                {
+                    foreach (var t in arr)
+                    {
+                        list.Add(new FilterOption
+                        {
+                            value = (int?)t["value"] ?? 0,
+                            label = (string)t["label"] ?? "",
+                            disabled = (bool?)t["disabled"] ?? false,
+                            note = (string)t["note"] ?? "",
+                        });
+                    }
+                }
+                filters[gname] = list;
+            }
+            foreach (var c in jo["chars"] as JArray ?? new JArray())
+            {
+                var ch = new CharEntry
+                {
+                    id = (int?)c["id"] ?? 0,
+                    name = (string)c["name"] ?? "",
+                    jp = (string)c["jp"] ?? "",
+                    shortName = (string)c["short"] ?? "",
+                    tag = (string)c["tag"] ?? "",
+                    portrait = (string)c["portrait"] ?? "",
+                    rarity = (int?)c["rarity"] ?? 0,
+                    rarityLabel = (string)c["rarityLabel"] ?? "",
+                    element = (int?)c["element"] ?? 0,
+                    elementLabel = (string)c["elementLabel"] ?? "",
+                    kind = (int?)c["kind"] ?? 0,
+                    kindLabel = (string)c["kindLabel"] ?? "",
+                };
+                foreach (var g in c["cgs"] as JArray ?? new JArray())
+                {
+                    var cg = new CgEntry
+                    {
+                        script = (string)g["script"] ?? "",
+                        page = (string)g["page"] ?? "",
+                        preview = (string)g["preview"] ?? "",
+                        title = (string)g["title"] ?? "",
+                        lines = (int?)g["lines"] ?? 0,
+                        cmds = (int?)g["cmds"] ?? 0,
+                        slot = (int?)g["slot"] ?? 0,
+                        previewNative = (bool?)g["previewNative"] ?? false,
+                    };
+                    foreach (var x in g["cast"] as JArray ?? new JArray())
+                        cg.cast.Add((string)x ?? "");
+                    ch.cgs.Add(cg);
+                }
+                ch.cgs.Sort((a, b) => a.slot.CompareTo(b.slot));
+                chars.Add(ch);
+                byId[ch.id] = ch;
+            }
+            Debug.Log($"[TKFM] [gallery] {chars.Count} 角色 / {TotalSlots} CG · root={galleryRoot}");
+        }
+
+        // ================================================================ UI 构建
+
+        void BuildUi()
+        {
+            canvasGo = new GameObject("CgGalleryCanvas", typeof(Canvas), typeof(CanvasScaler), typeof(GraphicRaycaster));
+            canvasGo.transform.SetParent(transform, false);
+            var canvas = canvasGo.GetComponent<Canvas>();
+            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            canvas.sortingOrder = 1000;
+            var scaler = canvasGo.GetComponent<CanvasScaler>();
+            scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+            scaler.referenceResolution = new Vector2(720, 1600);
+            scaler.screenMatchMode = CanvasScaler.ScreenMatchMode.MatchWidthOrHeight;
+            scaler.matchWidthOrHeight = 1f;   // 以高度为基准：横屏时宽度变宽
+
+            if (UnityEngine.Object.FindObjectOfType<EventSystem>() == null)
+                new GameObject("EventSystem", typeof(EventSystem), typeof(StandaloneInputModule));
+
+            root = Panel("GalleryRoot", canvasGo.transform, new Color(0.035f, 0.035f, 0.05f, 1f));
+            Stretch((RectTransform)root.transform);
+
+            // ---- 顶部：标题 / 计数 / 搜索 / 关闭
+            var head = Panel("Head", root.transform, new Color(0.09f, 0.08f, 0.11f, 0.98f));
+            var hrt = (RectTransform)head.transform;
+            headRect = hrt;
+            hrt.anchorMin = new Vector2(0, 1); hrt.anchorMax = new Vector2(1, 1);
+            hrt.pivot = new Vector2(0.5f, 1); hrt.sizeDelta = new Vector2(0, 76); hrt.anchoredPosition = Vector2.zero;
+
+            var title = NewText("Title", hrt, font, 28, new Color(0.95f, 0.92f, 0.86f, 1f), TextAnchor.MiddleLeft);
+            var trt = (RectTransform)title.transform;
+            titleRect = trt;
+            trt.anchorMin = new Vector2(0, 0.5f); trt.anchorMax = new Vector2(0, 0.5f);
+            trt.pivot = new Vector2(0, 0.5f); trt.sizeDelta = new Vector2(200, 36); trt.anchoredPosition = new Vector2(24, 10);
+            title.text = "CG 图鉴";
+            countText = NewText("Count", hrt, font, 14, new Color(0.55f, 0.56f, 0.60f, 1f), TextAnchor.MiddleLeft);
+            var crt = (RectTransform)countText.transform;
+            crt.anchorMin = new Vector2(0, 0.5f); crt.anchorMax = new Vector2(0, 0.5f);
+            crt.pivot = new Vector2(0, 0.5f); crt.sizeDelta = new Vector2(320, 22); crt.anchoredPosition = new Vector2(24, -22);
+            countText.text = $"{chars.Count} 角色 · {TotalSlots} CG";
+
+            var closeBg = Panel("Close", hrt, new Color(1, 1, 1, 0.08f));
+            var closeRt = (RectTransform)closeBg.transform;
+            closeRect = closeRt;
+            closeRt.anchorMin = new Vector2(1, 0.5f); closeRt.anchorMax = new Vector2(1, 0.5f);
+            closeRt.pivot = new Vector2(1, 0.5f); closeRt.sizeDelta = new Vector2(118, 48); closeRt.anchoredPosition = new Vector2(-20, 0);
+            var closeBtn = closeBg.AddComponent<Button>();
+            closeBtn.targetGraphic = closeBg.GetComponent<Image>();
+            closeBtn.onClick.AddListener(Close);
+            var closeTxt = NewText("T", closeRt, font, 22, new Color(0.9f, 0.9f, 0.92f), TextAnchor.MiddleCenter);
+            Stretch((RectTransform)closeTxt.transform);
+            closeTxt.text = "返回";
+
+            var searchBg = Panel("Search", hrt, new Color(1, 1, 1, 0.07f));
+            var srt = (RectTransform)searchBg.transform;
+            searchRect = srt;
+            srt.anchorMin = new Vector2(0, 0.5f); srt.anchorMax = new Vector2(1, 0.5f);
+            srt.offsetMin = new Vector2(240, -24); srt.offsetMax = new Vector2(-150, 24);
+            searchInput = searchBg.AddComponent<InputField>();
+            searchInput.targetGraphic = searchBg.GetComponent<Image>();
+            var stext = NewText("Text", srt, font, 22, new Color(0.92f, 0.92f, 0.94f), TextAnchor.MiddleLeft);
+            var strt = (RectTransform)stext.transform;
+            strt.offsetMin = new Vector2(18, 4); strt.offsetMax = new Vector2(-12, -4);
+            stext.supportRichText = false;
+            var ph = NewText("Placeholder", srt, font, 20, new Color(0.45f, 0.46f, 0.50f), TextAnchor.MiddleLeft);
+            var phrt = (RectTransform)ph.transform;
+            phrt.offsetMin = new Vector2(18, 4); phrt.offsetMax = new Vector2(-12, -4);
+            ph.text = "搜索角色 / CG 标题 / 编号";
+            searchInput.textComponent = stext;
+            searchInput.placeholder = ph;
+            searchInput.lineType = InputField.LineType.SingleLine;
+            searchInput.onValueChanged.AddListener((v) =>
+            {
+                query = v ?? "";
+                dirty = true;
+                rebuildAt = Time.unscaledTime + 0.18f;
+            });
+
+            // ---- 三组筛选（属性 / 稀有度 / 职业）
+            var filtersGo = new GameObject("Filters", typeof(RectTransform));
+            filtersGo.transform.SetParent(root.transform, false);
+            filtersRect = (RectTransform)filtersGo.transform;
+            filtersRect.anchorMin = new Vector2(0, 1); filtersRect.anchorMax = new Vector2(1, 1);
+            filtersRect.pivot = new Vector2(0.5f, 1); filtersRect.sizeDelta = new Vector2(0, 138);
+            filtersRect.anchoredPosition = new Vector2(0, -76);
+            BuildFilterRows(filtersRect);
+
+            // ---- 主区
+            var main = Panel("Main", root.transform, new Color(0, 0, 0, 0.15f));
+            mainRect = (RectTransform)main.transform;
+            Stretch(mainRect);
+            mainRect.offsetMin = new Vector2(0, 252);
+            mainRect.offsetMax = new Vector2(0, -214);
+            main.AddComponent<RectMask2D>();
+
+            var gridGo = new GameObject("GridScroll", typeof(RectTransform), typeof(ScrollRect));
+            gridGo.transform.SetParent(main.transform, false);
+            Stretch((RectTransform)gridGo.transform);
+            gridScroll = gridGo.GetComponent<ScrollRect>();
+            var gridViewport = Panel("Viewport", gridGo.transform, new Color(0, 0, 0, 0));
+            var gvrt = (RectTransform)gridViewport.transform;
+            Stretch(gvrt);
+            gridViewport.AddComponent<RectMask2D>();
+            gridContent = new GameObject("Content", typeof(RectTransform), typeof(GridLayoutGroup), typeof(ContentSizeFitter)).GetComponent<RectTransform>();
+            gridContent.SetParent(gvrt, false);
+            gridContent.anchorMin = new Vector2(0, 1); gridContent.anchorMax = new Vector2(1, 1);
+            gridContent.pivot = new Vector2(0.5f, 1); gridContent.sizeDelta = new Vector2(0, 0); gridContent.anchoredPosition = Vector2.zero;
+            grid = gridContent.gameObject.GetComponent<GridLayoutGroup>();
+            grid.cellSize = new Vector2(672, 242); grid.spacing = new Vector2(0, 14);
+            grid.padding = new RectOffset(16, 16, 12, 20);
+            grid.childAlignment = TextAnchor.UpperCenter;
+            grid.constraint = GridLayoutGroup.Constraint.FixedColumnCount;
+            grid.constraintCount = 1;
+            gridContent.gameObject.GetComponent<ContentSizeFitter>().verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+            gridScroll.viewport = gvrt; gridScroll.content = gridContent;
+            gridScroll.horizontal = false; gridScroll.vertical = true;
+            gridScroll.movementType = ScrollRect.MovementType.Elastic;
+            gridScroll.scrollSensitivity = 40; gridScroll.inertia = true;
+
+            charNameText = NewText("CharName", main.transform, font, 26, new Color(0.97f, 0.95f, 0.90f), TextAnchor.MiddleLeft);
+            var cnrt = (RectTransform)charNameText.transform;
+            cnrt.anchorMin = new Vector2(0, 1); cnrt.anchorMax = new Vector2(1, 1);
+            cnrt.pivot = new Vector2(0, 1); cnrt.sizeDelta = new Vector2(0, 40); cnrt.anchoredPosition = new Vector2(26, -4);
+            charMetaText = NewText("CharMeta", main.transform, font, 16, new Color(0.55f, 0.56f, 0.60f), TextAnchor.MiddleLeft);
+            var cmrt = (RectTransform)charMetaText.transform;
+            cmrt.anchorMin = new Vector2(0, 1); cmrt.anchorMax = new Vector2(1, 1);
+            cmrt.pivot = new Vector2(0, 1); cmrt.sizeDelta = new Vector2(0, 28); cmrt.anchoredPosition = new Vector2(26, -42);
+            var gvrt2 = (RectTransform)gridViewport.transform;
+            gvrt2.offsetMax = new Vector2(0, -70);
+            emptyText = NewText("Empty", main.transform, font, 22, new Color(0.48f, 0.49f, 0.53f), TextAnchor.MiddleCenter);
+            var ert = (RectTransform)emptyText.transform;
+            ert.anchorMin = new Vector2(0, 0.5f); ert.anchorMax = new Vector2(1, 0.5f);
+            ert.sizeDelta = new Vector2(0, 60); ert.anchoredPosition = Vector2.zero;
+            emptyText.text = "没有匹配的角色";
+
+            // ---- 底部角色条
+            var stripPanel = Panel("Strip", root.transform, new Color(0.075f, 0.07f, 0.09f, 0.99f));
+            var sprt = (RectTransform)stripPanel.transform;
+            stripPanelRect = sprt;
+            sprt.anchorMin = new Vector2(0, 0); sprt.anchorMax = new Vector2(1, 0);
+            sprt.pivot = new Vector2(0.5f, 0); sprt.sizeDelta = new Vector2(0, 252); sprt.anchoredPosition = Vector2.zero;
+
+            var stripGo = new GameObject("StripScroll", typeof(RectTransform), typeof(ScrollRect));
+            stripGo.transform.SetParent(sprt, false);
+            Stretch((RectTransform)stripGo.transform);
+            stripScroll = stripGo.GetComponent<ScrollRect>();
+            var svp = Panel("Viewport", stripGo.transform, new Color(0, 0, 0, 0));
+            var svrt = (RectTransform)svp.transform;
+            svrt.anchorMin = new Vector2(0, 0); svrt.anchorMax = new Vector2(1, 1);
+            svrt.offsetMin = new Vector2(0, 0); svrt.offsetMax = new Vector2(0, -6);
+            svp.AddComponent<RectMask2D>();
+            stripContent = new GameObject("Content", typeof(RectTransform), typeof(HorizontalLayoutGroup), typeof(ContentSizeFitter)).GetComponent<RectTransform>();
+            stripContent.SetParent(svrt, false);
+            stripContent.anchorMin = new Vector2(0, 0); stripContent.anchorMax = new Vector2(0, 1);
+            stripContent.pivot = new Vector2(0, 0.5f); stripContent.sizeDelta = new Vector2(0, 0); stripContent.anchoredPosition = Vector2.zero;
+            var shlg = stripContent.gameObject.GetComponent<HorizontalLayoutGroup>();
+            shlg.childAlignment = TextAnchor.MiddleLeft; shlg.spacing = 10;
+            shlg.padding = new RectOffset(20, 20, 8, 8);
+            shlg.childControlWidth = false; shlg.childControlHeight = false;
+            shlg.childForceExpandWidth = false; shlg.childForceExpandHeight = false;
+            stripContent.gameObject.GetComponent<ContentSizeFitter>().horizontalFit = ContentSizeFitter.FitMode.PreferredSize;
+            stripScroll.viewport = svrt; stripScroll.content = stripContent;
+            stripScroll.horizontal = true; stripScroll.vertical = false;
+            stripScroll.movementType = ScrollRect.MovementType.Elastic;
+            stripScroll.scrollSensitivity = 40; stripScroll.inertia = true;
+
+            if (chars.Count > 0) selectedId = chars[0].id;
+            RefreshChips();
+        }
+
+        void BuildFilterRows(RectTransform parent)
+        {
+            var groups = new[] {
+                ("element", "属性"), ("rarity", "稀有度"), ("kind", "职业")
+            };
+            for (int i = 0; i < groups.Length; i++)
+            {
+                var (gname, glabel) = groups[i];
+                var row = new GameObject("Row_" + gname, typeof(RectTransform));
+                row.transform.SetParent(parent, false);
+                var rrt = (RectTransform)row.transform;
+                rrt.anchorMin = new Vector2(0, 1); rrt.anchorMax = new Vector2(1, 1);
+                rrt.pivot = new Vector2(0.5f, 1); rrt.sizeDelta = new Vector2(0, 42);
+                rrt.anchoredPosition = new Vector2(0, -4 - i * 42);
+
+                var lab = NewText("Label", rrt, font, 16, new Color(0.55f, 0.56f, 0.60f), TextAnchor.MiddleLeft);
+                var lrt = (RectTransform)lab.transform;
+                lrt.anchorMin = new Vector2(0, 0); lrt.anchorMax = new Vector2(0, 1);
+                lrt.pivot = new Vector2(0, 0.5f); lrt.sizeDelta = new Vector2(54, 0); lrt.anchoredPosition = new Vector2(24, 0);
+                lab.text = glabel;
+
+                var content = new GameObject("Chips", typeof(RectTransform), typeof(HorizontalLayoutGroup));
+                content.transform.SetParent(rrt, false);
+                var crt = (RectTransform)content.transform;
+                crt.anchorMin = new Vector2(0, 0); crt.anchorMax = new Vector2(1, 1);
+                crt.offsetMin = new Vector2(80, 2); crt.offsetMax = new Vector2(-20, -2);
+                var hlg = content.GetComponent<HorizontalLayoutGroup>();
+                hlg.childAlignment = TextAnchor.MiddleLeft; hlg.spacing = 6;
+                hlg.childControlWidth = false; hlg.childControlHeight = false;
+                hlg.childForceExpandWidth = false; hlg.childForceExpandHeight = false;
+
+                AddChip(crt, gname, 0, "全部", false, "");
+                var opts = filters.TryGetValue(gname, out var list) ? list : new List<FilterOption>();
+                foreach (var o in opts)
+                    AddChip(crt, gname, o.value, o.label, o.disabled, o.note);
+            }
+        }
+
+        void AddChip(RectTransform parent, string group, int value, string label, bool disabled, string note)
+        {
+            var go = Panel("Chip_" + group + "_" + value, parent, new Color(1, 1, 1, 0.06f));
+            var rt = (RectTransform)go.transform;
+            rt.sizeDelta = new Vector2(Mathf.Max(58, 20 + label.Length * 17), 32);
+            var btn = go.AddComponent<Button>();
+            btn.targetGraphic = go.GetComponent<Image>();
+            btn.interactable = !disabled;
+            var txt = NewText("T", rt, font, 17, new Color(0.78f, 0.79f, 0.82f), TextAnchor.MiddleCenter);
+            Stretch((RectTransform)txt.transform);
+            txt.text = label;
+            if (disabled)
+            {
+                txt.color = new Color(0.45f, 0.45f, 0.48f);
+                go.GetComponent<Image>().color = new Color(1, 1, 1, 0.025f);
+            }
+            btn.onClick.AddListener(() =>
+            {
+                if (group == "element") activeElement = value;
+                else if (group == "rarity") activeRarity = value;
+                else activeKind = value;
+                RefreshChips();
+                Refresh(true);
+            });
+            chips.Add(new Chip
+            {
+                group = group, value = value, button = btn, text = txt,
+                bg = go.GetComponent<Image>(),
+            });
+        }
+
+        void RefreshChips()
+        {
+            foreach (var c in chips)
+            {
+                int active = c.group == "element" ? activeElement
+                    : c.group == "rarity" ? activeRarity : activeKind;
+                bool sel = c.value == active;
+                if (c.bg != null)
+                    c.bg.color = sel ? new Color(0.95f, 0.72f, 0.36f, 0.20f) : new Color(1, 1, 1, c.button.interactable ? 0.06f : 0.025f);
+                if (c.text != null)
+                    c.text.color = !c.button.interactable ? new Color(0.45f, 0.45f, 0.48f)
+                        : sel ? new Color(1f, 0.88f, 0.66f) : new Color(0.78f, 0.79f, 0.82f);
+            }
+        }
+
+        // ================================================================ 数据筛选
+
+        static string Norm(string s) => (s ?? "").ToLowerInvariant()
+            .Replace(" ", "").Replace("\u3000", "").Replace("\t", "");
+
+        List<CharEntry> FilteredChars()
+        {
+            string q = Norm(query);
+            var list = new List<CharEntry>();
+            foreach (var c in chars)
+            {
+                if (activeElement != 0 && c.element != activeElement) continue;
+                if (activeRarity != 0 && c.rarity != activeRarity) continue;
+                if (activeKind != 0 && c.kind != activeKind) continue;
+                if (q.Length == 0) { list.Add(c); continue; }
+                if (Norm(c.name).Contains(q) || Norm(c.shortName).Contains(q)
+                    || Norm(c.jp).Contains(q) || Norm(c.rarityLabel).Contains(q)
+                    || Norm(c.elementLabel).Contains(q) || Norm(c.kindLabel).Contains(q))
+                {
+                    list.Add(c);
+                    continue;
+                }
+                foreach (var cg in c.cgs)
+                    if (CgMatch(cg, q)) { list.Add(c); break; }
+            }
+            return list;
+        }
+
+        static bool CgMatch(CgEntry cg, string q)
+        {
+            if (q.Length == 0) return true;
+            if (Norm(cg.title).Contains(q) || Norm(cg.script).Contains(q)) return true;
+            foreach (var x in cg.cast) if (Norm(x).Contains(q)) return true;
+            return false;
+        }
+
+        List<CgEntry> GridCgs(CharEntry c)
+        {
+            string q = Norm(query);
+            if (q.Length == 0) return c.cgs;
+            if (Norm(c.name).Contains(q) || Norm(c.shortName).Contains(q) || Norm(c.jp).Contains(q)
+                || Norm(c.rarityLabel).Contains(q) || Norm(c.elementLabel).Contains(q) || Norm(c.kindLabel).Contains(q))
+                return c.cgs;
+            return c.cgs.Where(cg => CgMatch(cg, q)).ToList();
+        }
+
+        // ================================================================ 刷新
+
+        void Refresh(bool rebuildStrip)
+        {
+            var vis = FilteredChars();
+            if (selectedId < 0 || !vis.Any(c => c.id == selectedId))
+                selectedId = vis.Count > 0 ? vis[0].id : -1;
+            if (rebuildStrip) BuildStrip(vis);
+            BuildGrid();
+        }
+
+        void BuildStrip(List<CharEntry> vis)
+        {
+            if (stripContent == null) return;
+            for (int i = stripContent.childCount - 1; i >= 0; i--)
+            {
+                var go = stripContent.GetChild(i).gameObject;
+                go.SetActive(false);
+                DestroyNow(go);
+            }
+            stripCards.Clear();
+            foreach (var c in vis)
+            {
+                var card = Panel("C_" + c.id, stripContent, RarityColor(c.rarity));
+                var rt = (RectTransform)card.transform;
+                rt.sizeDelta = new Vector2(106, 238);
+                var btn = card.AddComponent<Button>();
+                var bg = card.GetComponent<Image>();
+                btn.targetGraphic = bg;
+                int id = c.id;
+                btn.onClick.AddListener(() => Select(id));
+
+                var imgGo = new GameObject("Pic", typeof(RectTransform), typeof(RawImage));
+                imgGo.transform.SetParent(rt, false);
+                var irt = (RectTransform)imgGo.transform;
+                irt.anchorMin = new Vector2(0, 1); irt.anchorMax = new Vector2(1, 1);
+                irt.pivot = new Vector2(0.5f, 1); irt.sizeDelta = new Vector2(-8, 190); irt.anchoredPosition = new Vector2(0, -4);
+                var raw = imgGo.GetComponent<RawImage>();
+                raw.raycastTarget = false;
+                var tex = LoadTex(c.portrait);
+                if (tex != null) raw.texture = tex;
+                else raw.color = new Color(0.16f, 0.15f, 0.18f);
+
+                var nm = NewText("N", rt, font, 13, new Color(0.88f, 0.89f, 0.91f), TextAnchor.MiddleCenter);
+                var nrt = (RectTransform)nm.transform;
+                nrt.anchorMin = new Vector2(0, 0); nrt.anchorMax = new Vector2(1, 0);
+                nrt.pivot = new Vector2(0.5f, 0); nrt.sizeDelta = new Vector2(-4, 26); nrt.anchoredPosition = new Vector2(0, 20);
+                nm.text = string.IsNullOrEmpty(c.shortName) ? c.name : c.shortName;
+                nm.horizontalOverflow = HorizontalWrapMode.Wrap;
+
+                var at = NewText("A", rt, font, 10, new Color(0.58f, 0.59f, 0.63f), TextAnchor.MiddleCenter);
+                var art = (RectTransform)at.transform;
+                art.anchorMin = new Vector2(0, 0); art.anchorMax = new Vector2(1, 0);
+                art.pivot = new Vector2(0.5f, 0); art.sizeDelta = new Vector2(-4, 18); art.anchoredPosition = new Vector2(0, 2);
+                at.text = $"{c.rarityLabel} · {c.elementLabel} · {c.kindLabel}";
+
+                stripCards[id] = bg;
+            }
+            if (stripContent.childCount > 0)
+                LayoutRebuilder.ForceRebuildLayoutImmediate(stripContent);
+            UpdateStripSelection();
+            ScrollToSelected();
+        }
+
+        static Color RarityColor(int rarity)
+        {
+            switch (rarity)
+            {
+                case 1: return new Color(0.22f, 0.40f, 0.24f, 0.55f);   // R 绿
+                case 2: return new Color(0.20f, 0.32f, 0.52f, 0.60f);   // SR 蓝
+                case 3: return new Color(0.48f, 0.38f, 0.16f, 0.62f);   // SSR 金
+                default: return new Color(1, 1, 1, 0.035f);
+            }
+        }
+
+        void UpdateStripSelection()
+        {
+            foreach (var kv in stripCards)
+            {
+                var c = byId.TryGetValue(kv.Key, out var e) ? e : null;
+                bool sel = kv.Key == selectedId;
+                kv.Value.color = sel ? new Color(0.42f, 0.70f, 0.92f, 0.45f)
+                    : (c != null ? RarityColor(c.rarity) : new Color(1, 1, 1, 0.035f));
+            }
+        }
+
+        void ScrollToSelected()
+        {
+            if (stripScroll == null || stripContent == null) return;
+            Canvas.ForceUpdateCanvases();
+            int idx = -1; int n = 0;
+            foreach (var c in FilteredChars())
+            {
+                if (c.id == selectedId) { idx = n; break; }
+                n++;
+            }
+            if (idx < 0 || n <= 1) return;
+            stripScroll.horizontalNormalizedPosition = Mathf.Clamp01((float)idx / (n - 1));
+        }
+
+        void BuildGrid()
+        {
+            if (gridContent == null) return;
+            for (int i = gridContent.childCount - 1; i >= 0; i--)
+            {
+                var go = gridContent.GetChild(i).gameObject;
+                go.SetActive(false);
+                DestroyNow(go);
+            }
+            CharEntry c = selectedId >= 0 && byId.TryGetValue(selectedId, out var ce) ? ce : null;
+            if (c == null)
+            {
+                charNameText.text = "选择角色";
+                charMetaText.text = "";
+                emptyText.gameObject.SetActive(true);
+                emptyText.text = "没有匹配的角色";
+                return;
+            }
+            var shown = GridCgs(c);
+            charNameText.text = c.name;
+            var bits = string.Join(" · ", new[] { c.rarityLabel, c.elementLabel, c.kindLabel }
+                .Where(x => !string.IsNullOrEmpty(x)));
+            charMetaText.text = (query.Length > 0 && shown.Count != c.cgs.Count)
+                ? $"{bits} · {shown.Count}/{c.cgs.Count} 个 CG"
+                : $"{bits} · {c.cgs.Count} 个 CG";
+            bool empty = shown.Count == 0;
+            emptyText.gameObject.SetActive(empty);
+            emptyText.text = "没有匹配的 CG";
+
+            float mainW = mainRect.rect.width > 0 ? mainRect.rect.width : 720f;
+            float cellW = Mathf.Min(900f, mainW - 32f);
+            float imgH = cellW / 4f;
+            float cellH = imgH + 76f;
+            grid.cellSize = new Vector2(cellW, cellH);
+            grid.constraintCount = 1;
+
+            foreach (var cg in shown)
+            {
+                var card = Panel("G_" + cg.script, gridContent, new Color(1, 1, 1, 0.04f));
+                var rt = (RectTransform)card.transform;
+                rt.sizeDelta = new Vector2(cellW, cellH);
+                var btn = card.AddComponent<Button>();
+                btn.targetGraphic = card.GetComponent<Image>();
+
+                if (cg.previewNative)
+                {
+                    var imgGo = new GameObject("Pic", typeof(RectTransform), typeof(RawImage));
+                    imgGo.transform.SetParent(rt, false);
+                    var irt = (RectTransform)imgGo.transform;
+                    irt.anchorMin = new Vector2(0, 1); irt.anchorMax = new Vector2(1, 1);
+                    irt.pivot = new Vector2(0.5f, 1); irt.sizeDelta = new Vector2(-2, imgH); irt.anchoredPosition = new Vector2(0, -1);
+                    var raw = imgGo.GetComponent<RawImage>();
+                    raw.raycastTarget = false;
+                    var tex = LoadTex(cg.preview);
+                    if (tex != null) raw.texture = tex;
+                    else
+                    {
+                        raw.color = new Color(0.13f, 0.12f, 0.15f);
+                        var miss = NewText("NoPreview", irt, font, 16, new Color(0.55f, 0.52f, 0.60f), TextAnchor.MiddleCenter);
+                        Stretch((RectTransform)miss.transform);
+                        miss.text = "预览缺失";
+                    }
+                }
+                else
+                {
+                    // 兜底：竖版渲染预览放在左侧，右侧标题/元信息
+                    var imgGo = new GameObject("Pic", typeof(RectTransform), typeof(RawImage));
+                    imgGo.transform.SetParent(rt, false);
+                    var irt = (RectTransform)imgGo.transform;
+                    irt.anchorMin = new Vector2(0, 0); irt.anchorMax = new Vector2(0, 1);
+                    irt.pivot = new Vector2(0, 0.5f); irt.sizeDelta = new Vector2(92, -2); irt.anchoredPosition = new Vector2(1, 0);
+                    var raw = imgGo.GetComponent<RawImage>();
+                    raw.raycastTarget = false;
+                    var tex = LoadTex(cg.preview);
+                    if (tex != null) raw.texture = tex;
+                    else raw.color = new Color(0.13f, 0.12f, 0.15f);
+                }
+
+                float textLeft = cg.previewNative ? 12f : 106f;
+                var tt = NewText("Title", rt, font, 18, new Color(0.92f, 0.89f, 0.83f), TextAnchor.UpperLeft);
+                var trt = (RectTransform)tt.transform;
+                trt.anchorMin = new Vector2(0, 0); trt.anchorMax = new Vector2(1, 0);
+                trt.pivot = new Vector2(0.5f, 0); trt.sizeDelta = new Vector2(-textLeft - 12, 44); trt.anchoredPosition = new Vector2(0, 28);
+                tt.text = string.IsNullOrEmpty(cg.title) ? cg.page : cg.title;
+                tt.horizontalOverflow = HorizontalWrapMode.Wrap;
+
+                var mt = NewText("Meta", rt, font, 14, new Color(0.52f, 0.53f, 0.57f), TextAnchor.MiddleLeft);
+                var mrt = (RectTransform)mt.transform;
+                mrt.anchorMin = new Vector2(0, 0); mrt.anchorMax = new Vector2(1, 0);
+                mrt.pivot = new Vector2(0.5f, 0); mrt.sizeDelta = new Vector2(-textLeft - 12, 24); mrt.anchoredPosition = new Vector2(0, 2);
+                var others = cg.cast.Where(x => !string.IsNullOrEmpty(x) && x != c.shortName).Take(2).ToList();
+                string castTxt = others.Count > 0 ? " · 共演 " + string.Join("、", others) + (cg.cast.Count > others.Count + 1 ? "等" : "") : "";
+                mt.text = $"savg{cg.script} · {cg.lines} 句{castTxt}" + (cg.previewNative ? "" : " · 渲染预览");
+
+                string sid = cg.script;
+                btn.onClick.AddListener(() => Play(sid));
+            }
+            LayoutRebuilder.ForceRebuildLayoutImmediate(gridContent);
+            gridScroll.verticalNormalizedPosition = 1f;
+        }
+
+        void Select(int id)
+        {
+            if (!byId.ContainsKey(id)) return;
+            selectedId = id;
+            UpdateStripSelection();
+            ScrollToSelected();
+            BuildGrid();
+        }
+
+        void Play(string sid)
+        {
+            if (string.IsNullOrEmpty(sid)) return;
+            Debug.Log("[TKFM] [gallery] play savg" + sid);
+            Close();
+            if (boot != null) boot.ScriptId = sid;
+            runner?.StartScript(sid, true);
+        }
+
+        // ================================================================ 开关/暂停
+
+        public void Open()
+        {
+            if (root == null || chars.Count == 0) return;
+            if (Visible) return;
+            runner?.SetFastForward(false);
+            if (runner != null) runner.Paused = true;
+            AudioListener.pause = true;
+            root.SetActive(true);
+            Visible = true;
+            lastMainWidth = -1f;
+            Refresh(true);
+            RefreshChips();
+            Debug.Log("[TKFM] [gallery] open");
+        }
+
+        public void Close()
+        {
+            if (!Visible) return;
+            root.SetActive(false);
+            Visible = false;
+            if (runner != null) runner.Paused = false;
+            AudioListener.pause = false;
+            Debug.Log("[TKFM] [gallery] close");
+        }
+
+        public void Toggle()
+        {
+            if (Visible) Close(); else Open();
+        }
+
+        void Update()
+        {
+            if (!Visible) return;
+            if (Input.GetKeyDown(KeyCode.Escape)) { Close(); return; }
+            if (dirty && Time.unscaledTime >= rebuildAt)
+            {
+                dirty = false;
+                Refresh(true);
+            }
+            if (mainRect != null && Mathf.Abs(mainRect.rect.width - lastMainWidth) > 2f)
+            {
+                lastMainWidth = mainRect.rect.width;
+                if (gridContent != null && gridContent.childCount > 0) BuildGrid();
+            }
+        }
+
+        void OnDestroy()
+        {
+            foreach (var t in texCache.Values) if (t != null) Destroy(t);
+            texCache.Clear();
+            if (canvasGo != null) Destroy(canvasGo);
+        }
+
+        static void DestroyNow(GameObject go)
+        {
+            if (Application.isPlaying) Destroy(go); else DestroyImmediate(go);
+        }
+
+        // ================================================================ 测试/诊断接口
+
+        public int TotalCharacters => chars.Count;
+        public int TotalSlots => chars.Sum(c => c.cgs.Count);
+        public int UniqueCgs => chars.SelectMany(c => c.cgs).Select(c => c.script).Distinct().Count();
+        public int StripCardCount => stripContent != null ? stripContent.childCount : 0;
+        public int GridCardCount => gridContent != null ? gridContent.childCount : 0;
+        public int SelectedCharacter => selectedId;
+        public int LoadedTextureCount => texCache.Count(t => t.Value != null);
+        public int ActiveElement => activeElement;
+        public int ActiveRarity => activeRarity;
+        public int ActiveKind => activeKind;
+        public string Query => query;
+
+        public void SelectCharacter(int id) => Select(id);
+
+        public void ApplyFilter(int element, int rarity, int kind, string q)
+        {
+            activeElement = element; activeRarity = rarity; activeKind = kind;
+            query = q ?? "";
+            dirty = false;
+            RefreshChips();
+            Refresh(true);
+        }
+
+        public void PlayScript(string sid) => Play(sid);
+
+        public Dictionary<string, Rect> LayoutRects()
+        {
+            var d = new Dictionary<string, Rect>();
+            Canvas.ForceUpdateCanvases();
+            void Add(string k, RectTransform rt)
+            {
+                if (rt == null) return;
+                var c = new Vector3[4];
+                rt.GetWorldCorners(c);
+                var a = RectTransformUtility.WorldToScreenPoint(null, c[0]);
+                var b = RectTransformUtility.WorldToScreenPoint(null, c[2]);
+                d[k] = Rect.MinMaxRect(a.x, a.y, b.x, b.y);
+            }
+            Add("head", headRect);
+            Add("title", titleRect);
+            Add("search", searchRect);
+            Add("close", closeRect);
+            Add("filters", filtersRect);
+            Add("main", mainRect);
+            Add("strip", stripPanelRect);
+            if (gridContent != null && gridContent.childCount > 0)
+                Add("gridCard0", (RectTransform)gridContent.GetChild(0));
+            if (stripContent != null && stripContent.childCount > 0)
+                Add("stripCard0", (RectTransform)stripContent.GetChild(0));
+            return d;
+        }
+
+        // ================================================================ 资源/控件工具
+
+        Texture2D LoadTex(string rel)
+        {
+            if (string.IsNullOrEmpty(rel) || galleryRoot == null) return null;
+            if (texCache.TryGetValue(rel, out var cached)) return cached;
+            string p = Path.Combine(galleryRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(p)) { texCache[rel] = null; return null; }
+            var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+            if (!tex.LoadImage(File.ReadAllBytes(p)))
+            {
+                Destroy(tex);
+                texCache[rel] = null;
+                return null;
+            }
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+            texCache[rel] = tex;
+            return tex;
+        }
+
+        GameObject Panel(string name, Transform parent, Color color)
+        {
+            var go = new GameObject(name, typeof(RectTransform), typeof(Image));
+            go.transform.SetParent(parent, false);
+            var img = go.GetComponent<Image>();
+            img.color = color;
+            img.raycastTarget = true;
+            return go;
+        }
+
+        Text NewText(string name, Transform parent, Font f, int size, Color color, TextAnchor anchor)
+        {
+            var go = new GameObject(name, typeof(RectTransform), typeof(Text));
+            go.transform.SetParent(parent, false);
+            var t = go.GetComponent<Text>();
+            t.font = f;
+            t.fontSize = size;
+            t.color = color;
+            t.alignment = anchor;
+            t.raycastTarget = false;
+            t.horizontalOverflow = HorizontalWrapMode.Wrap;
+            t.verticalOverflow = VerticalWrapMode.Overflow;
+            return t;
+        }
+
+        static void Stretch(RectTransform rt)
+        {
+            rt.anchorMin = Vector2.zero; rt.anchorMax = Vector2.one;
+            rt.offsetMin = Vector2.zero; rt.offsetMax = Vector2.zero;
+        }
+    }
+}

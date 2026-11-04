@@ -191,11 +191,12 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 2a1def2ea9076fe43bc2f8bcf36a9838, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
+  OpenGalleryOnStart: 1
   Headless: 0
   NoAudio: 0
   Speed: 1
   Seed: 12345
-  ScriptId: 10221
+  ScriptId: 10251
   DumpPath: 
   ShotsDir: 
   ShotAfterCmd: 0

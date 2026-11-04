@@ -1,0 +1,158 @@
+// CG 图鉴（Unity 侧）edit-mode 冒烟：
+//   Unity.exe -batchmode -projectPath D:/Unity/exp/p3895 \
+//     -executeMethod CgGallerySmoke.Run -logFile out/gallery_smoke.log
+// 不依赖 Play Mode / MonoBehaviour.Update：CgGallery.Open/Select/ApplyFilter 都是同步的，
+// 这里直接驱动并断言数据、角色条、网格、筛选和"点击播放"回调。
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Newtonsoft.Json;
+using TkfmPlayer;
+using UnityEditor;
+using UnityEngine;
+
+public static class CgGallerySmoke
+{
+    public static void Run()
+    {
+        var result = new Dictionary<string, object>();
+        var fails = new List<string>();
+        void Check(string name, bool ok, object detail = null)
+        {
+            result[name] = new { ok, detail };
+            if (!ok) fails.Add(name + " => " + (detail ?? ""));
+            Debug.Log($"[gallery-smoke] {(ok ? "PASS" : "FAIL")} {name} {detail}");
+        }
+
+        CgHeadlessSession session = null;
+        CgGallery gallery = null;
+        try
+        {
+            session = new CgHeadlessSession
+            {
+                ScriptId = "10091",
+                Lang = "sc",
+                PausedStart = true,
+                Speed = 8f,
+            };
+            try { session.Run(); }
+            catch (Exception e) { Debug.LogException(e); }
+
+            var go = new GameObject("CgGallerySmoke");
+            gallery = go.AddComponent<CgGallery>();
+            gallery.Initialize(null, session.Data, session.Runner, CgPlayerBootstrap.LoadUiFont());
+
+            Check("total-chars", gallery.TotalCharacters == 215, gallery.TotalCharacters);
+            Check("total-slots", gallery.TotalSlots == 621, gallery.TotalSlots);
+
+            gallery.Open();
+            Check("visible", gallery.Visible);
+            Check("strip-cards", gallery.StripCardCount == 215, gallery.StripCardCount);
+            Check("textures-loaded", gallery.LoadedTextureCount >= 210, gallery.LoadedTextureCount);
+            Check("grid-nonempty", gallery.GridCardCount == 3, gallery.GridCardCount);
+
+            // 布局：搜索框不压关闭按钮/标题；筛选、主区、角色条自上而下不重叠
+            var rects = gallery.LayoutRects();
+            foreach (var kv in rects)
+                Debug.Log($"[gallery-smoke] rect {kv.Key} {kv.Value.xMin:F0},{kv.Value.yMin:F0} {kv.Value.width:F0}x{kv.Value.height:F0}");
+            if (rects.TryGetValue("search", out var rSearch) && rects.TryGetValue("close", out var rClose)
+                && rects.TryGetValue("title", out var rTitle))
+            {
+                Check("layout-search-close", rSearch.xMax <= rClose.xMin + 0.5f, $"{rSearch.xMax:F0}<={rClose.xMin:F0}");
+                Check("layout-title-search", rTitle.xMax <= rSearch.xMin + 0.5f, $"{rTitle.xMax:F0}<={rSearch.xMin:F0}");
+                Check("layout-search-width", rSearch.width > 120, rSearch.width);
+            }
+            if (rects.TryGetValue("head", out var rHead) && rects.TryGetValue("filters", out var rFilters)
+                && rects.TryGetValue("main", out var rMain) && rects.TryGetValue("strip", out var rStrip))
+            {
+                Check("layout-filters-under-head", rFilters.yMax <= rHead.yMin + 1f, $"{rFilters.yMax:F0}<={rHead.yMin:F0}");
+                Check("layout-main-under-filters", rMain.yMax <= rFilters.yMin + 1f, $"{rMain.yMax:F0}<={rFilters.yMin:F0}");
+                Check("layout-strip-under-main", rStrip.yMax <= rMain.yMin + 1f, $"{rStrip.yMax:F0}<={rMain.yMin:F0}");
+                if (rects.TryGetValue("gridCard0", out var rCard))
+                    Check("layout-card-in-main", rCard.xMin >= rMain.xMin - 1 && rCard.xMax <= rMain.xMax + 1
+                        && rCard.yMin >= rMain.yMin - 1 && rCard.yMax <= rMain.yMax + 1,
+                        $"{rCard.xMin:F0},{rCard.yMin:F0} {rCard.width:F0}x{rCard.height:F0}");
+                if (rects.TryGetValue("stripCard0", out var rSc))
+                    Check("layout-stripcard-in-strip", rSc.yMin >= rStrip.yMin - 1 && rSc.yMax <= rStrip.yMax + 1
+                        && rSc.height <= rStrip.height, $"{rSc.height:F0}<={rStrip.height:F0}");
+            }
+
+            // 双星之红 安丝蒂：3 个槽（10881/10882/10883）
+            gallery.ApplyFilter(0, 0, 0, "");
+            gallery.SelectCharacter(10088);
+            Check("select-10088", gallery.SelectedCharacter == 10088, gallery.SelectedCharacter);
+            Check("grid-10088", gallery.GridCardCount == 3, gallery.GridCardCount);
+
+            // 魔管家 艾可：3 个槽（10091/10092/10093）
+            gallery.SelectCharacter(10009);
+            Check("grid-10009", gallery.GridCardCount == 3, gallery.GridCardCount);
+
+            // 三维筛选：水 41 人；水+SR 3 人；水+SR+治疗 1 人
+            gallery.ApplyFilter(2, 0, 0, "");
+            Check("filter-water", gallery.StripCardCount == 41, gallery.StripCardCount);
+            gallery.ApplyFilter(2, 2, 0, "");
+            Check("filter-water-sr", gallery.StripCardCount == 3, gallery.StripCardCount);
+            gallery.ApplyFilter(2, 2, 3, "");
+            Check("filter-water-sr-heal", gallery.StripCardCount == 1, gallery.StripCardCount);
+            Check("filter-active", gallery.ActiveElement == 2 && gallery.ActiveRarity == 2 && gallery.ActiveKind == 3,
+                $"{gallery.ActiveElement}/{gallery.ActiveRarity}/{gallery.ActiveKind}");
+
+            // 搜索：角色名
+            gallery.ApplyFilter(0, 0, 0, "艾可");
+            Check("search-name", gallery.StripCardCount > 0, gallery.StripCardCount);
+
+            // 搜索：剧本号 → 选中艾可；点真实 uGUI Button 播放 10091
+            gallery.ApplyFilter(0, 0, 0, "10091");
+            Check("search-script", gallery.GridCardCount == 1, gallery.GridCardCount);
+            Check("search-script-char", gallery.SelectedCharacter == 10009, gallery.SelectedCharacter);
+            var cardGo = GameObject.Find("G_10091");
+            var cardBtn = cardGo != null ? cardGo.GetComponent<UnityEngine.UI.Button>() : null;
+            Check("grid-button-exists", cardBtn != null, cardGo != null ? cardGo.name : "null");
+            if (cardBtn != null) cardBtn.onClick.Invoke();
+            Check("play-closes-gallery", !gallery.Visible);
+            Check("play-script-id", session.Runner.scriptId == "10091", session.Runner.scriptId);
+
+            // 新补的 19 页：10001 第 1 槽 = 10011 → cg10012 必须在 playerdata 里可播
+            gallery.Open();
+            gallery.ApplyFilter(0, 0, 0, "10011");
+            Check("search-10011-char", gallery.SelectedCharacter == 10001, gallery.SelectedCharacter);
+            Check("page-10012", session.Data.HasPage("cg10012"));
+            var pg = session.Data.GetPage("cg10012");
+            Check("bundle-10012", pg != null && !string.IsNullOrEmpty(pg.bundleFile)
+                && File.Exists(session.Data.BundlePath(pg.bundleFile)),
+                pg != null ? pg.bundleFile : "no page");
+            var cardGo2 = GameObject.Find("G_10011");
+            var cardBtn2 = cardGo2 != null ? cardGo2.GetComponent<UnityEngine.UI.Button>() : null;
+            Check("grid-button-10011", cardBtn2 != null, cardGo2 != null ? cardGo2.name : "null");
+            if (cardBtn2 != null) cardBtn2.onClick.Invoke();
+            Check("play-10011", session.Runner.scriptId == "10011", session.Runner.scriptId);
+
+            if (fails.Count == 0)
+            {
+                result["result"] = "PASS";
+            }
+            else
+            {
+                result["result"] = "FAIL";
+                result["fails"] = fails;
+            }
+        }
+        catch (Exception e)
+        {
+            Debug.LogException(e);
+            result["result"] = "FAIL";
+            result["exception"] = e.ToString();
+            fails.Add("exception");
+        }
+        finally
+        {
+            if (gallery != null) UnityEngine.Object.DestroyImmediate(gallery.gameObject);
+        }
+
+        string outPath = "D:/Unity/exp/out/gallery_smoke.json";
+        Directory.CreateDirectory(Path.GetDirectoryName(outPath));
+        File.WriteAllText(outPath, JsonConvert.SerializeObject(result, Formatting.Indented));
+        Debug.Log($"[gallery-smoke] {(fails.Count == 0 ? "ALL PASS" : "FAILED " + fails.Count)} -> {outPath}");
+        EditorApplication.Exit(fails.Count == 0 ? 0 : 1);
+    }
+}

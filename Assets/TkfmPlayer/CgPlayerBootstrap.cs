@@ -24,6 +24,8 @@ namespace TkfmPlayer
         public CgEffects Fx { get; private set; }
         public CgAudioSys Audio { get; private set; }
         public CgRunner Runner { get; private set; }
+        public CgGallery Gallery { get; private set; }
+        public bool OpenGalleryOnStart = true;   // Play 模式先显示 CG 图鉴（编辑器菜单「播放指定剧本」会置 false）
 
         public bool Headless;          // CLI 无头模式
         public bool NoAudio;           // 无音频设备（批跑）
@@ -82,6 +84,16 @@ namespace TkfmPlayer
                 Headless = Headless,
                 SpeedK = Speed,
             };
+
+            // CG 图鉴（非无头）。是否自动打开由 OpenGalleryOnStart 控制；
+            // 编辑器菜单「播放指定剧本」会置 false，直接看片，按 G 仍可打开。
+            if (!Headless)
+            {
+                var galleryGo = new GameObject("CgGallery");
+                Gallery = galleryGo.AddComponent<CgGallery>();
+                Gallery.Initialize(this, Data, Runner, font);
+                if (OpenGalleryOnStart) Gallery.Open();
+            }
 
             if (!string.IsNullOrEmpty(ShotsDir)) Directory.CreateDirectory(ShotsDir);
 
@@ -212,6 +224,17 @@ namespace TkfmPlayer
 
         void HandleInput(double now)
         {
+            // 图鉴打开时：只允许 Esc 关闭，其余输入（点击推进/长按快进/R/A/N/L/V/S）都不透传
+            if (Gallery != null)
+            {
+                if (Gallery.Visible)
+                {
+                    if (Input.GetKeyDown(KeyCode.Escape)) Gallery.Close();
+                    return;
+                }
+                if (Input.GetKeyDown(KeyCode.G)) { Gallery.Open(); return; }
+            }
+
             if (Input.GetMouseButtonDown(0))
             {
                 pressAt = now;
