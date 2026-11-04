@@ -113,6 +113,7 @@ python work/player/tools/compare_unity_baseline.py   # 30 项全 PASS 为干净
 | 资源 | 路径 |
 |---|---|
 | 行为规范/逆向结论 | `D:/手游文件夹/tkfm/work/player/docs/cg-playback-logic.md` |
+| **APK 播放器最终形态与路线**（零预导出/零白名单、游戏数据导入、缓存管理） | `D:/手游文件夹/tkfm/work/out/apk-player-final.md` |
 | 播放器验收与结构文档 | `D:/手游文件夹/tkfm/work/out/unity-cg-player.md` |
 | Unity 侧总索引 | `D:/手游文件夹/tkfm/work/out/unity-index.md` |
 | 数据生成器 | `D:/手游文件夹/tkfm/work/tools/export_unity.py` → `D:/Unity/exp/playerdata` |
