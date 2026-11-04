@@ -302,8 +302,11 @@ namespace TkfmPlayer
         {
             if (fastForward == on) return;
             fastForward = on;
+            // 速度统一由 Frame 的 animDt（dt×Speed）施加；timeScale 只留快进因子。
+            // 旧实现这里再乘 SpeedK → page 动画每帧推进 Speed²（speed 8 时 1.0667s/帧，
+            // 与 sim 时钟 133ms/帧脱节、也与演员层 Speed× 不一致，2026-11-04 修）
             if (stage.Page != null && stage.Page.SAnim != null)
-                stage.Page.SAnim.timeScale = (on ? FfTimeScale : 1) * SpeedK;
+                stage.Page.SAnim.timeScale = on ? FfTimeScale : 1;
             LogFn($"[ff] {(on ? "on" : "off")}");
         }
 
@@ -317,7 +320,7 @@ namespace TkfmPlayer
         {
             SpeedK = k;
             if (stage.Page != null && stage.Page.SAnim != null)
-                stage.Page.SAnim.timeScale = (fastForward ? FfTimeScale : 1) * SpeedK;
+                stage.Page.SAnim.timeScale = fastForward ? FfTimeScale : 1;
         }
 
         public void SetLang(string lang)
@@ -782,7 +785,7 @@ namespace TkfmPlayer
             page.SpineAudioEvent += (ename, audioPath, vol) => { audio.PlaySfx(audioPath, vol); LogFn($"[spine-event] {ename} -> {audioPath}"); };
             page.LogFn = LogFn;
             stage.AttachPage(page);
-            if (page.SAnim != null) page.SAnim.timeScale = (fastForward ? FfTimeScale : 1) * SpeedK;
+            if (page.SAnim != null) page.SAnim.timeScale = fastForward ? FfTimeScale : 1;   // 速度走 animDt，见 SetFastForward 注释
             var b = stage.pageBounds;
             LogFn(b != null
                 ? $"[bounds] {key} {b.Value.size.x:F0}x{b.Value.size.y:F0} unit={0.01f * meta.nodeScale:F3}"

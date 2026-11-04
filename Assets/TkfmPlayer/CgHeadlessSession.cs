@@ -101,6 +101,7 @@ namespace TkfmPlayer
 
             if (VideoPath != null) StartVideo();
             if (!PausedStart) RunLoopUntilEnd();
+            if (!PausedStart) MaybeSnapshot();   // 收尾补一拍：快照已挪到 Tick 前，最后一帧的 pc 不会再有下一帧来记录
             if (!PausedStart) TakeShot("end");
             StopVideo();
             EndKind = Runner.EndKind;
@@ -120,6 +121,7 @@ namespace TkfmPlayer
             public string anim, skin, page;
             public List<object> visible;
             public int visibleHidden;
+            public List<int> hardHidden;    // op25 硬关集合（Slot_nn 编号，相位无关，对账结构项）
         }
 
         public readonly List<PcSnapshot> Snapshots = new List<PcSnapshot>();
@@ -143,6 +145,11 @@ namespace TkfmPlayer
                 page = Runner.stage.Page?.Meta.key,
                 visible = Runner.VisibleInfo(),
                 visibleHidden = Runner.VisibleInfo().Count,
+                // op25 硬关集合是 op 驱动、与动画采样相位无关 —— 对账的结构项用它，
+                // 不再用"att=None 推断"（动画时间轴同样会改 att，2026-11-04）
+                hardHidden = Runner.stage.Page == null
+                    ? new List<int>()
+                    : Runner.stage.Page.hardHidden.OrderBy(x => x).ToList(),
             });
         }
 
@@ -169,6 +176,12 @@ namespace TkfmPlayer
                 page.SAnim.LateUpdate();
                 page.UpdateTsTween(now);
             }
+            // 逐 pc 快照在 Tick 之前取（2026-11-04，D22）：上一帧 Tick 里产生的状态变化
+            // （建页 / op23 换动画 / op24 换肤）已经过本帧 SAnim.Update 一次真实推进，
+            // 姿态与状态同源。旧实现放在 Tick 之后 —— 同帧刚建/刚切的页面还停在 setup
+            // 姿态：11961 pc65 三槽 att 差（web 已 apply Act_01、Unity 未 apply）与
+            // 11302 pc261 a=0.275（状态 Act_03、姿态 Act_01@0）都是这一条造成的假阳性。
+            MaybeSnapshot();
             Runner.Tick(now);
             // showcase：顶部 HUD 显示播放状态（抓帧前更新，随画面一起进视频）
             if (recorder != null && Runner != null && videoFrame % 30 == 0)
@@ -181,7 +194,6 @@ namespace TkfmPlayer
             }
             Canvas.ForceUpdateCanvases();
             SimSeconds = now / 1000.0;
-            MaybeSnapshot();
             CaptureVideoFrame();
         }
 
@@ -314,6 +326,7 @@ namespace TkfmPlayer
                     ["skin"] = sn.skin,
                     ["page"] = sn.page,
                     ["visible"] = sn.visible,
+                    ["hardHidden"] = sn.hardHidden,
                 }).ToList(),
                 ["opLog"] = Runner?.debugLog.Where(l => l.StartsWith("#")).ToList(),
                 ["shots"] = shots.Select(s => new Dictionary<string, object>
