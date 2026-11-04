@@ -3,6 +3,7 @@
 // （出处见 work/player/docs/cg-playback-logic.md 与 main.js 注释）。
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -736,7 +737,16 @@ namespace TkfmPlayer
             string key = $"cg{id}";
             if (!data.HasPage(key)) { LogFn($"[cg] 缺少页面 {key}"); return; }
             bool inDict = cgCreated.Contains(id);
-            await ShowPage(key, pc);
+            bool loaded = await ShowPage(key, pc);
+            if (!loaded)
+            {
+                // 数据不完整（bundle 未导出）时优雅降级：跳过这张 CG，对白继续跑。
+                // 真值里 Addressables 装载失败也不会把整个 AVG 崩掉（RMS 走错误回调）。
+                cgVisible = false;
+                cgModeOpen = false;
+                LogFn($"[cg] 跳过 {key}（页面装载失败，脚本继续）");
+                return;
+            }
             if (token != runToken) return;
             nowCgId = id;
             cgVisible = true;
@@ -776,12 +786,27 @@ namespace TkfmPlayer
                 + $" transOff=({camFx.cgOffX:F2},{camFx.cgOffY:F2}){(inDict ? "" : "（fresh：push 不写）")}");
         }
 
-        public async Task ShowPage(string key, int fromIndex)
+        // 返回 false = 页面装载失败（多为 playerdata/bundles 缺少该页 bundle，未导出）；
+        // 调用方（HandleCg）据此优雅降级，不让整个剧本中断。
+        public async Task<bool> ShowPage(string key, int fromIndex)
         {
             var meta = data.GetPage(key);
-            if (meta == null) throw new InvalidOperationException($"unknown page {key}");
+            if (meta == null) { LogFn($"[page] 未知页面 {key}"); return false; }
             stage.DetachPage();
-            var page = CgPage.Create(stage, meta);
+            CgPage page;
+            try
+            {
+                page = CgPage.Create(stage, meta);
+            }
+            catch (Exception e)
+            {
+                LogFn($"[page] 装载失败 {key}：{e.GetType().Name}: {e.Message}");
+                if (e is FileNotFoundException || (e.InnerException is FileNotFoundException))
+                {
+                    LogFn($"[page] 缺 bundle —— 补导：python work/tools/export_unity.py --cgs {key}（Windows 需在 D:/手游文件夹/tkfm 下跑）");
+                }
+                return false;
+            }
             page.SpineAudioEvent += (ename, audioPath, vol) => { audio.PlaySfx(audioPath, vol); LogFn($"[spine-event] {ename} -> {audioPath}"); };
             page.LogFn = LogFn;
             stage.AttachPage(page);
@@ -793,6 +818,7 @@ namespace TkfmPlayer
             LogFn($"[page] loaded {key} anims={meta.animations.Count} skins={meta.skins.Count}");
             LogFn($"[page] show {key} from cmd {fromIndex}");
             await Task.CompletedTask;
+            return true;
         }
 
         TaskCompletionSource<bool> unpauseTcs;
@@ -812,7 +838,7 @@ namespace TkfmPlayer
         // 探针入口（对齐 web __player.open(scriptId, pageKey)）：先装页，再挂剧本（Paused 时停在第一条前）
         public async Task ProbeOpen(string scriptId, string pageKey)
         {
-            await ShowPage(pageKey, 0);
+            if (!await ShowPage(pageKey, 0)) { LogFn($"[probe] 页面 {pageKey} 装载失败"); return; }
             if (pageKey.StartsWith("cg") && int.TryParse(pageKey.Substring(2), out var id))
             {
                 nowCgId = id;

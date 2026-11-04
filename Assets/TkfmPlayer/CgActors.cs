@@ -137,7 +137,12 @@ namespace TkfmPlayer
         {
             var n = TryResolve(ResolveCb(charId), cloth);
             if (n != null) return n;
-            return $"cb{0:D5}_{0}";            // 真值回退：Format(BIG_SPINE_CHAR_NAME, 0, 0)
+            // 真值回退：Format(BIG_SPINE_CHAR_NAME, 0, 0) = cb00000_0（游戏自带的"缺失角色"
+            // 占位立绘：黑恶魔 + 脸上 Lost Image 卡）。数据缺 cb 时不是渲染 bug，是没导出 ——
+            // 明确提示补哪个（2026-11-04：用户把这张占位图当成"spine 图层缺失"来报）。
+            LogFn($"[actor] cb{ResolveCb(charId):D5} 不在本地 → cb00000_0 兜底立绘"
+                + $"（charID={charId} cloth={cloth}；补导：python work/tools/export_unity.py --cgs cg<该剧本的页面>）");
+            return $"cb{0:D5}_{0}";
         }
 
         string TryResolve(int cbNum, int cloth)
