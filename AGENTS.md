@@ -15,6 +15,7 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 | `Assets/Editor/CgPlayerCli.cs` | 工具 | 批处理入口：无头跑剧本 / 抓帧 / **showcase 视频录制**（ffmpeg stdin 管道） |
 | `Assets/Editor/CgPlayerProbe.cs` | 工具 | per-op 单测（web 端 probe_cg_ops 的 53 项断言移植），退出码 0 = 全过 |
 | `Assets/Editor/CgGallerySmoke.cs` | 工具 | **CG 图鉴 edit-mode 冒烟**：215 角色/621 槽、属性/稀有度/职业筛选、原生预览、真实按钮点击 + 布局矩形断言 |
+| `Assets/Editor/CgSettingsSmoke.cs` | 工具 | **设置弹窗 edit-mode 冒烟**：皮肤/面板 80% 高/5 轨 Slider/音量传播/静音/取消回滚/确定持久化/回到图鉴/9-slice 比例/按钮文字单行，并渲染 `out/settings_unity.png` 供人眼比对 |
 | `Assets/Editor/BundleAB.cs` | 工具·已结案 | 桌面渲染 A/B 对照（rotate:270 / alpha 管线定案用） |
 | `Assets/Editor/TkfmApkBuild.cs` `SetAndroidPaths.cs` `DiagNdk*.cs` | 工具 | APK 构建链（IL2CPP/ARM64；工具链坑见 `../out/apk/` 记录） |
 | `Assets/TkfmProbe/ProbeRuntime.cs` | 交付·已结案 | APK 真机探针（bundle 解密/prefab/材质双模/数值自检） |
@@ -40,6 +41,7 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 | `CgActors.cs` | 角色层：op2 ShowActor（9 kind + DelayedCall 推进）、op17/63/66、GSpineCharObj 等价、cb 两层解析+cb00000 兜底、SetColor 非说话者×0.5 | actorRoot 桥接缩放 1600/2688，op 内保持剧本原值；GColor 解色 r=低字节（D18）；mActorPosAy/滑入起点/showScale [未取到]→校准（PosPresets/ActorShowHeightGamePx） |
 | `CgHeadlessSession.cs` | 自泵帧无头会话：时钟/spine Update/抓帧/逐 pc 快照/dump/视频 | `Frame()` 的推进顺序 = web 的 requestAnimationFrame 顺序；**逐 pc 快照在 `Runner.Tick` 之前取**（D22：上一帧状态变化先过本帧 `SAnim.Update`，否则记到 setup 姿态）；spine 速度只走 `animDt`（dt×Speed），`SAnim.timeScale` 只放快进因子（D22 修 Speed² 双乘） |
 | `CgPlayerBootstrap.cs` | 交互入口（Play 模式）+ 键位；装配 CgGallery（`G` 开关图鉴、`Esc` 关闭；Play 指定剧本时 `OpenGalleryOnStart=false`） | 与无头会话共享 Runner/Stage |
+| `CgSettingsUi.cs` | **设置弹窗 UI**（2026-11-05）：右上角菱形菜单键（`UIbtn_001`）+ 面板（宽=屏宽、高=80% 屏高）；5 条音轨 Slider 直连 `CgAudioSys` 分轨总线、静音、回到图鉴、确定/取消；皮肤读 `webPublic/ui/skin.json`（APK 读 `dataRoot/ui`） | **构建期必须置 `building=true`**：Canvas 首次布局会让 Slider 以 0 回调，不挡就把 5 轨音量全写成 0；面板/开关 9-slice 用 `pixelsPerUnitMultiplier=100k`；胶囊滑轨用「半圆+中段+半圆」三段拼（整张圆角图 9-slice 会压成楔形）；手柄/底部按钮用锚点、别用嵌套 LayoutGroup（首帧只算外层） |
 | `CgGallery.cs` | **CG 图鉴 UI**：读 `gallery.json`；底部角色条（点击选中）、上方 CG 宽卡（原生 `cgs<id>_<slot>` 512×128，点击 `Runner.StartScript`）、搜索 + 属性/稀有度/职业三组筛选；打开时 `Runner.Paused=true` + `AudioListener.pause=true` | 数据目录先找 `webPublic/gallery.json`（PC 开发时最新）再找 `dataRoot/gallery.json`；图片 LoadImage 缓存；列表重建用 `DestroyImmediate`（edit-mode 无帧尾） |
 
 ## 二、常用命令
@@ -48,6 +50,11 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 # per-op 单测（53 项，exit 0 = 全过；产物 probe.json）
 "D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
   -executeMethod CgPlayerProbe.Run -logFile out/probe.log -- --dump D:/Unity/exp/out/probe/probe.json
+
+# 设置弹窗冒烟（皮肤/布局/5 轨音量/静音/取消回滚/回到图鉴；exit 0 = 全过，产物 out/settings_unity.png）
+"D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
+  -executeMethod CgSettingsSmoke.Run -logFile out/settings_smoke.log
+# 皮肤由工作区导出：python work/tools/export_ui_skin.py；再 export_unity.py 同步到 playerdata/ui
 
 # CG 图鉴冒烟（216 角色/394 CG/筛选/布局/点击播放；exit 0 = 全过）
 "D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \

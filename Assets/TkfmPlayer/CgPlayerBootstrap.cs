@@ -3,6 +3,7 @@
 //   点击画面     推进一句 / 打字中先补全
 //   长按 ≥1s     快进（松手退出）
 //   R 重播  A 自动  N 下一个剧本  L 切语言  V 切画幅  S 抓帧存 PNG  H 收起/显示 HUD
+//   G 图鉴  M 设置（右上角菱形键同效；弹窗内 Esc = 取消）
 // 无头批跑：Editor/CgPlayerCli.cs -executeMethod CgPlayerCli.Run（headless + dump JSON）。
 using System;
 using System.Collections;
@@ -25,6 +26,7 @@ namespace TkfmPlayer
         public CgAudioSys Audio { get; private set; }
         public CgRunner Runner { get; private set; }
         public CgGallery Gallery { get; private set; }
+        public CgSettingsUi Settings { get; private set; }
         public bool OpenGalleryOnStart = true;   // Play 模式先显示 CG 图鉴（编辑器菜单「播放指定剧本」会置 false）
 
         public bool Headless;          // CLI 无头模式
@@ -92,7 +94,14 @@ namespace TkfmPlayer
                 var galleryGo = new GameObject("CgGallery");
                 Gallery = galleryGo.AddComponent<CgGallery>();
                 Gallery.Initialize(this, Data, Runner, font);
+
+                // 右上角菱形菜单键 + 原版设置弹窗（5 轨音量 / 静音 / 回到图鉴）
+                var settingsGo = new GameObject("CgSettingsUi");
+                Settings = settingsGo.AddComponent<CgSettingsUi>();
+                Settings.Initialize(this, Data, Audio, Gallery, font);
+
                 if (OpenGalleryOnStart) Gallery.Open();
+                Settings.HideMenu(Gallery.Visible);
             }
 
             if (!string.IsNullOrEmpty(ShotsDir)) Directory.CreateDirectory(ShotsDir);
@@ -195,6 +204,10 @@ namespace TkfmPlayer
                 Finished = true;
             }
 
+            // 图鉴在前台时隐藏菜单键；设置弹窗打开时由它自己管菜单键显隐
+            if (!Headless && Settings != null && !Settings.Visible)
+                Settings.HideMenu(Gallery != null && Gallery.Visible);
+
             // 交互输入
             if (!Headless) HandleInput(now);
 
@@ -224,6 +237,14 @@ namespace TkfmPlayer
 
         void HandleInput(double now)
         {
+            // 设置弹窗打开时：只允许 Esc 取消，点击推进/长按快进/其它键都不透传
+            if (Settings != null && Settings.Visible)
+            {
+                if (Input.GetKeyDown(KeyCode.Escape)) Settings.Close(true);
+                return;
+            }
+            if (Settings != null && Input.GetKeyDown(KeyCode.M)) { Settings.Toggle(); return; }
+
             // 图鉴打开时：只允许 Esc 关闭，其余输入（点击推进/长按快进/R/A/N/L/V/S）都不透传
             if (Gallery != null)
             {

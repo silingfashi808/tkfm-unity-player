@@ -21,8 +21,53 @@ namespace TkfmPlayer
         readonly Dictionary<string, AudioClip> clipCache = new Dictionary<string, AudioClip>();
         readonly List<AudioSource> oneShots = new List<AudioSource>();
         readonly Dictionary<string, AudioSource> loopSources = new Dictionary<string, AudioSource>();   // 'voice'/'se'/op29 通道
-        float bgmFadeFrom; double bgmFadeT0;
+        double bgmFadeT0;
         public const float BgmVol = 0.5f;
+
+        // ---- 分轨音量总线（游戏 UI_Avg.CanvasSetting 的 5 条轨）----
+        // master 乘在所有轨之上；muted 直接把增益归零（不用 AudioListener.pause，
+        // 那个是图鉴的暂停语义）。所有 AudioSource 都登记在 live 里，改音量即时生效。
+        public const int TrackCount = 5;
+        public enum Track { Master = 0, Bgm = 1, Se = 2, Voice = 3, Ambient = 4 }
+        public static readonly string[] TrackKeys = { "master", "bgm", "se", "voice", "ambient" };
+        public readonly float[] Vol = { 1f, 1f, 1f, 1f, 1f };
+        public bool Muted;
+        sealed class LiveSource { public AudioSource src; public int track; public float baseVol; public float fade = 1f; }
+        readonly List<LiveSource> live = new List<LiveSource>();
+
+        public float Gain(int track) => Muted ? 0f : Vol[0] * Vol[Mathf.Clamp(track, 0, TrackCount - 1)];
+        public float VolumeOf(int track) => Vol[Mathf.Clamp(track, 0, TrackCount - 1)];
+        public bool IsMuted => Muted;
+        public float[] VolumesCopy() => (float[])Vol.Clone();
+        public int LiveCount { get { Prune(); return live.Count; } }
+        public float[] LiveVolumes()
+        {
+            Prune();
+            var a = new float[live.Count];
+            for (int i = 0; i < live.Count; i++) a[i] = live[i].src != null ? live[i].src.volume : 0f;
+            return a;
+        }
+        void Prune() { live.RemoveAll(r => r.src == null); }
+        void Apply(LiveSource r) { if (r.src != null) r.src.volume = Mathf.Clamp01(r.baseVol * r.fade * Gain(r.track)); }
+        public void ApplyAll() { Prune(); foreach (var r in live) Apply(r); }
+        public void SetVolume(int track, float v)
+        {
+            if (track < 0 || track >= TrackCount) return;
+            Vol[track] = Mathf.Clamp01(v);
+            ApplyAll();
+        }
+        public void SetMuted(bool m) { Muted = m; ApplyAll(); }
+        public void LoadState(float[] vol, bool muted)
+        {
+            if (vol != null) for (int i = 0; i < TrackCount && i < vol.Length; i++) Vol[i] = Mathf.Clamp01(vol[i]);
+            Muted = muted;
+            ApplyAll();
+        }
+        void Forget(AudioSource src) { live.RemoveAll(r => r.src == src || r.src == null); }
+        void SetFade(AudioSource src, float f)
+        {
+            foreach (var r in live) if (r.src == src) { r.fade = f; Apply(r); }
+        }
 
         public CgAudioSys(CgData data, MonoBehaviour host)
         {
@@ -74,7 +119,7 @@ namespace TkfmPlayer
             host.StartCoroutine(LoadClip(rel, clip =>
             {
                 if (clip == null) return;
-                var src = NewSource(vol: 1f);
+                var src = NewSource(1f, false, Track.Voice);
                 src.clip = clip;
                 src.Play();
                 dur = clip.length;
@@ -91,7 +136,7 @@ namespace TkfmPlayer
             host.StartCoroutine(LoadClip(rel, clip =>
             {
                 if (clip == null) return;
-                var src = NewSource(vol: Mathf.Clamp01(volume));
+                var src = NewSource(Mathf.Clamp01(volume), false, Track.Se);
                 src.clip = clip;
                 src.Play();
                 host.StartCoroutine(DestroyAfter(src, clip.length + 0.1f));
@@ -106,19 +151,20 @@ namespace TkfmPlayer
             if (bgmSource != null)
             {
                 bgmSource.Stop();
+                Forget(bgmSource);
                 UnityEngine.Object.Destroy(bgmSource.gameObject);
                 bgmSource = null;
             }
             bgmId = 0;
+            bgmFadeT0 = 0;
         }
 
         public void FadeStopBgm(double ms = 250)
         {
             if (bgmSource == null) { bgmId = 0; return; }
-            bgmFadeFrom = bgmSource.volume;
             bgmFadeT0 = CgCameraFx.ClockMs;
             bgmId = 0;
-            // 渐变在 Tick 里推进
+            // 渐变在 Tick 里通过 SetFade 推进（与分轨增益相乘，不互相覆盖）
         }
 
         public void PlayBgm(int id)
@@ -137,7 +183,7 @@ namespace TkfmPlayer
             host.StartCoroutine(LoadClip(rel, clip =>
             {
                 if (clip == null) return;
-                bgmSource = NewSource(vol: BgmVol, loop: true);
+                bgmSource = NewSource(BgmVol, true, Track.Bgm);
                 bgmSource.clip = clip;
                 bgmSource.Play();
                 bgmId = id;
@@ -187,7 +233,7 @@ namespace TkfmPlayer
             {
                 if (clip == null) return;
                 StopLoopInternal(key);
-                var src = NewSource(vol: vol, loop: loopEach);
+                var src = NewSource(vol, loopEach, key == "voice" ? Track.Voice : Track.Ambient);
                 src.clip = clip;
                 src.Play();
                 loopSources[key] = src;
@@ -223,6 +269,7 @@ namespace TkfmPlayer
             if (loopSources.TryGetValue(key, out var src) && src != null)
             {
                 src.Stop();
+                Forget(src);
                 UnityEngine.Object.Destroy(src.gameObject);
             }
             loopSources.Remove(key);
@@ -235,14 +282,16 @@ namespace TkfmPlayer
 
         // ------------------------------------------------- 基建
 
-        AudioSource NewSource(float vol, bool loop = false)
+        AudioSource NewSource(float vol, bool loop, Track track)
         {
             var go = new GameObject("audio");
             var src = go.AddComponent<AudioSource>();
             src.playOnAwake = false;
             src.loop = loop;
-            src.volume = vol;
             src.spatialBlend = 0f;
+            var rec = new LiveSource { src = src, track = (int)track, baseVol = vol };
+            live.Add(rec);
+            Apply(rec);          // 初始音量 = base × 当前分轨增益
             return src;
         }
 
@@ -251,6 +300,7 @@ namespace TkfmPlayer
             oneShots.Add(src);
             yield return new WaitForSeconds(delay);
             oneShots.Remove(src);
+            Forget(src);
             if (src != null) UnityEngine.Object.Destroy(src.gameObject);
         }
 
@@ -259,10 +309,11 @@ namespace TkfmPlayer
             if (bgmSource != null && bgmId == 0 && bgmFadeT0 > 0)
             {
                 float t = Mathf.Min(1f, (float)((now - bgmFadeT0) / 250.0));
-                bgmSource.volume = bgmFadeFrom * (1 - t);
+                SetFade(bgmSource, 1f - t);   // fade × base × 分轨增益
                 if (t >= 1)
                 {
                     bgmSource.Stop();
+                    Forget(bgmSource);
                     UnityEngine.Object.Destroy(bgmSource.gameObject);
                     bgmSource = null;
                     bgmFadeT0 = 0;
