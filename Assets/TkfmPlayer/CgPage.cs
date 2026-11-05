@@ -42,6 +42,7 @@ namespace TkfmPlayer
             var page = new CgPage { Meta = meta, Root = go, Stage = stage, LogFn = stage.LogFn };
             page.DisableNonContentNodes();
             page.InitSkeleton();
+            page.DisableCensorSlotMaterials();
             page.FixAllMaterialsInPlace();
             page.DisableTexturelessRenderers();
             return page;
@@ -67,6 +68,28 @@ namespace TkfmPlayer
                     LogFn($"[prefab] 禁用节点 {n}");
                 }
             }
+        }
+
+        /* 【D24】prefab 的 SkeletonRendererCustomMaterials 会把 censor/mosaic 材质
+         * 覆盖到 Slot_06/07/15 等槽位（cg10062: Slot_15 Body→M_CG_Mosaic，Mosaic 是纯黑
+         * 128×128；Slot_06/07→*_Censor）。游戏默认 mosaic off，离线播放器必须回落到
+         * 图集默认材质，否则黑 Body 会盖住 VirginaOpen。禁用组件会触发
+         * OnDisable → RemoveCustomSlotMaterials/RemoveCustomMaterialOverrides；
+         * 再清一次字典兜底，并 LateUpdate 重建 mesh 让 submesh 重新取默认材质。 */
+        void DisableCensorSlotMaterials()
+        {
+            foreach (var cm in Root.GetComponentsInChildren<SkeletonRendererCustomMaterials>(true))
+            {
+                if (cm == null) continue;
+                cm.enabled = false;
+                LogFn($"[mat] 禁用 SkeletonRendererCustomMaterials [{cm.gameObject.name}]（censor/mosaic 槽位材质）");
+            }
+            if (SAnim == null) return;
+            try { SAnim.CustomSlotMaterials.Clear(); } catch { }
+            try { SAnim.CustomMaterialOverride.Clear(); } catch { }
+            SAnim.LateUpdate();
+            LogFn($"[mat] censor/mosaic 槽位覆盖已清空（slot={SAnim.CustomSlotMaterials.Count}, "
+                + $"atlas={SAnim.CustomMaterialOverride.Count}）");
         }
 
         // 【关键】mesh 重建（SkeletonRenderer.LateUpdate）会把材质从"源头"重新赋回 renderer：
@@ -263,8 +286,13 @@ namespace TkfmPlayer
             int idle = a.Length > 3 ? a[3] : 0;
             int spendMs = a.Length > 4 ? a[4] : 0;
             int ease = a.Length > 5 ? a[5] : 1;
-            float mixDur = a.Length > 6 ? a[6] : -1;
-            float idleMix = a.Length > 7 ? a[7] : -1;
+            float mixDurRaw = a.Length > 6 ? a[6] : -1;
+            float idleMixRaw = a.Length > 7 ? a[7] : -1;
+            /* 真值（PlayAni @0x2863ed0 / PlayIdle @0x286424c）：raw >= 0 时
+             * entry.mixDuration = Math.Round(raw * GConst.DIV_100, 2)（DIV_100=0.01）。
+             * 先判负再乘，-1/-10 仍表示"用默认/跳过"；0 仍是瞬时切。 */
+            float mixDur = mixDurRaw >= 0 ? mixDurRaw * 0.01f : mixDurRaw;
+            float idleMix = idleMixRaw >= 0 ? idleMixRaw * 0.01f : idleMixRaw;
 
             if (ani == 0)
             {
