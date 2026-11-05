@@ -737,6 +737,23 @@ namespace TkfmPlayer
             string key = $"cg{id}";
             if (!data.HasPage(key)) { LogFn($"[cg] 缺少页面 {key}"); return; }
             bool inDict = cgCreated.Contains(id);
+            /* 【D23】真值 ShowCGPic 的 in-dict 分支是 `cg.Show() + ProcessCgSwitch()`：
+             * 复用 mCgDic 里的 CG，不重建骨架、不重置 slotStateAy（ProcessCgSwitch 只处理
+             * 声音/UI 转场）。旧实现无条件 ShowPage() → CgPage.Create → BuildSlotIdxList
+             * 全量硬关 Slot_nn，导致“op16[0] 隐藏 → op16[同 id] 重显示”后，剧本没有
+             * 重新 show 的槽位（如 Slot_30/31 腿部）永久消失。播放器的 mCgDic 等价物
+             * 只有当前页面这一份，current key 一致时直接复用。 */
+            if (inDict && stage.Page != null && stage.Page.Meta.key == key)
+            {
+                nowCgId = id;
+                cgVisible = true;
+                cgModeOpen = true;
+                stage.SetWorldVisible(true);
+                actors.HideAll();                 // OpenCGMode(true) → 固定动作 HideAllActor
+                ApplyCgLoadCamera(args, inDict: true);
+                LogFn($"[cg] 重新显示 {key}（复用现有页面，不重置 Slot_nn）");
+                return;
+            }
             bool loaded = await ShowPage(key, pc);
             if (!loaded)
             {
