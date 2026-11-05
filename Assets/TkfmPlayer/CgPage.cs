@@ -73,22 +73,32 @@ namespace TkfmPlayer
         /* 【D24】prefab 的 SkeletonRendererCustomMaterials 会把 censor/mosaic 材质
          * 覆盖到 Slot_06/07/15 等槽位（cg10062: Slot_15 Body→M_CG_Mosaic，Mosaic 是纯黑
          * 128×128；Slot_06/07→*_Censor）。游戏默认 mosaic off，离线播放器必须回落到
-         * 图集默认材质，否则黑 Body 会盖住 VirginaOpen。禁用组件会触发
-         * OnDisable → RemoveCustomSlotMaterials/RemoveCustomMaterialOverrides；
-         * 再清一次字典兜底，并 LateUpdate 重建 mesh 让 submesh 重新取默认材质。 */
+         * 图集默认材质，否则黑 Body 会盖住 VirginaOpen。
+         * 只移除 renderer 的 CustomSlotMaterials 里 censor/mosaic 条目：
+         * - 保留 CustomMaterialOverride（dmm 页面替换，如 02→02_dmm）不动；
+         * - 不禁用组件/不清 atlas 覆盖，避免误伤 dmm 变体；
+         * - LateUpdate 重建 mesh，submesh 重新取默认页材质。 */
         void DisableCensorSlotMaterials()
         {
-            foreach (var cm in Root.GetComponentsInChildren<SkeletonRendererCustomMaterials>(true))
-            {
-                if (cm == null) continue;
-                cm.enabled = false;
-                LogFn($"[mat] 禁用 SkeletonRendererCustomMaterials [{cm.gameObject.name}]（censor/mosaic 槽位材质）");
-            }
             if (SAnim == null) return;
-            try { SAnim.CustomSlotMaterials.Clear(); } catch { }
-            try { SAnim.CustomMaterialOverride.Clear(); } catch { }
+            var remove = new List<Spine.Slot>();
+            foreach (var kv in SAnim.CustomSlotMaterials)
+            {
+                var m = kv.Value;
+                if (m == null) continue;
+                bool censor = m.name.IndexOf("censor", StringComparison.OrdinalIgnoreCase) >= 0
+                    || m.name.IndexOf("mosaic", StringComparison.OrdinalIgnoreCase) >= 0
+                    || (m.mainTexture != null && m.mainTexture.name == "Mosaic")
+                    || (m.shader != null && m.shader.name.IndexOf("Pixelation", StringComparison.OrdinalIgnoreCase) >= 0);
+                if (censor) remove.Add(kv.Key);
+            }
+            foreach (var slot in remove)
+            {
+                SAnim.CustomSlotMaterials.Remove(slot);
+                LogFn($"[mat] 移除 censor/mosaic 槽位材质 {slot.Data.Name}");
+            }
             SAnim.LateUpdate();
-            LogFn($"[mat] censor/mosaic 槽位覆盖已清空（slot={SAnim.CustomSlotMaterials.Count}, "
+            LogFn($"[mat] censor/mosaic 槽位材质已移除（slot={SAnim.CustomSlotMaterials.Count}, "
                 + $"atlas={SAnim.CustomMaterialOverride.Count}）");
         }
 
