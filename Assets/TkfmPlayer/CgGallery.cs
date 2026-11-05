@@ -564,14 +564,13 @@ namespace TkfmPlayer
         {
             if (stripScroll == null || stripContent == null) return;
             Canvas.ForceUpdateCanvases();
-            int idx = -1; int n = 0;
-            foreach (var c in FilteredChars())
-            {
-                if (c.id == selectedId) { idx = n; break; }
-                n++;
-            }
-            if (idx < 0 || n <= 1) return;
-            stripScroll.horizontalNormalizedPosition = Mathf.Clamp01((float)idx / (n - 1));
+            /* 分母必须是“过滤后的角色总数”。旧实现 foreach 找到选中项就 break，
+             * n 只数到选中项本身：idx=1 时 1/(1-1) → ∞/Clamp=1，idx>1 时 idx/(idx)=1，
+             * 所以除了首位，任意角色都被归一化成“最右”。 */
+            var vis = FilteredChars();
+            int idx = vis.FindIndex(c => c.id == selectedId);
+            if (idx < 0 || vis.Count <= 1) return;
+            stripScroll.horizontalNormalizedPosition = Mathf.Clamp01((float)idx / (vis.Count - 1));
         }
 
         void BuildGrid()
