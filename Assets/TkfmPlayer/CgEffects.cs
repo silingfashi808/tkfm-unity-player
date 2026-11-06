@@ -39,6 +39,15 @@ namespace TkfmPlayer
 
         public Func<double, Task> SleepRawMs;        // 不受快进压缩（web 的 setTimeout 语义，弹幕用）
 
+        // ---- 验收探针（只读）：op12 色带/淡化/闪光、op33 遮罩、op61 弹幕的落地状态。
+        //      快进体检要用它判断"特效有没有在剧本结束时还挂着"（详见 CgFfCameraAudit）。
+        public int BlindLayerCount => blindLayers.Count;
+        public int UiTweenCount => uiTweens.Count;
+        public int BulletCount => bullets.Count;
+        public bool MaskTweenBusy => maskTween != null;
+        public float FadeAlpha => fadeImage != null && fadeImage.enabled ? fadeImage.color.a : 0f;
+        public float FlashAlpha => flashImage != null && flashImage.enabled ? flashImage.color.a : 0f;
+
         // op33 BgMask 状态
         public float maskR, maskG, maskB, maskA;
         CgTween maskTween; Vec maskFrom, maskTo;

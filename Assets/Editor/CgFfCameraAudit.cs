@@ -1,13 +1,15 @@
-// 快进 ↔ 镜头一致性回归（edit-mode）：
+// 快进一致性体检（edit-mode）：
 //   Unity.exe -batchmode -projectPath D:/Unity/exp/p3895 \
-//     -executeMethod CgFfCameraAudit.Run -logFile out/ff_audit.log -- --scripts 10091,11302,12071
-// 断言的是"快进只是把整条时间轴等比压缩"这条不变式（真值 set_GoSpeedMode @0x21622EC 用
-// Time.timeScale=10 + 强制 auto，退出还原 mOriAutoAvg）：
-//   1) 快进与正常自动播放的**逐 pc 相机轨迹一致**（补间与等待同源加速，谁也不甩谁）；
-//   2) 镜头指令的目标值在剧本结束前都走得到（旧实现：快进下 83%~93% 走不到，
-//      同 pc 相机差数百单位，见 docs §10.1 D29）；
-//   3) 两种模式结束时都没有补间在飞；
-//   4) 退出快进把 auto 还原成进入前的值。
+//     -executeMethod CgFfCameraAudit.Run -logFile out/ff_audit.log -- --scripts 10091,10282,...
+// 口径：同一剧本分别按「正常自动播放」与「快进」跑完，逐条指令记录状态，最后比对。
+// 不变式来自真值 set_GoSpeedMode @0x21622EC（Time.timeScale=10 + 强制 auto + 退出还原）：
+// 快进只是把整条时间轴等比压缩，所以除了"更快"，什么都不该变。
+//   1) 镜头：快进不得新增"到不了目标值"的镜头指令；
+//   2) 结束时各子系统的"还在动"集合必须与正常完全一致（相机补间/震动/运动视差、
+//      op12 色带·淡化·闪光、op33 遮罩、op61 弹幕、op23 倍速、op2/17 角色补间、op51-55 粒子）；
+//   3) 结构项一致：opCounts、指令序列、页面/动画/皮肤、op25 硬关集合、endKind；
+//   4) 打字机不得被截断（最后一句正文长度 = 原文长度）；
+//   5) 推进门确实被压缩（整段模拟时长显著变短）；退出快进 auto 还原。
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -24,26 +26,34 @@ public static class CgFfCameraAudit
     {
         public int pc, op;
         public float x, y, z, rot, fov;
-        public bool tween;
+        public bool camTween;
         public double simMs;
     }
 
-    class Run_
+    class Snap
+    {
+        public string residue = "";
+        public string page, anim, skin, endKind;
+        public int hardHidden, cmds, lastTextLen, expectedTextLen;
+        public double simMs;
+        public Dictionary<string, int> busy = new Dictionary<string, int>();
+    }
+
+    class Pass
     {
         public List<Row> rows = new List<Row>();
-        public bool autoBeforeFf = true;
-        public bool autoDuringFf;
-        public bool autoAfterExit;
+        public Snap snap = new Snap();
+        public Dictionary<int, int> opCounts = new Dictionary<int, int>();
+        public bool autoBeforeFf, autoDuringFf, autoAfterExit;
     }
 
     static readonly Regex CmdLine = new Regex(@"^#(\d+) op(\d+)\(");
-    static readonly Dictionary<string, List<Row>> TraceCache = new Dictionary<string, List<Row>>();
     static readonly Dictionary<string, Dictionary<int, int[]>> CmdCache = new Dictionary<string, Dictionary<int, int[]>>();
 
     public static void Run()
     {
         var args = Environment.GetCommandLineArgs();
-        string scripts = "10091,11302,12071";
+        string scripts = "10091,10282,11302,11761,12021,12071,11961,11912";
         for (int i = 0; i < args.Length - 1; i++)
             if (args[i] == "--scripts") scripts = args[i + 1];
 
@@ -59,34 +69,34 @@ public static class CgFfCameraAudit
         foreach (var sid in scripts.Split(','))
         {
             if (string.IsNullOrEmpty(sid)) continue;
-            var normal = Measure(sid, false);
-            var ff = Measure(sid, true);
-            var nRows = normal.rows;
-            var fRows = ff.rows;
-            var nEnd = nRows[nRows.Count - 1];
-            var fEnd = fRows[fRows.Count - 1];
+            var n = Measure(sid, false);
+            var f = Measure(sid, true);
 
-            var badF = Unreached(sid, fRows);
-            var badN = Unreached(sid, nRows);
-            // 快进不该新增"走不到目标"的镜头指令；两边都走不到的那些是
-            // 被下一条同通道镜头指令接管（游戏同样如此），不算缺陷。
-            // 口径是"快进不得新增走不到目标的镜头指令"；两边各自的 miss 允许不同
-            // （采样相位差会让临界的那条在一边算到、另一边算不到）
-            var ffOnly = Diff2(badF, badN);
-            Check($"savg{sid}-cam-miss-no-worse-than-normal", ffOnly.Count == 0,
-                  $"快进未走到={badF.Count} 正常未走到={badN.Count} 快进独有=[{string.Join(",", ffOnly)}]");
-            Check($"savg{sid}-cmd-sequence-equal", PcSequence(nRows).SequenceEqual(PcSequence(fRows)),
-                  $"条数 正常={nRows.Count} 快进={fRows.Count}");
-            Check($"savg{sid}-end-tween-idle", !nEnd.tween && !fEnd.tween,
-                  $"正常={nEnd.tween} 快进={fEnd.tween}");
-            // 快进 = 时钟倍率 10×（真实时间）+ 推进门再压到 1/3（模拟时间）。
-            // 门压缩会缩短整条模拟时间轴，但必须给镜头补间留出到位时间 ——
-            // 由上面 cam-miss 与 end-tween-idle 两条守着，这里只断言"确实变短了"。
-            Check($"savg{sid}-ff-gate-compressed", fEnd.simMs < nEnd.simMs * 0.85f,
-                  $"总模拟 {nEnd.simMs / 1000:F1}s → {fEnd.simMs / 1000:F1}s"
-                  + $"（平均逐指令 sim 时差 {SimDrift(nRows, fRows):F0}ms）");
-            Check($"savg{sid}-auto-restored", ff.autoDuringFf && ff.autoAfterExit == ff.autoBeforeFf,
-                  $"进入前 auto={ff.autoBeforeFf} 快进中={ff.autoDuringFf} 退出后={ff.autoAfterExit}");
+            var missN = Unreached(sid, n.rows);
+            var missF = Unreached(sid, f.rows);
+            var ffOnly = missF.Except(missN).ToList();
+            Check($"savg{sid}-cam-miss-no-worse", ffOnly.Count == 0,
+                  $"正常未走到={missN.Count} 快进未走到={missF.Count} 快进独有=[{string.Join(",", ffOnly)}]");
+
+            Check($"savg{sid}-residue-same", n.snap.residue == f.snap.residue,
+                  $"正常=[{n.snap.residue}] 快进=[{f.snap.residue}]");
+            Check($"savg{sid}-opcounts-same", DiffOps(n.opCounts, f.opCounts) == "",
+                  DiffOps(n.opCounts, f.opCounts));
+            Check($"savg{sid}-cmd-seq-same", n.rows.Select(r => r.pc).SequenceEqual(f.rows.Select(r => r.pc)),
+                  $"条数 正常={n.rows.Count} 快进={f.rows.Count}");
+            Check($"savg{sid}-structure-same",
+                  n.snap.page == f.snap.page && n.snap.anim == f.snap.anim && n.snap.skin == f.snap.skin
+                  && n.snap.hardHidden == f.snap.hardHidden && n.snap.endKind == f.snap.endKind,
+                  $"正常 page={n.snap.page} anim={n.snap.anim} skin={n.snap.skin} hard={n.snap.hardHidden} end={n.snap.endKind}"
+                  + $" | 快进 page={f.snap.page} anim={f.snap.anim} skin={f.snap.skin} hard={f.snap.hardHidden} end={f.snap.endKind}");
+            Check($"savg{sid}-last-line-complete",
+                  n.snap.lastTextLen == n.snap.expectedTextLen && f.snap.lastTextLen == n.snap.expectedTextLen,
+                  $"最后一句原文 {n.snap.expectedTextLen} 字，正常记录 {n.snap.lastTextLen}，快进记录 {f.snap.lastTextLen}");
+            Check($"savg{sid}-gate-compressed", f.snap.simMs < n.snap.simMs * 0.85,
+                  $"整段模拟 {n.snap.simMs / 1000:F1}s → {f.snap.simMs / 1000:F1}s（真实时间再 ÷{CgRunner.FfTimeScale:F0}）");
+            Check($"savg{sid}-auto-restored", f.autoDuringFf && f.autoAfterExit == f.autoBeforeFf,
+                  $"进入前 auto={f.autoBeforeFf} 快进中={f.autoDuringFf} 退出后={f.autoAfterExit}");
+            result[$"savg{sid}-busy"] = new { normal = n.snap.busy, fastForward = f.snap.busy };
         }
 
         result["result"] = fails.Count == 0 ? "PASS" : "FAIL";
@@ -98,7 +108,7 @@ public static class CgFfCameraAudit
         EditorApplication.Exit(fails.Count == 0 ? 0 : 1);
     }
 
-    static Run_ Measure(string sid, bool fastForward)
+    static Pass Measure(string sid, bool fastForward)
     {
         CgCameraFx.ClockMs = 0;
         var camFx = new CgCameraFx();
@@ -111,18 +121,20 @@ public static class CgFfCameraAudit
         var fx = new CgEffects(stage, camFx, font) { LogFn = s => { } };
         var audio = new CgAudioSys(data, null) { LogFn = s => { }, Enabled = false };
         var runner = new CgRunner(data, stage, camFx, fx, audio, font) { Headless = false, SpeedK = 1f };
-        var outp = new Run_();
+        var p = new Pass();
         runner.LogFn = s =>
         {
             runner.Log(s);
             var m = CmdLine.Match(s);
             if (!m.Success) return;
-            outp.rows.Add(new Row
+            int op = int.Parse(m.Groups[2].Value);
+            p.opCounts[op] = p.opCounts.TryGetValue(op, out int c) ? c + 1 : 1;
+            p.rows.Add(new Row
             {
                 pc = int.Parse(m.Groups[1].Value) + 1,
-                op = int.Parse(m.Groups[2].Value),
+                op = op,
                 x = camFx.st.x, y = camFx.st.y, z = camFx.st.z, rot = camFx.st.rot, fov = camFx.st.fov,
-                tween = camFx.AnyTween,
+                camTween = camFx.AnyTween,
                 simMs = CgCameraFx.ClockMs,
             });
         };
@@ -130,11 +142,11 @@ public static class CgFfCameraAudit
         runner.actors.ManualSim = true;
         runner.ToggleAuto();                       // 基线 = 自动播放（对白按语音时长推进）
         runner.StartScript(sid, true);
-        outp.autoBeforeFf = runner.autoMode;
-        if (fastForward) runner.SetFastForward(true);   // StartScript 会退出快进，必须在起播之后
+        p.autoBeforeFf = runner.autoMode;
+        if (fastForward) runner.SetFastForward(true);   // StartScript 会退出快进，必须起播之后再开
 
-        // 批处理没有 PlayerLoop，Time.timeScale 驱动不了任何东西：这里按真值口径把
-        // "每帧推进的量"整体乘倍率，等价于 Play 模式下 Time.deltaTime 自己变成 10×。
+        // 批处理没有 PlayerLoop，Time.timeScale 驱动不了任何东西：按真值口径把每帧推进量
+        // 整体乘倍率，等价于 Play 模式下 Time.deltaTime 自己变成 10×。
         float scale = fastForward ? CgRunner.FfTimeScale : 1f;
         double clock = 0;
         const float dt = 1f / 30f;
@@ -158,57 +170,71 @@ public static class CgFfCameraAudit
         }
         if (fastForward)
         {
-            outp.autoDuringFf = runner.autoMode;
+            p.autoDuringFf = runner.autoMode;
             runner.SetFastForward(false);
-            outp.autoAfterExit = runner.autoMode;
+            p.autoAfterExit = runner.autoMode;
         }
-        outp.rows.Add(new Row
-        {
-            pc = -1, op = 0,
-            x = camFx.st.x, y = camFx.st.y, z = camFx.st.z, rot = camFx.st.rot, fov = camFx.st.fov,
-            tween = camFx.AnyTween, simMs = clock,
-        });
+
+        // ---- 收尾体检
+        var s = p.snap;
+        var b = s.busy;
+        void Busy(string key, bool on) { if (on) b[key] = b.TryGetValue(key, out int v) ? v + 1 : 1; }
+        bool camMotion = camFx.motionPos.on || camFx.motionPos.ending || camFx.motionPush.on
+                      || camFx.motionPush.ending || camFx.motionAng.on || camFx.motionAng.ending;
+        Busy("相机补间", camFx.AnyTween);
+        Busy("相机震动", camFx.vib.on);
+        Busy("运动视差", camMotion);
+        Busy("op33遮罩", fx.MaskTweenBusy);
+        Busy("op12色带", fx.BlindLayerCount > 0);
+        Busy("op12淡化闪光", fx.UiTweenCount > 0);
+        Busy("op61弹幕", fx.BulletCount > 0);
+        var page = stage.Page;
+        Busy("op23倍速", page != null && page.tsEntry != null && page.TsTweenDur > 0
+                        && clock < page.TsTweenT0 + page.TsTweenDur);
+        foreach (var a in runner.actors.list)
+            Busy("角色补间", a.mover != null || a.scaler != null || a.fader != null || a.pendingHide);
+        foreach (var e in runner.particles.list)
+            Busy("粒子补间", e.mover != null || e.scaler != null || e.rotater != null);
+        s.residue = string.Join(",", b.Keys.OrderBy(k => k).Select(k => $"{k}×{b[k]}"));
+        s.page = page?.Meta.key;
+        s.anim = page?.CurrentAnimation();
+        s.skin = page?.Skeleton?.Skin?.Name;
+        s.hardHidden = page?.hardHidden.Count ?? -1;
+        s.endKind = runner.EndKind;
+        s.cmds = runner.cmds.Count;
+        // 剧本结束时正文会被 ShowDialog("— 本段…结束 —") 覆盖，所以取台词记录的最后一条
+        s.lastTextLen = runner.Dialog != null && runner.Dialog.LogCount > 0
+            ? runner.Dialog.LogEntries[runner.Dialog.LogCount - 1].text.Length : -1;
+        s.expectedTextLen = ExpectedLastLine(data, sid);
+        s.simMs = clock;
+
         if (!CmdCache.ContainsKey(sid)) CmdCache[sid] = LoadCmds(data, sid);
-        TraceCache[(sid + (fastForward ? "|ff" : "|n"))] = outp.rows;
         UnityEngine.Object.DestroyImmediate(stage.UiRoot.gameObject);
-        return outp;
+        return p;
     }
 
-
-    static List<string> Diff2(List<string> a, List<string> b)
+    // 剧本最后一条 op1 的正文长度。拍平后的 cmds 是 [i, op, args...]，
+    // op1 的 textId 在 args[2]（= 下标 4），不是 args[0]。
+    static int ExpectedLastLine(CgData data, string sid)
     {
-        var set = new HashSet<string>(b);
-        var outp = new List<string>();
-        foreach (var x in a) if (!set.Contains(x)) outp.Add(x);
-        return outp;
+        int lastId = 0;
+        foreach (var c in data.LoadScript(sid))
+            if (c[1] == 1 && c.Length > 4) lastId = c[4];
+        var raw = lastId > 0 ? data.GetText(lastId.ToString()) : null;
+        return raw == null ? 0 : CgText.StripTags(raw).Length;
     }
 
-    static List<int> PcSequence(List<Row> rows)
+    static string DiffOps(Dictionary<int, int> a, Dictionary<int, int> b)
     {
-        var l = new List<int>(rows.Count);
-        foreach (var r in rows) l.Add(r.pc);
-        return l;
-    }
-
-    // 两边按 pc 对齐后，逐指令 sim 间隔差的平均值（ms）
-    static float SimDrift(List<Row> normal, List<Row> ff)
-    {
-        var byPc = new Dictionary<int, Row>();
-        foreach (var r in ff) byPc[r.pc] = r;
-        double sum = 0; int n = 0;
-        Row prevN = null, prevF = null;
-        foreach (var r in normal)
+        var keys = new SortedSet<int>(a.Keys);
+        foreach (var k in b.Keys) keys.Add(k);
+        var d = new List<string>();
+        foreach (var k in keys)
         {
-            Row f;
-            if (!byPc.TryGetValue(r.pc, out f)) continue;
-            if (prevN != null && prevF != null)
-            {
-                sum += Math.Abs((r.simMs - prevN.simMs) - (f.simMs - prevF.simMs));
-                n++;
-            }
-            prevN = r; prevF = f;
+            a.TryGetValue(k, out int x); b.TryGetValue(k, out int y);
+            if (x != y) d.Add($"op{k}:{x}≠{y}");
         }
-        return n == 0 ? 0f : (float)(sum / n);
+        return string.Join(",", d);
     }
 
     static bool IsCamOp(int op) => op == 20 || op == 21 || op == 22 || op == 26 || op == 27 || op == 28;
@@ -234,13 +260,13 @@ public static class CgFfCameraAudit
         {
             var a = new int[c.Length - 2];
             Array.Copy(c, 2, a, 0, a.Length);
-            map[c[0]] = a;          // 键 = 指令自带的 #i
+            map[c[0]] = a;
         }
         return map;
     }
 
-    // 每条镜头指令的目标值，到剧本结束时有没有被走到（偏离 > 1 单位才算没走到：
-    // 中途被下一条同通道镜头指令接管是游戏也有的正常行为）
+    // 镜头指令的目标值在剧本结束前有没有被走到（偏离 > 1 单位才算没走到；
+    // 中途被下一条同通道指令接管是游戏也有的正常行为，两边都会算 miss）
     static List<string> Unreached(string sid, List<Row> rows)
     {
         var cmds = CmdCache[sid];
@@ -258,10 +284,10 @@ public static class CgFfCameraAudit
             for (int j = i + 1; j < rows.Count; j++)
             {
                 var n = rows[j];
-                if (n.pc < 0) { gap = Diff(n, tx, ty, tz, trot); break; }
                 if (Reached(n, tx, ty, tz, trot)) { arrived = true; break; }
+                if (j == rows.Count - 1) gap = Diff(n, tx, ty, tz, trot);
             }
-            if (!arrived && gap > 1f) bad.Add($"op{r.op}@{r.pc} 差{gap:F1}");
+            if (!arrived && gap > 1f) bad.Add($"op{r.op}@{r.pc}");
         }
         return bad;
     }
@@ -284,21 +310,5 @@ public static class CgFfCameraAudit
         if (tz.HasValue && Math.Abs(r.z - tz.Value) > eps) return false;
         if (trot.HasValue && Math.Abs(r.rot - trot.Value) > eps) return false;
         return tx.HasValue || ty.HasValue || tz.HasValue || trot.HasValue;
-    }
-
-    static bool TraceEqual(List<Row> normal, List<Row> ff, out float maxGap, out int gapPc)
-    {
-        maxGap = 0; gapPc = -1;
-        var byPc = new Dictionary<int, Row>();
-        foreach (var r in ff) byPc[r.pc] = r;
-        foreach (var n in normal)
-        {
-            Row f;
-            if (!byPc.TryGetValue(n.pc, out f)) continue;
-            float gap = Math.Abs(n.x - f.x) + Math.Abs(n.y - f.y) + Math.Abs(n.z - f.z)
-                      + Math.Abs(n.rot - f.rot) + Math.Abs(n.fov - f.fov);
-            if (gap > maxGap) { maxGap = gap; gapPc = n.pc; }
-        }
-        return maxGap < 1e-3f;
     }
 }

@@ -16,7 +16,7 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 | `Assets/Editor/CgPlayerProbe.cs` | 工具 | per-op 单测（web 端 probe_cg_ops 的 53 项断言移植），退出码 0 = 全过 |
 | `Assets/Editor/CgGallerySmoke.cs` | 工具 | **CG 图鉴 edit-mode 冒烟**：215 角色/621 槽、属性/稀有度/职业筛选、原生预览、真实按钮点击 + 布局矩形断言 |
 | `Assets/Editor/CgSettingsSmoke.cs` | 工具 | **设置弹窗 edit-mode 冒烟**：皮肤/面板 80% 高/5 轨 Slider/音量传播/静音/取消回滚/确定持久化/回到图鉴/9-slice 比例/按钮文字单行，并渲染 `out/settings_unity.png` 供人眼比对 |
-| `Assets/Editor/CgFfCameraAudit.cs` | 工具 | **快进↔镜头一致性回归**：同一剧本分别按"正常自动播放"与"快进"逐指令记录相机/补间，断言快进不新增"到不了目标"的镜头指令、指令序列一致、结束时补间已落地、推进门确实被压缩（÷3）、退出快进还原 auto（15 项） |
+| `Assets/Editor/CgFfCameraAudit.cs` | 工具 | **快进一致性体检**：同一剧本分别按"正常自动播放"与"快进"跑完，逐指令记录状态并比对 —— 镜头不得新增"到不了目标"、结束时各子系统"还在动"的集合必须一致（相机补间/震动/运动视差、op12 色带·淡化·闪光、op33 遮罩、op61 弹幕、op23 倍速、角色补间、粒子补间）、opCounts 与指令序列与结构项（页面/动画/皮肤/op25 硬关/endKind）一致、最后一句正文不被截断、推进门确实被压缩、退出快进还原 auto。默认 8 个特征剧本 × 8 项 = 64 项 |
 | `Assets/Editor/CgDialogSmoke.cs` | 工具 | **对白框/已播放剧本/自动/跳过 edit-mode 冒烟（43 项）**：原版 sprite 与字体、1242 版式（正文宽/字号/换行行数/名字色）、说话人解析、三键行为、日志面板与模态冻结、SKIP 的资源卸载，并把画布钉成 720×1600 后渲染 `out/dialog_smoke/dialog_box.png`、`log_panel.png` 做像素断言 |
 | `Assets/Editor/BundleAB.cs` | 工具·已结案 | 桌面渲染 A/B 对照（rotate:270 / alpha 管线定案用） |
 | `Assets/Editor/TkfmApkBuild.cs` `SetAndroidPaths.cs` `DiagNdk*.cs` | 工具 | **探针** APK 构建链（IL2CPP/ARM64；工具链坑见 `../out/apk/` 记录） |
@@ -171,7 +171,7 @@ python work/player/tools/compare_unity_baseline.py   # 30 项全 PASS 为干净
 | 项 | 基线 |
 |---|---|
 | CgPlayerProbe | **164/164 PASS**（D1–D22 基线 + 2026-11-05 CameraEff 修正新增的 D24–D28 断言：色带几何/时长钳制/op12 回调链/op33 解色） |
-| CgFfCameraAudit | **15/15 PASS**（2026-11-06 快进对齐真值 `Time.timeScale=10` 后：快进独有 miss=0、指令序列一致 187/295/338、结束时两边补间都已落地、整段模拟 305.4→183.7 / 290.9→191.7 / 340.9→225.3s、auto 进出还原） |
+| CgFfCameraAudit | **64/64 PASS**（8 剧本 × 8 项，2026-11-06：快进独有镜头 miss=0、结束时"还在动"的子系统集合与正常完全一致（10282 两边都剩 1 条相机补间 —— 剧本最后一条运镜比剩余脚本长，属真值行为）、opCounts/指令序列/页面·动画·皮肤·op25 硬关·endKind 全同、最后一句正文不截断（13/10/28/14/23/45/23/54 字）、整段模拟 305.4→183.7s 等、auto 进出还原） |
 | CgDialogSmoke | **43/43 PASS**（2026-11-06：原版素材与字体、1242 版式（正文 1050 设计宽 / 20 字一行 24 字两行 / 名字 54 号 #E5A9D3）、说话人（savg10091 actorIdx 10 → 艾可）、▶ 自动态 = 同一张 `UIbtn_002` 三角换色（白 1.0 ⇄ `CLR_HALF_WHITE` 0.5，不换图）、≡ 面板（模态冻结推进/语音按钮/遮罩 0.784）、SKIP（页面+角色+粒子释放、音频代号递增、对白隐藏、cmds 清零）；产物 `out/dialog_smoke/dialog_box.png`、`log_panel.png`） |
 | 8 剧本无头批跑（10091/10282/11302/11761/12021/12071/11961/11912，`--scripts`） | 全部到结尾、0 错误、pc == cmds，`check_script_unity.py` spec 断言 **55/55** |
 | 与 web 逐 pc 对账 | **40/40 PASS**（8 剧本；endKind/opCounts/相机 1e-3/页面/**op25 硬关集合 hardHidden**；可见集为动画相位信息项，11302 剩 2 点） |
