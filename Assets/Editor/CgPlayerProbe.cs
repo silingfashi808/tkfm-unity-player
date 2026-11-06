@@ -962,6 +962,46 @@ public static class CgPlayerProbe
         vAudio.StopVoiceBox();
         Check("StopVoiceBox 空槽时不计数", vAudio.VoiceStopCount == 0, $"stop={vAudio.VoiceStopCount}");
 
+        // ---------------- 非内容节点禁用（savg10301 / cg10301 黑块回归）
+        // prefab 里同名背景节点被 Unity 重命名成 "Background (1)"；旧实现精确匹配 "Background"
+        // 只禁掉第一个，第二个带着无 alpha 的 ETC_RGB4 材质渲染成不透明黑矩形 —— 相机 roll
+        // 一转就是"斜着的黑块挡住半边身体"。三条断言互为守卫：确实存在重名节点（样本有效）、
+        // 非内容节点全禁用、主 spine 仍在（防止"整页禁掉"式假阳性）。
+        var bgMeta = s2.Data.GetPage("cg10301");
+        if (bgMeta == null)
+        {
+            Check("cg10301 非内容节点全禁用", false, "页面元数据缺失");
+        }
+        else
+        {
+            CgPage bgPage = null;
+            try { bgPage = CgPage.Create(s2.Stage, bgMeta); }
+            catch (Exception e)
+            {
+                Check("cg10301 非内容节点全禁用", false, $"装载失败 {e.GetType().Name}: {e.Message}");
+            }
+            if (bgPage != null)
+            {
+                var rs = bgPage.Root.GetComponentsInChildren<Renderer>(true);
+                var live = rs.Where(r => r != null && r.gameObject.activeInHierarchy && r.enabled
+                                && (r.gameObject.name == "Background"
+                                    || (r.gameObject.name.StartsWith("Background (", StringComparison.Ordinal)
+                                        && r.gameObject.name.EndsWith(")", StringComparison.Ordinal))
+                                    || r.gameObject.name.IndexOf("censor", StringComparison.OrdinalIgnoreCase) >= 0
+                                    || r.gameObject.name.IndexOf("mosaic", StringComparison.OrdinalIgnoreCase) >= 0))
+                            .Select(r => r.gameObject.name).Distinct().ToArray();
+                Check("cg10301 非内容节点全禁用（含 Background (1)）", live.Length == 0,
+                      $"仍启用=[{string.Join(",", live)}]");
+                bool hasRenamed = rs.Any(r => r != null
+                    && r.gameObject.name.StartsWith("Background (", StringComparison.Ordinal));
+                Check("cg10301 存在重名背景节点（回归样本有效）", hasRenamed, $"found={hasRenamed}");
+                bool spineAlive = rs.Any(r => r != null && r.gameObject.activeInHierarchy
+                    && r.enabled && r.gameObject.name == "CG");
+                Check("cg10301 主 spine 渲染器保留（守卫全禁假阳性）", spineAlive, $"CG active={spineAlive}");
+                bgPage.Destroy();
+            }
+        }
+
         // ---------------- 汇总
         Debug.Log($"[PROBE-SUMMARY] pass={Pass.Count} fail={Fail.Count}");
         if (Fail.Count > 0) Debug.Log("[PROBE-FAILS] " + string.Join(" | ", Fail));

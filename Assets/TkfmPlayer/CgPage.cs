@@ -52,6 +52,12 @@ namespace TkfmPlayer
         // 这里禁用原节点，避免游戏 shader 回退后的材质参与取景/统计。
         // Censors（马赛克遮罩）同理：贴图由游戏运行时按 CgMosaicFlag 指派、包内没有，
         // 游戏默认关马赛克 → 与游戏语义一致地禁用（开着会渲染成品红块）。
+        // 【2026-11-07】prefab 里的同名背景节点会被 Unity 重命名成 "Background (1)" 等
+        // （cg10301/cg10312 有第二个 cgbg 四边形，贴 cgbg10301b_rgb，不在 manifest.background 里）。
+        // 旧实现精确匹配 "Background" 只禁掉第一个：漏掉的重名节点带着无 alpha 的 ETC_RGB4
+        // 贴图 + 回退成黑的游戏材质渲染成不透明黑矩形，相机 roll 一转就是"斜着的黑块
+        // 挡住人物半边身体"（savg10301）。这里按前缀 + 序号后缀一并禁用，与 Background/
+        // Censors 同款处理，且不误伤 BackgroundEffect 之类以 Background 开头的合法节点。
         void DisableNonContentNodes()
         {
             // Background：由 Stage 用精灵另画；Censors：马赛克贴图由游戏运行时指派、包内没有，
@@ -60,7 +66,9 @@ namespace TkfmPlayer
             {
                 if (t == null) continue;
                 var n = t.gameObject.name;
-                bool isBg = n == "Background";
+                bool isBg = n == "Background"
+                    || (n.StartsWith("Background (", StringComparison.Ordinal)
+                        && n.EndsWith(")", StringComparison.Ordinal));
                 bool isCensor = n.ToLowerInvariant().Contains("censor") || n.ToLowerInvariant().Contains("mosaic");
                 if (isBg || isCensor)
                 {
