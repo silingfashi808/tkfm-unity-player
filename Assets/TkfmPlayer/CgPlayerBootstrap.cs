@@ -425,7 +425,15 @@ namespace TkfmPlayer
         int lastErrCount;
 
         void OnEnable() { Application.logMessageReceived += OnLog; }
-        void OnDisable() { Application.logMessageReceived -= OnLog; }
+
+        void OnDisable()
+        {
+            Application.logMessageReceived -= OnLog;
+            // 快进 = Time.timeScale（真值同款），而 timeScale 是全局状态、不随域重载复位；
+            // 长按中直接停 Play 会把编辑器留在 10×，下一次进 Play 一切自走。
+            if (Runner != null) Runner.SetFastForward(false);
+            Time.timeScale = 1f;
+        }
 
         void OnLog(string cond, string trace, LogType type)
         {

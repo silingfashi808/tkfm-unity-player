@@ -25,7 +25,14 @@ namespace TkfmPlayer
         // ---- 配置（与 web 一致的常量）
         public const int TextTypeMs = 28;           // Com_TypeWriter 字速（近似值，见 docs §16.4）
         public const int FfHoldMs = 1000;
-        public const int FfTimeScale = 4;
+        /* 快进 = 全局时钟倍率，不是"压缩等待"。真值 set_GoSpeedMode @0x21622EC：
+         *   0x2162338 fmov s0,#10 → UnityEngine.Time::set_timeScale（退出时回 1.0）
+         *   0x2162360–0x2162370 mOriAutoAvg = mIsAutoAvg; mIsAutoAvg = 1（强制自动推进）
+         *   0x2162390–0x21623a8 退出时把 auto 还原成进入前的值
+         * 因为 DOTween/spine/AVG 计时都跑在 scaled time 上，镜头补间与等待一起 ×10，
+         * 所以游戏快进不会把镜头甩下。旧实现只压 sleep/打字（相机仍按 1× 走），
+         * 实测 83%~93% 的镜头指令到不了目标值、剧本结束时补间还在飞（docs §10.1 D29）。 */
+        public const float FfTimeScale = 10f;
         public bool Headless;                       // 无头验收：不等点击、不用音频设备
         public float SpeedK = 1f;                   // 时钟加速（CLI --speed）
 
@@ -39,7 +46,7 @@ namespace TkfmPlayer
         public bool Paused;              // 探针：暂停在两条指令之间
         public bool awaitingAdvance;
         public bool fastForward;
-        double nextFfTick;
+        bool autoModeBeforeFf;                      // mOriAutoAvg 的等价物（进入快进前 auto 的状态）
         double autoTimerAt = -1;
         public string EndKind;                      // null / "natural" / "fade-do-stop"
         public int nowCgId;
@@ -103,11 +110,8 @@ namespace TkfmPlayer
         class PendingSleep { public double deadline; public TaskCompletionSource<bool> tcs; }
         readonly List<PendingSleep> sleeps = new List<PendingSleep>();
 
-        public Task Sleep(double ms)
-        {
-            if (fastForward) ms = Math.Min(60, ms * 0.08);   // 快进：压缩到 8%，上限 60ms
-            return RegisterSleep(ms);
-        }
+        // 快进不再动这里：等待时长是"模拟时间"，由时钟倍率统一加速（见 SetFastForward）
+        public Task Sleep(double ms) => RegisterSleep(ms);
 
         public Task SleepRaw(double ms) => RegisterSleep(ms);
 
@@ -133,15 +137,8 @@ namespace TkfmPlayer
             }
             // 2) 打字机
             TickTyping(now);
-            // 3/4) 快进与自动推进：模态窗口（已播放剧本面板）打开时一律不推进
+            // 3) 自动模式定时器（快进时它和镜头补间一起被时钟倍率加速，不需要单独推进）
             if (Modal) return;
-            // 3) 快进连推（web: setInterval 50ms）
-            if (fastForward && awaitingAdvance && now >= nextFfTick)
-            {
-                nextFfTick = now + 50;
-                Advance();
-            }
-            // 4) 自动模式定时器
             if (autoMode && awaitingAdvance && autoTimerAt >= 0 && now >= autoTimerAt)
             {
                 autoTimerAt = -1;
@@ -176,7 +173,7 @@ namespace TkfmPlayer
             while (!typing.done && now >= typing.nextAt && guard++ < 2000)
             {
                 typing.shown++;
-                typing.nextAt += fastForward ? 1 : TextTypeMs;
+                typing.nextAt += TextTypeMs;
                 if (typing.shown >= typing.full.Length)
                 {
                     typing.target.text = typing.full;
@@ -304,17 +301,21 @@ namespace TkfmPlayer
         {
             if (fastForward == on) return;
             fastForward = on;
-            // 速度统一由 Frame 的 animDt（dt×Speed）施加；timeScale 只留快进因子。
-            // 旧实现这里再乘 SpeedK → page 动画每帧推进 Speed²（speed 8 时 1.0667s/帧，
-            // 与 sim 时钟 133ms/帧脱节、也与演员层 Speed× 不一致，2026-11-04 修）
-            if (stage.Page != null && stage.Page.SAnim != null)
-                stage.Page.SAnim.timeScale = on ? FfTimeScale : 1;
-            LogFn($"[ff] {(on ? "on" : "off")}");
+            if (!Headless) Time.timeScale = on ? FfTimeScale : 1f;    // 真值就是改全局 timeScale
+            if (on)
+            {
+                autoModeBeforeFf = autoMode;
+                SetAutoMode(true);                                    // 真值：mIsAutoAvg = 1
+            }
+            else SetAutoMode(autoModeBeforeFf);                       // 真值：还原 mOriAutoAvg
+            LogFn($"[ff] {(on ? "on" : "off")} timeScale={(Headless ? 1f : Time.timeScale):F1} auto={autoMode}");
         }
 
-        public void ToggleAuto()
+        public void ToggleAuto() => SetAutoMode(!autoMode);
+
+        void SetAutoMode(bool on)
         {
-            autoMode = !autoMode;
+            autoMode = on;
             if (Dialog != null) Dialog.SetAuto(autoMode);
             if (autoMode && awaitingAdvance && autoTimerAt < 0 && !Modal)
                 autoTimerAt = CgCameraFx.ClockMs + 1500;
@@ -341,8 +342,9 @@ namespace TkfmPlayer
         public void SetSpeedK(float k)
         {
             SpeedK = k;
-            if (stage.Page != null && stage.Page.SAnim != null)
-                stage.Page.SAnim.timeScale = fastForward ? FfTimeScale : 1;
+            // spine 的速度一律由无头会话的 animDt（dt×Speed）施加；SAnim.timeScale 保持 1，
+            // 否则 Speed× 会乘两遍（D22）。快进走 Time.timeScale，见 SetFastForward。
+            if (stage.Page != null && stage.Page.SAnim != null) stage.Page.SAnim.timeScale = 1;
         }
 
         public void SetLang(string lang)
@@ -946,7 +948,7 @@ namespace TkfmPlayer
             page.SpineAudioEvent += (ename, audioPath, vol) => { audio.PlaySfx(audioPath, vol); LogFn($"[spine-event] {ename} -> {audioPath}"); };
             page.LogFn = LogFn;
             stage.AttachPage(page);
-            if (page.SAnim != null) page.SAnim.timeScale = fastForward ? FfTimeScale : 1;   // 速度走 animDt，见 SetFastForward 注释
+            if (page.SAnim != null) page.SAnim.timeScale = 1;   // 速度走 animDt（dt×Speed），见 SetSpeedK 注释
             var b = stage.pageBounds;
             LogFn(b != null
                 ? $"[bounds] {key} {b.Value.size.x:F0}x{b.Value.size.y:F0} unit={0.01f * meta.nodeScale:F3}"

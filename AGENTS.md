@@ -16,6 +16,7 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 | `Assets/Editor/CgPlayerProbe.cs` | 工具 | per-op 单测（web 端 probe_cg_ops 的 53 项断言移植），退出码 0 = 全过 |
 | `Assets/Editor/CgGallerySmoke.cs` | 工具 | **CG 图鉴 edit-mode 冒烟**：215 角色/621 槽、属性/稀有度/职业筛选、原生预览、真实按钮点击 + 布局矩形断言 |
 | `Assets/Editor/CgSettingsSmoke.cs` | 工具 | **设置弹窗 edit-mode 冒烟**：皮肤/面板 80% 高/5 轨 Slider/音量传播/静音/取消回滚/确定持久化/回到图鉴/9-slice 比例/按钮文字单行，并渲染 `out/settings_unity.png` 供人眼比对 |
+| `Assets/Editor/CgFfCameraAudit.cs` | 工具 | **快进↔镜头一致性回归**：同一剧本分别按"正常自动播放"与"快进"逐指令记录相机/补间，断言快进不新增"到不了目标"的镜头指令、指令序列一致、结束时补间已落地、逐指令 sim 时差 ≤ 一个 FF 帧步长、退出快进还原 auto（15 项） |
 | `Assets/Editor/CgDialogSmoke.cs` | 工具 | **对白框/已播放剧本/自动/跳过 edit-mode 冒烟（43 项）**：原版 sprite 与字体、1242 版式（正文宽/字号/换行行数/名字色）、说话人解析、三键行为、日志面板与模态冻结、SKIP 的资源卸载，并把画布钉成 720×1600 后渲染 `out/dialog_smoke/dialog_box.png`、`log_panel.png` 做像素断言 |
 | `Assets/Editor/BundleAB.cs` | 工具·已结案 | 桌面渲染 A/B 对照（rotate:270 / alpha 管线定案用） |
 | `Assets/Editor/TkfmApkBuild.cs` `SetAndroidPaths.cs` `DiagNdk*.cs` | 工具 | **探针** APK 构建链（IL2CPP/ARM64；工具链坑见 `../out/apk/` 记录） |
@@ -31,7 +32,7 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 
 | 文件 | 职责 | 改动高风险点 |
 |---|---|---|
-| `CgRunner.cs` | execute() 主循环 + 全部 op 分派 + 打字机/推进/自动/快进 + **StartScript 开场应用（D21：PlayMusic(initBgm) + initBg≠0 时 SetAvgBg）** + **说话人 `ResolveSpeaker` / 已播放台词 / `AbortScript` 跳过卸载 / `Modal` 模态冻结** | op 语义必须与 web 播放器 `work/player/src/main.js` 逐行对应；阻塞/非阻塞规则在注释里有机器码出处；开场时序出处 d__321.MoveNext @0x21afadc–0x21afc14；说话人分支出处 DoTalk @0x2164f5c（docs §9.1）；**对白 UI 走 `EnsureDialog` 懒建**——`Headless` 是调用方在构造之后用对象初始化器置的，构造期建 UI 会把原版贴图/画布拖进批跑 |
+| `CgRunner.cs` | execute() 主循环 + 全部 op 分派 + 打字机/推进/自动/快进 + **StartScript 开场应用（D21：PlayMusic(initBgm) + initBg≠0 时 SetAvgBg）** + **说话人 `ResolveSpeaker` / 已播放台词 / `AbortScript` 跳过卸载 / `Modal` 模态冻结** | op 语义必须与 web 播放器 `work/player/src/main.js` 逐行对应；阻塞/非阻塞规则在注释里有机器码出处；开场时序出处 d__321.MoveNext @0x21afadc–0x21afc14；说话人分支出处 DoTalk @0x2164f5c（docs §9.1）；**快进 = `Time.timeScale=10` + 强制 auto（真值 set_GoSpeedMode @0x21622EC），不是压 sleep**——旧口径只压缩等待、相机补间照旧 1× 走，实测快进下 83%~93% 镜头指令到不了目标值（docs §10.1 D29）；**对白 UI 走 `EnsureDialog` 懒建**——`Headless` 是调用方在构造之后用对象初始化器置的，构造期建 UI 会把原版贴图/画布拖进批跑 |
 | `CgCameraFx.cs` | 相机 rig + 四条独立补间 + 32 种 Ease + mode5 运动视差 + 震动 | op26/20/21/22/27/28 的 mode 边界（0..5 / 0..4）；**越界 = 冻结该通道**（Kill 在 cmp 之前，docs §10.1 D15） |
 | `CgPage.cs` | 单页：prefab 实例化、Slot_nn 编号表+装载期硬关、op23/24/25/64/65 | **`FixAllMaterialsInPlace()` 是就地替换**——不要改回"克隆赋回 renderer"（会被 mesh 重建覆盖成品红） |
 | `CgStage.cs` | 三相机分层、背景/遮罩精灵、bundle 加载（剥前缀）、抓帧 | op33 遮罩要 `FitMask()` 铺满；`Background`/`Censors` 节点禁用逻辑 |
@@ -58,6 +59,10 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 "D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
   -executeMethod CgSettingsSmoke.Run -logFile out/settings_smoke.log
 # 皮肤由工作区导出：python work/tools/export_ui_skin.py；再 export_unity.py 同步到 playerdata/ui
+
+# 快进↔镜头一致性回归（改 SetFastForward / 相机补间后必跑；exit 0 = 全过）
+"D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
+  -executeMethod CgFfCameraAudit.Run -logFile out/ff_audit.log -- --scripts 10091,11302,12071
 
 # CG 图鉴冒烟（216 角色/394 CG/筛选/布局/点击播放；exit 0 = 全过）
 "D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
@@ -166,6 +171,7 @@ python work/player/tools/compare_unity_baseline.py   # 30 项全 PASS 为干净
 | 项 | 基线 |
 |---|---|
 | CgPlayerProbe | **164/164 PASS**（D1–D22 基线 + 2026-11-05 CameraEff 修正新增的 D24–D28 断言：色带几何/时长钳制/op12 回调链/op33 解色） |
+| CgFfCameraAudit | **15/15 PASS**（2026-11-06 快进对齐真值 `Time.timeScale=10` 后：快进独有 miss=0、指令序列一致 187/295/338、结束时两边补间都已落地、逐指令 sim 时差 115.9/72.9/66.5ms、auto 进出还原） |
 | CgDialogSmoke | **43/43 PASS**（2026-11-06：原版素材与字体、1242 版式（正文 1050 设计宽 / 20 字一行 24 字两行 / 名字 54 号 #E5A9D3）、说话人（savg10091 actorIdx 10 → 艾可）、▶ 自动态 = 同一张 `UIbtn_002` 三角换色（白 1.0 ⇄ `CLR_HALF_WHITE` 0.5，不换图）、≡ 面板（模态冻结推进/语音按钮/遮罩 0.784）、SKIP（页面+角色+粒子释放、音频代号递增、对白隐藏、cmds 清零）；产物 `out/dialog_smoke/dialog_box.png`、`log_panel.png`） |
 | 8 剧本无头批跑（10091/10282/11302/11761/12021/12071/11961/11912，`--scripts`） | 全部到结尾、0 错误、pc == cmds，`check_script_unity.py` spec 断言 **55/55** |
 | 与 web 逐 pc 对账 | **40/40 PASS**（8 剧本；endKind/opCounts/相机 1e-3/页面/**op25 硬关集合 hardHidden**；可见集为动画相位信息项，11302 剩 2 点） |
