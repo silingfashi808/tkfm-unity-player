@@ -94,7 +94,9 @@ public static class TkfmApkBuild
         Debug.Log("[TkfmApkBuild] player configured (IL2CPP, ARM64, min24/target34, portrait, GLES3-first)");
     }
 
-    static void IncludeAlwaysShader(Shader sh)
+    // public：TkfmPlayerApkBuild 也要把运行时 Shader.Find 的内置/Spine shader 加进 Always Included
+    // （构建里 Shader.Find 只认这张表，否则粒子/材质回退拿到 null）。
+    public static void IncludeAlwaysShader(Shader sh)
     {
         if (sh == null) { Debug.Log("[TkfmApkBuild] Spine/Skeleton not found for AlwaysIncluded"); return; }
         var assets = AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/GraphicsSettings.asset");

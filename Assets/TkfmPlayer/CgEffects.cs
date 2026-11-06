@@ -27,7 +27,7 @@ namespace TkfmPlayer
         {
             public RectTransform root;
             public List<Image> bars = new List<Image>();
-            public bool vertical;
+            public bool comb;                       // true = Comb 横向色行；false = Venetian 竖向色柱
             public double step, t0;
             public bool dirOut;
             public float[] scaleFrom = new float[BlindCount];
@@ -120,13 +120,18 @@ namespace TkfmPlayer
                 case 8:
                 case 10:
                 {
-                    // FlashEX / FlashMKII：即时顶到纯色 → 保持 → 淡出（web 的 CSS 时序）
-                    float inMs = Math.Max(16, args.Length > 2 ? args[2] : 50);
+                    /* 真链：type=1 淡到实色(mFlashEXFadeTime=args[2]) → 保持(mFlashEXContinueTime=args[3])
+                     * → type=2 淡回(mFlashEXFadeTime)。起始必须从 0 淡入，旧实现一帧顶到 1。 */
+                    float inMs = EffTimeMs(args.Length > 2 ? args[2] : 0);
                     float holdMs = Math.Max(0, args.Length > 3 ? args[3] : 0);
-                    flashImage.color = color;
-                    SetAlpha(flashImage, 1);
+                    ClearBlindLayers();
+                    ClearFadeOverlay();
+                    ClearFlashOverlay();
+                    flashImage.color = new Color(color.r, color.g, color.b, 0);
+                    uiTweens.Add((flashImage, Now, inMs, 0, 1));
                     await Sleep(inMs);
                     if (holdMs > 0) await Sleep(holdMs);
+                    uiTweens.RemoveAll(t => t.img == flashImage);
                     uiTweens.Add((flashImage, Now, inMs, 1, 0));
                     await Sleep(inMs);
                     LogFn($"[eff] {name} #{ColorHex(color)} in={inMs} hold={holdMs} out={inMs}");
@@ -134,40 +139,44 @@ namespace TkfmPlayer
                 }
                 case 11:
                 {
-                    /* 【验收修复】必须在覆盖 color **之前**采 from：旧实现先 `fadeImage.color = color`
-                     * （alpha 顶到 1）再采 from=1 → 补间 1→1 无效 = FadeOut 瞬切黑。
-                     * web 端 CSS transition 之所以对，是浏览器自动从"当前透明度"动画 —— 这里对齐：
-                     * 只换色不动 alpha，补间 当前a → 1。 */
-                    float ms = Math.Max(16, args.Length > 2 ? args[2] : 300);
-                    float from = fadeImage.color.a;
-                    fadeImage.color = new Color(color.r, color.g, color.b, from);
-                    uiTweens.Add((fadeImage, Now, ms, from, 1));
-                    await Sleep(ms);
-                    LogFn($"[eff] {name} #{ColorHex(color)} {ms}ms（阻塞，a {from:F2}→1）");
+                    /* type=1 FadeOut（mFadeFrom=0）：从透明重新淡到实色；
+                     * args[2]<=0 时 StartEffWithColor 钳到 1.0s。 */
+                    float ms = EffTimeMs(args.Length > 2 ? args[2] : 0);
+                    LogFn($"[eff] {name} #{ColorHex(color)} {ms}ms（阻塞，a 0→1）");
+                    await FadeEffect(color, ms, true);
                     return;
                 }
                 case 12:
                 {
-                    /* FadeIn：从**当前** alpha 补间到 0（web 同款语义：CSS opacity → '0'）。
-                     * 紧跟 mode 11 之后时当前=1 → 1→0 黑幕升起；单发时当前=0 → 无视觉（对齐 web）。 */
-                    float ms = Math.Max(16, args.Length > 2 ? args[2] : 300);
-                    float from = fadeImage.color.a;
-                    fadeImage.color = new Color(color.r, color.g, color.b, from);
-                    uiTweens.Add((fadeImage, Now, ms, from, 0));
-                    LogFn($"[eff] {name} #{ColorHex(color)} {ms}ms（不阻塞：cb=null，a {from:F2}→0）");
+                    /* type=2 FadeIn（mFadeFrom=1）：总是从满遮色开始淡到透明；
+                     * args[2]<=0 时钳到 1.0s；cb=null 不阻塞。 */
+                    float ms = EffTimeMs(args.Length > 2 ? args[2] : 0);
+                    LogFn($"[eff] {name} #{ColorHex(color)} {ms}ms（不阻塞：cb=null，a 1→0）");
+                    _ = FadeEffect(color, ms, false);
                     return;
                 }
                 case 2:
                 case 3:
+                {
+                    /* 2026-11-05 审计更正：2/3 不是"只盖不退"，真值是
+                     * Out 1.5s（回调 DoPlayCameraEffEnd(2/3)）→ ClearTalk → In 1.5s，
+                     * 整段阻塞 3.0s（语料 mode 2 有 43 条）。 */
+                    bool comb = mode == 3;
+                    LogFn($"[eff] {name} #{ColorHex(color)} Out 1500ms → ClearTalk → In 1500ms"
+                        + $"（DoPlayCameraEffEnd({mode})）");
+                    await RunBlind(1500, true, comb, color);
+                    ClearTalkText?.Invoke();
+                    await RunBlind(1500, false, comb, color);
+                    return;
+                }
                 case 13: case 14: case 15: case 16:
                 {
-                    // 2/3 是字面量 1.5s 的"只盖不退"版（mode 13/15 同源）；13-16 取 args[2]
-                    int effMode = mode == 2 ? 13 : mode == 3 ? 15 : mode;
-                    double ms = (mode == 2 || mode == 3) ? 1500 : Math.Max(16, args.Length > 2 ? args[2] : 1000);
-                    bool dirOut = effMode == 13 || effMode == 15;
-                    bool vertical = effMode >= 15;
-                    LogFn($"[eff] {name} #{ColorHex(color)} {ms}ms 10 条{(vertical ? "纵" : "横")}带");
-                    var done = RunBlind(ms, dirOut, vertical, color);
+                    // 13-16 取 args[2]；<=0 时 StartEffWithColor 钳到 1.0s
+                    double ms = EffTimeMs(args.Length > 2 ? args[2] : 0);
+                    bool dirOut = mode == 13 || mode == 15;
+                    bool comb = mode >= 15;      // Comb = 横向色行；Venetian = 竖向色柱
+                    LogFn($"[eff] {name} #{ColorHex(color)} {ms}ms 10 条{(comb ? "横" : "竖")}带");
+                    var done = RunBlind(ms, dirOut, comb, color);
                     if (dirOut) await done;   // Out 组传了回调 → 等盖子落下；In 组立即推进
                     return;
                 }
@@ -224,12 +233,12 @@ namespace TkfmPlayer
                     return;
                 case 7:
                 {
-                    /* D7（docs §10.1）：mode 7 = `StartEffWithColor(type=1, 0.5s 字面量, color, cb)`
-                     * （0x2168e8c `fmov s0,#0.5`），args[2]/args[3] 根本没读，阻塞到过场结束
-                     * （EffEndFunc 组）。type=1 的视觉与 mode 1 同样未确证（docs §10.2），不做视觉。 */
-                    LogFn($"[eff] {name} #{ColorHex(color)} StartEffWithColor(type=1, 0.5s 字面量)："
-                        + "args[2]/args[3] 不参与；type=1 视觉未确证，按字面量阻塞 500ms");
-                    await Sleep(500);
+                    /* 真链（2026-11-05 审计）：type=1 0.5s 淡到实色（`fmov s0,#0.5`）
+                     * → DoPlayCameraEffEnd(7) → type=2 0.3s 淡回（常量 0xBE1AEC）
+                     * → In 结束才推进；共阻塞 800ms。args[2]/args[3] 不参与。 */
+                    LogFn($"[eff] {name} #{ColorHex(color)} 500ms 淡到实色 → 300ms 淡回（共 800ms，阻塞）");
+                    await FadeEffect(color, 500, true);
+                    await FadeEffect(color, 300, false);
                     return;
                 }
                 case 20:
@@ -249,22 +258,64 @@ namespace TkfmPlayer
                     return;
                 }
                 case 1:
-                    LogFn($"[eff] {name} #{ColorHex(color)} StartEffWithColor(type=1, 0.0s)：type=1 效果未确证，不做视觉");
+                {
+                    /* 真链：type=1/time=0 与回调里的 type=2/time=0 都被钳到 1.0s：
+                     * 1.0s 淡到实色 → ClearTalk → 1.0s 淡回，共阻塞 2.0s。 */
+                    LogFn($"[eff] {name} #{ColorHex(color)} FadeOut 1000ms → ClearTalk → FadeIn 1000ms"
+                        + "（0s → 1.0s 钳制）");
+                    await FadeEffect(color, 1000, true);
+                    ClearTalkText?.Invoke();
+                    await FadeEffect(color, 1000, false);
                     return;
+                }
                 default:
                     LogFn($"[op12] 未实现 {name} [{Join(args)}]（不阻塞）");
                     return;
             }
         }
 
-        static string ColorHex(Color c) => $"#{((int)(c.r * 255) << 16 | (int)(c.g * 255) << 8 | (int)(c.b * 255)):x6}";
+        internal static string ColorHex(Color c) => $"#{((int)(c.r * 255) << 16 | (int)(c.g * 255) << 8 | (int)(c.b * 255)):x6}";
         static string Join(int[] a) => string.Join(",", a);
 
         // Runner/探针用的公开入口
-        public Task RunBlindPublic(double ms, bool dirOut, bool vertical, Color color) => RunBlind(ms, dirOut, vertical, color);
+        public Task RunBlindPublic(double ms, bool dirOut, bool comb, Color color) => RunBlind(ms, dirOut, comb, color);
+
+        public void ClearBlindLayers()
+        {
+            foreach (var l in blindLayers)
+                if (l.root != null) UnityEngine.Object.DestroyImmediate(l.root.gameObject);
+            blindLayers.Clear();
+        }
+
+        /* CameraEff 单例：任何一次 StartEffWithColor 都会重置实例状态，fade 覆盖层随之作废 */
+        public void ClearFadeOverlay()
+        {
+            uiTweens.RemoveAll(t => t.img == fadeImage);
+            if (fadeImage != null) SetAlpha(fadeImage, 0);
+        }
+
+        public void ClearFlashOverlay()
+        {
+            uiTweens.RemoveAll(t => t.img == flashImage);
+            if (flashImage != null) SetAlpha(flashImage, 0);
+        }
+
+        /* StartEffWithColor @0x234D2B0：effTime<=0 → mEffTime=1.0s（fcsel s0,s12,1.0,gt） */
+        public static float EffTimeMs(double ms) => ms > 0 ? (float)ms : 1000f;
+
+        /* type=1 FadeOut（0→1）/ type=2 FadeIn（1→0）。CameraEff 单例：先取代色带/flash。 */
+        public Task FadeEffect(Color color, double ms, bool dirOut)
+        {
+            ClearBlindLayers();
+            ClearFlashOverlay();
+            uiTweens.RemoveAll(t => t.img == fadeImage);
+            fadeImage.color = new Color(color.r, color.g, color.b, dirOut ? 0f : 1f);
+            uiTweens.Add((fadeImage, Now, ms, dirOut ? 0f : 1f, dirOut ? 1f : 0f));
+            return Sleep(ms);
+        }
 
         // 百叶窗/梳状擦除：10 条色带逐条翻转；每条带的翻转时刻是 step*i（真值 DrawByEffType）
-        async Task RunBlind(double ms, bool dirOut, bool vertical, Color color)
+        async Task RunBlind(double ms, bool dirOut, bool comb, Color color)
         {
             BlindLayer layer = null;
             if (!dirOut)
@@ -273,62 +324,103 @@ namespace TkfmPlayer
                 {
                     var l = blindLayers[i];
                     if (l.root == null) { blindLayers.RemoveAt(i); continue; }
-                    if (l.vertical == vertical) { layer = l; break; }
+                    if (l.comb == comb) { layer = l; break; }
                 }
             }
+            /* CameraEff 单例：新一次 StartEffWithColor 会重置实例状态。
+             * Out 直接清掉旧色带层；In 只保留要复用（同方向）的那一层。 */
+            if (dirOut)
+            {
+                ClearBlindLayers();
+            }
+            else
+            {
+                for (int i = blindLayers.Count - 1; i >= 0; i--)
+                {
+                    if (blindLayers[i] == layer) continue;
+                    var l = blindLayers[i];
+                    if (l.root != null) UnityEngine.Object.DestroyImmediate(l.root.gameObject);
+                    blindLayers.RemoveAt(i);
+                }
+            }
+            ClearFadeOverlay();
+            ClearFlashOverlay();
             if (layer == null)
             {
-                layer = new BlindLayer { vertical = vertical };
-                var go = new GameObject(vertical ? "BlindV" : "BlindH", typeof(RectTransform));
+                layer = new BlindLayer { comb = comb };
+                var go = new GameObject(comb ? "BlindComb" : "BlindVenetian", typeof(RectTransform));
                 go.layer = CgStage.LayerUi;
                 go.transform.SetParent(stage.UiRoot, false);
                 var rt = (RectTransform)go.transform;
                 rt.anchorMin = Vector2.zero; rt.anchorMax = Vector2.one;
                 rt.offsetMin = Vector2.zero; rt.offsetMax = Vector2.zero;
+                go.AddComponent<RectMask2D>();       // 对应 web 的 overflow:hidden（+2px 重叠会越界）
+                float gapW = (stage.ViewW + 2f) * 0.1f;   // 真值 mGap = mOffset.width*0.1
+                float gapH = (stage.ViewH + 2f) * 0.1f;   // Comb 用高度算
                 for (int i = 0; i < BlindCount; i++)
                 {
                     var b = new GameObject("bar" + i, typeof(RectTransform));
                     b.layer = CgStage.LayerUi;
                     b.transform.SetParent(rt, false);
                     var brt = (RectTransform)b.transform;
-                    if (vertical)
+                    if (!comb)
                     {
-                        // Comb：纵向条，横排（flexDirection row）
-                        brt.anchorMin = new Vector2(i / (float)BlindCount, 0);
-                        brt.anchorMax = new Vector2((i + 1) / (float)BlindCount, 1);
+                        // Venetian：竖向色柱，全高；宽 = gapW+2，left = -1 + i*gapW
+                        float left = -1f + i * gapW;
+                        float width = gapW + 2f;
+                        brt.anchorMin = new Vector2(0, 0);
+                        brt.anchorMax = new Vector2(0, 1);
+                        brt.offsetMin = new Vector2(left, 0);
+                        brt.offsetMax = new Vector2(left + width, 0);
                         brt.pivot = new Vector2(0, 0.5f);
+                        brt.localScale = new Vector3(0, 1, 1);
                     }
                     else
                     {
-                        // Venetian：横向条，纵排，从上往下翻
-                        brt.anchorMin = new Vector2(0, 1 - (i + 1) / (float)BlindCount);
-                        brt.anchorMax = new Vector2(1, 1 - i / (float)BlindCount);
-                        brt.pivot = new Vector2(0.5f, 1);
+                        // Comb：横向色行，全宽；高 = gapH+2，top = -1 + i*gapH
+                        float top = -1f + i * gapH;
+                        float height = gapH + 2f;
+                        brt.anchorMin = new Vector2(0, 1);
+                        brt.anchorMax = new Vector2(1, 1);
+                        brt.offsetMin = new Vector2(0, -(top + height));
+                        brt.offsetMax = new Vector2(0, -top);
+                        brt.pivot = new Vector2((i % 2 == 0) ? 0 : 1, 1);
+                        brt.localScale = new Vector3(0, 1, 1);
                     }
-                    brt.offsetMin = Vector2.zero; brt.offsetMax = Vector2.zero;
                     var img = b.AddComponent<Image>();
                     img.raycastTarget = false;
                     img.color = color;
-                    brt.localScale = new Vector3(vertical ? 0 : 1, vertical ? 1 : 0, 1);
                     layer.bars.Add(img);
                 }
                 layer.root = rt;
                 blindLayers.Add(layer);
             }
+            /* 真值节奏（InitByEffType / UpdateEffValAy @0x234c8b4）：
+             * 每根带填满 mGapTime=ms*0.3125，相邻带起始间隔 mGapTime*0.2=ms*0.0625，
+             * 首条带在一个间隔后开始；最后一条在 0.9375*ms 完成，mEffTime=ms 时结束。
+             * 注：Comb 的 mGapTime 在 InitByEffType 里没有写入（初值 0），这里沿用同一节奏，
+             * 避免 10 行在同一帧瞬切；语料里 op9 eff=3 只有 2 条、op12 15/16 也很少。 */
             layer.dirOut = dirOut;
             layer.t0 = Now;
-            double step = Math.Max(8, ms / (BlindCount + 1));
-            layer.step = step;
+            double fillMs = Math.Max(8, ms * 0.3125);
+            double staggerMs = Math.Max(2, ms * 0.0625);
+            layer.step = fillMs;
             for (int i = 0; i < layer.bars.Count; i++)
             {
+                var brt = layer.bars[i].rectTransform;
+                bool originLeft = comb
+                    ? (dirOut ? (i % 2 == 0) : (i % 2 == 1))
+                    : dirOut;                       // Venetian：Out 左 / In 右
+                brt.pivot = new Vector2(originLeft ? 0f : 1f, brt.pivot.y);
                 layer.scaleFrom[i] = dirOut ? 0 : 1;
                 layer.scaleTarget[i] = dirOut ? 1 : 0;
-                layer.barStart[i] = step * i;
-                var s = layer.bars[i].rectTransform.localScale;
-                if (layer.vertical) s.x = layer.scaleFrom[i]; else s.y = layer.scaleFrom[i];
-                layer.bars[i].rectTransform.localScale = s;
+                layer.barStart[i] = staggerMs * (i + 1);
+                var s = brt.localScale;
+                s.x = layer.scaleFrom[i]; s.y = 1; s.z = 1;
+                brt.localScale = s;
+                layer.bars[i].color = color;
             }
-            await Sleep(step * (BlindCount + 1));
+            await Sleep(ms);
             if (!dirOut && layer.root != null)
             {
                 // 【DestroyImmediate 而非 Destroy】无头会话（CgHeadlessSession.Frame）是手动泵帧，
@@ -359,7 +451,7 @@ namespace TkfmPlayer
                     float t = Mathf.Clamp01((float)((now - l.t0 - l.barStart[i]) / l.step));
                     float v = Mathf.Lerp(l.scaleFrom[i], l.scaleTarget[i], t);
                     var s = l.bars[i].rectTransform.localScale;
-                    if (l.vertical) s.x = v; else s.y = v;
+                    s.x = v;
                     l.bars[i].rectTransform.localScale = s;
                 }
             }
@@ -382,10 +474,10 @@ namespace TkfmPlayer
             bool covered = true;
             foreach (var b in last.bars)
             {
-                float v = last.vertical ? b.rectTransform.localScale.x : b.rectTransform.localScale.y;
-                if (v <= 0.9f) { covered = false; break; }
+                if (b.rectTransform.localScale.x <= 0.9f) { covered = false; break; }
             }
-            return (alive.Count, last.bars.Count, last.vertical, covered);
+            // vertical = 竖条（Venetian）；Comb 是横向色行，vertical=false
+            return (alive.Count, last.bars.Count, !last.comb, covered);
         }
 
         public void ResetOverlays()
@@ -414,8 +506,10 @@ namespace TkfmPlayer
                 return 0;
             }
             uint c = (uint)args[0];
+            /* D18 真值：op33 走 GColor.GetColorFromBGRA @0x2792768，R 在低字节
+             * （int = R | G<<8 | B<<16 | A<<24）。旧 Unity 实现按 AARRGGBB 解，R/B 互换。 */
             float ta = ((c >> 24) & 0xff) / 255f;
-            float tr = (c >> 16) & 0xff, tg = (c >> 8) & 0xff, tb = c & 0xff;
+            float tr = c & 0xff, tg = (c >> 8) & 0xff, tb = (c >> 16) & 0xff;
             int setMode = args[1];
             int ease = args[2];
             double fadeMs = Math.Max(0, args[3]);
@@ -446,7 +540,8 @@ namespace TkfmPlayer
                 LogFn($"[bgmask] 补间 #{MaskHex()} a={ta:F3} {fadeMs}ms ease={ease} mode={setMode}"
                     + (setMode == 2 ? "（Restart 循环）" : setMode == 3 ? "（Yoyo 循环）" : ""));
             }
-            return waitMs;
+            /* 真值末尾 GoNextWait(args[4], immediate=true)：t<=0 立即，0<t<0.2 钳到 0.2s */
+            return waitMs > 0 ? Math.Max(200, waitMs) : 0;
         }
 
         void Apply() => stage.ApplyBgMask(maskR, maskG, maskB, maskA);

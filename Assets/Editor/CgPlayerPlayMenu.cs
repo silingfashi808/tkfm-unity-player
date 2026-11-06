@@ -88,7 +88,8 @@ public static class CgPlayerPlayMenu
     // 幂等：不存在就创建一个空场景 + TkfmPlayer GameObject（CgStage 自建三相机/Canvas/HUD，
     // 空场景即可）+ AudioListener（否则播放语音时每帧一条 "no audio listeners"）。开场剧本写进
     // CgPlayerBootstrap.ScriptId。
-    static void EnsureScene()
+    // public：TkfmPlayerApkBuild 出 APK 前也要走同一套场景装配，不复制实现。
+    public static void EnsureScene()
     {
         if (File.Exists(ScenePath))
         {

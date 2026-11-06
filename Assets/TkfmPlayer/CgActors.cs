@@ -52,9 +52,15 @@ namespace TkfmPlayer
 
         Transform actorParent;                 // mActorParentTrans（0x1C8）
         readonly List<AssetBundle> bundles = new List<AssetBundle>();
-        readonly Dictionary<string, Dictionary<string, GameObject>> nameCaches = new Dictionary<string, Dictionary<string, GameObject>>();
+        // 角色 prefab 名 -> 资产路径 / 所在 bundle（小写；GetAllAssetNames 返回的就是小写路径）。
+        // 2026-11-06：旧实现把 bundles/ 里**所有** cb* 都 LoadAllAssets<GameObject> 建索引，
+        // 补齐抽检资源后 cb 从 27 个涨到 287 个，一次装出几千张 2048² 贴图 → D3D11 E_OUTOFMEMORY
+        // 崩溃。改成只装载本剧本 actorAy 用到的 cb，并且只从 GetAllAssetNames 建名字索引、
+        // LoadAsset 单取 prefab（不实例化整包资产，贴图按依赖惰性加载）。
+        readonly Dictionary<string, string> assetPathByName = new Dictionary<string, string>();
+        readonly Dictionary<string, AssetBundle> bundleOfAsset = new Dictionary<string, AssetBundle>();
+        readonly HashSet<string> loadedCbFiles = new HashSet<string>();
         CgStage stage;
-        bool bundlesTried;
 
         // 游戏 UI 像素（UI_HEIGHT=2688）→ 播放器 UI 单位（1600）
         public const float UiK = 1600f / 2688f;
@@ -81,6 +87,10 @@ namespace TkfmPlayer
             ReleaseAll();
             list.Clear();
             if (actors == null) return;
+            var cbs = new SortedSet<int>();
+            foreach (var a in actors) cbs.Add(ResolveCb(a.Length > 0 ? a[0] : 0));
+            cbs.Add(0);                        // cb00000_0 = 游戏自带的缺失角色兜底立绘
+            EnsureBundles(cbs);
             foreach (var a in actors)
             {
                 var actor = new CgActor { charID = a.Length > 0 ? a[0] : 0, cloth = a.Length > 1 ? a[1] : 0 };
@@ -154,50 +164,50 @@ namespace TkfmPlayer
 
         bool BundleHasPrefab(string name)
         {
-            EnsureBundles();
-            foreach (var kv in nameCaches)
-                if (kv.Value.ContainsKey(name)) return true;
-            return false;
+            return assetPathByName.ContainsKey(name.ToLowerInvariant());
         }
 
         public static int FindCbNumber(int charId) => ResolveCb(charId);
 
-        void EnsureBundles()
+        // 只装载 cbNums 里列出的 cb bundle（本剧本 actorAy + 兜底 cb00000）
+        void EnsureBundles(IEnumerable<int> cbNums)
         {
-            if (bundlesTried) return;
-            bundlesTried = true;
-            var files = stage.Data.ActorBundleFiles();
-            foreach (var f in files)
+            foreach (var cb in cbNums)
             {
+                var f = stage.Data.ActorBundleFileFor(cb);
+                if (f == null)
+                {
+                    LogFn($"[actor] cb{cb:D5} 不在本地数据（回退 cb00000_0 兜底立绘）");
+                    continue;
+                }
+                if (!loadedCbFiles.Add(f)) continue;
                 try
                 {
                     var path = stage.Data.BundlePath(f);
                     // 进程级缓存（CgStage.SharedBundles）：Unity 同进程内同一内容的 bundle
                     // 只能 LoadFromMemory 一次，多剧本批跑会话 2+ 不复用就全挂（2026-11-04）。
-                    // 注意 nameCaches 是每会话新建的 —— 缓存命中也要重新 LoadAllAssets 建索引。
-                    if (CgStage.SharedBundles.TryGetValue(path, out var cached) && cached)
+                    if (!CgStage.SharedBundles.TryGetValue(path, out var ab) || !ab)
                     {
-                        bundles.Add(cached);
-                        var cacheHit = new Dictionary<string, GameObject>();
-                        foreach (var g in cached.LoadAllAssets<GameObject>())
-                            if (!cacheHit.ContainsKey(g.name)) cacheHit[g.name] = g;
-                        nameCaches[cached.name] = cacheHit;
-                        continue;
+                        var bytes = File.ReadAllBytes(path);
+                        if (bytes.Length > 8 && bytes[1] == 'U' && System.Text.Encoding.ASCII.GetString(bytes, 1, 7) == "UnityFS")
+                        {
+                            var b2 = new byte[bytes.Length - 1];
+                            Buffer.BlockCopy(bytes, 1, b2, 0, b2.Length);
+                            bytes = b2;            // 资源解密：1 字节前缀
+                        }
+                        ab = CgStage.LoadBundleShared(path, bytes);
+                        if (ab == null) { LogFn($"[actor] bundle 加载失败 {f}"); continue; }
                     }
-                    var bytes = File.ReadAllBytes(path);
-                    if (bytes.Length > 8 && bytes[1] == 'U' && System.Text.Encoding.ASCII.GetString(bytes, 1, 7) == "UnityFS")
-                    {
-                        var b2 = new byte[bytes.Length - 1];
-                        Buffer.BlockCopy(bytes, 1, b2, 0, b2.Length);
-                        bytes = b2;            // 资源解密：1 字节前缀
-                    }
-                    var ab = CgStage.LoadBundleShared(path, bytes);
-                    if (ab == null) { LogFn($"[actor] bundle 加载失败 {f}"); continue; }
                     bundles.Add(ab);
-                    var cache = new Dictionary<string, GameObject>();
-                    foreach (var g in ab.LoadAllAssets<GameObject>())
-                        if (!cache.ContainsKey(g.name)) cache[g.name] = g;
-                    nameCaches[ab.name] = cache;
+                    foreach (var an in ab.GetAllAssetNames())
+                    {
+                        var nm = Path.GetFileNameWithoutExtension(an).ToLowerInvariant();
+                        if (!assetPathByName.ContainsKey(nm))
+                        {
+                            assetPathByName[nm] = an;
+                            bundleOfAsset[nm] = ab;
+                        }
+                    }
                 }
                 catch (Exception ex) { LogFn($"[actor] bundle 异常 {f}: {ex.Message}"); }
             }
@@ -206,18 +216,16 @@ namespace TkfmPlayer
 
         List<string> SortedPrefabNames()
         {
-            var names = new List<string>();
-            foreach (var kv in nameCaches) names.AddRange(kv.Value.Keys);
+            var names = new List<string>(assetPathByName.Keys);
             names.Sort();
             return names;
         }
 
         GameObject LoadPrefab(string name)
         {
-            EnsureBundles();
-            foreach (var kv in nameCaches)
-                if (kv.Value.TryGetValue(name, out var p)) return p;
-            return null;
+            var key = name.ToLowerInvariant();
+            if (!assetPathByName.TryGetValue(key, out var path)) return null;
+            return bundleOfAsset[key].LoadAsset<GameObject>(path);
         }
 
         static float RendererWorldHeight(GameObject root)

@@ -44,6 +44,10 @@ namespace TkfmPlayer
         public string EndKind;                      // null / "natural" / "fade-do-stop"
         public int nowCgId;
         public bool cgVisible;
+        /* mNowChangeSceneEffID / mTempClr：最近一次 DoSceneChange（op9/op16）的过场参数。
+         * DoSceneChangeEnd 没有自己的参数，靠这两个字段决定反向过场的效果与颜色。 */
+        int lastSceneEff;
+        Color lastSceneColor = Color.black;
         /* D14（docs §10.1）：OpenCGMode 的 mIsCgMode —— op30 的播放门（非 CG 模式直接跳过）。
          * 真值：op16 装载/重显示 = OpenCGMode(true)、id=0 卸载 / 同 id 隐藏 = OpenCGMode(false)。 */
         public bool cgModeOpen;
@@ -53,24 +57,46 @@ namespace TkfmPlayer
 
         // ---- 对白
         public string currentLineTextId, currentLineRaw;
+        public string currentSpeaker = "";
+        int currentLineActorIdx, currentLineSpCharID;      // 切语言时重算说话人用
         Typing typing;
 
         public readonly List<string> debugLog = new List<string>();
         public readonly Dictionary<int, int> opCounts = new Dictionary<int, int>();
 
-        // ---- 对白 UI
-        Text speakerText, bodyText, hintText, hudText;
-        GameObject dialogPanel;
+        // ---- 对白 UI（原版 CanvasTextBack 复刻 + CanvasLog 已播放剧本）
+        public CgDialogUi Dialog { get; private set; }
+        Text hudText;
+
+        Font uiFont;
 
         public CgRunner(CgData data, CgStage stage, CgCameraFx camFx, CgEffects fx, CgAudioSys audio, Font font)
         {
             this.data = data; this.stage = stage; this.camFx = camFx; this.fx = fx; this.audio = audio;
+            uiFont = font;
             fx.SleepMs = Sleep;
             fx.SleepRawMs = SleepRaw;
             particles = new CgParticles(stage, data.ParticleBundleFiles()) { LogFn = s => LogFn(s) };
             actors = new CgActors(stage, stage.UiRoot) { LogFn = s => LogFn(s) };
-            BuildDialogUi(font);
+            fx.ClearTalkText = ClearTalkText;
+            // 对白 UI 延后到第一次使用时建：Headless 是构造后由调用方（Bootstrap / 无头会话）
+            // 用对象初始化器置的，构造期读到的一律是 false，会把原版贴图/画布也建进批跑。
         }
+
+        void EnsureDialog()
+        {
+            if (Dialog != null) return;
+            Dialog = CgDialogUi.Create(stage, data, audio, uiFont, Headless);
+            Dialog.OnAutoToggle = ToggleAuto;
+            Dialog.OnSkip = () => OnSkip?.Invoke();
+            Dialog.OnLogOpen = () => { typing?.Finish(true); SetModal(true); };
+            Dialog.OnLogClose = () => SetModal(false);
+            Dialog.SetAuto(autoMode);
+            BuildHud();
+        }
+
+        /// <summary>对白框 SKIP 键的落点（整段终止 + 释放资源 + 回图鉴），由 CgPlayerBootstrap 挂。</summary>
+        public Action OnSkip;
 
         // ================================================================ 时间与等待
 
@@ -107,6 +133,8 @@ namespace TkfmPlayer
             }
             // 2) 打字机
             TickTyping(now);
+            // 3/4) 快进与自动推进：模态窗口（已播放剧本面板）打开时一律不推进
+            if (Modal) return;
             // 3) 快进连推（web: setInterval 50ms）
             if (fastForward && awaitingAdvance && now >= nextFfTick)
             {
@@ -176,78 +204,52 @@ namespace TkfmPlayer
             return st;
         }
 
-        // ================================================================ 对白框
+        // ================================================================ 对白框（CgDialogUi 转发）
 
-        void BuildDialogUi(Font font)
+        void BuildHud()
         {
-            var panelGo = new GameObject("Dialog", typeof(RectTransform));
-            panelGo.layer = CgStage.LayerUi;
-            panelGo.transform.SetParent(stage.UiRoot, false);
-            var prt = (RectTransform)panelGo.transform;
-            prt.anchorMin = new Vector2(0, 0); prt.anchorMax = new Vector2(1, 0);
-            prt.pivot = new Vector2(0.5f, 0);
-            prt.sizeDelta = new Vector2(0, 300);
-            prt.anchoredPosition = new Vector2(0, 0);
-            var img = panelGo.AddComponent<Image>();
-            img.color = new Color(0, 0, 0, 0.55f);
-            img.raycastTarget = false;
-            dialogPanel = panelGo;
-
-            speakerText = NewText("Speaker", font, 30, new Vector2(40, -18), new Vector2(640, 44),
-                new Vector2(0, 1), new Vector2(0, 1), TextAnchor.MiddleLeft);
-            speakerText.transform.SetParent(panelGo.transform, false);
-            bodyText = NewText("Body", font, 34, new Vector2(40, -66), new Vector2(640, 210),
-                new Vector2(0, 1), new Vector2(0, 1), TextAnchor.UpperLeft);
-            bodyText.transform.SetParent(panelGo.transform, false);
-
-            hintText = NewText("Hint", font, 22, new Vector2(360, -60), new Vector2(600, 40),
-                new Vector2(0.5f, 1), new Vector2(0.5f, 1), TextAnchor.MiddleCenter);
-            hintText.text = "点击推进 / 长按快进";
-            hintText.color = new Color(1, 1, 1, 0.35f);
-
-            hudText = NewText("Hud", font, 20, new Vector2(12, -12), new Vector2(690, 200),
-                new Vector2(0, 1), new Vector2(0, 1), TextAnchor.UpperLeft);
-            hudText.supportRichText = false;
-
-            HideDialog();
-        }
-
-        static Text NewText(string name, Font font, int size, Vector2 pos, Vector2 sizeDelta,
-                            Vector2 anchorMin, Vector2 anchorMax, TextAnchor align)
-        {
-            var go = new GameObject(name, typeof(RectTransform));
+            var go = new GameObject("Hud", typeof(RectTransform));
             go.layer = CgStage.LayerUi;
             var rt = (RectTransform)go.transform;
-            rt.anchorMin = anchorMin; rt.anchorMax = anchorMax; rt.pivot = new Vector2(0, 1);
-            rt.anchoredPosition = pos;
-            rt.sizeDelta = sizeDelta;
-            var t = go.AddComponent<Text>();
-            t.font = font;
-            t.fontSize = size;
-            t.alignment = align;
-            t.raycastTarget = false;
-            t.horizontalOverflow = HorizontalWrapMode.Wrap;
-            t.verticalOverflow = VerticalWrapMode.Overflow;
-            return t;
+            rt.SetParent(stage.UiRoot, false);
+            rt.anchorMin = new Vector2(0, 1); rt.anchorMax = new Vector2(0, 1);
+            rt.pivot = new Vector2(0, 1);
+            rt.anchoredPosition = new Vector2(12, -12);
+            rt.sizeDelta = new Vector2(690, 200);
+            hudText = go.AddComponent<Text>();
+            hudText.font = uiFont;
+            hudText.fontSize = 20;
+            hudText.supportRichText = false;
+            hudText.raycastTarget = false;
         }
 
         public void ShowDialog(string text)
         {
-            if (bodyText != null) bodyText.text = text ?? "";
-            if (speakerText != null) speakerText.text = "";
-            if (dialogPanel != null) dialogPanel.SetActive(true);
+            EnsureDialog();
+            Dialog.SetBody(text ?? "");
+            Dialog.SetSpeaker("");
+            Dialog.Show();
         }
 
-        public void HideDialog() { if (dialogPanel != null) dialogPanel.SetActive(false); }
+        public void HideDialog()
+        {
+            if (Dialog == null) return;
+            Dialog.Hide();
+        }
 
+        // 真值 ClearTalk @0x216de24：只清名字 + 正文，不隐藏对话框
         public void ClearTalkText()
         {
             if (typing != null && !typing.done) typing.Finish(true);
-            if (speakerText != null) speakerText.text = "";
-            if (bodyText != null) bodyText.text = "";
+            if (Dialog == null) return;
+            Dialog.ClearTalk();
         }
 
-        public void SetSpeaker(string s) { if (speakerText != null) speakerText.text = s ?? ""; }
+        public void SetSpeaker(string s)
+        {
+            currentSpeaker = s ?? "";
+            if (Dialog != null) Dialog.SetSpeaker(currentSpeaker);
+        }
 
         public void SetHud(string s) { if (hudText != null) hudText.text = s; }
 
@@ -260,7 +262,6 @@ namespace TkfmPlayer
             var tcs = new TaskCompletionSource<bool>();
             advanceTcs = tcs;
             awaitingAdvance = true;
-            if (hintText != null) hintText.color = new Color(1, 1, 1, 1);
             if (Headless)
             {
                 // 无头验收：不等点击（对齐 smoke_all 的"长按快进"跑法）
@@ -270,18 +271,18 @@ namespace TkfmPlayer
                 tcs.TrySetResult(true);
                 return tcs.Task;
             }
-            if (autoMode && autoMs > 0) autoTimerAt = CgCameraFx.ClockMs + autoMs;
+            if (autoMode && autoMs > 0 && !Modal) autoTimerAt = CgCameraFx.ClockMs + autoMs;
             return tcs.Task;
         }
 
         // 第一次点击：还在打字 → 补全（游戏 EndText）；已打完 → 进入下一句
         public void Advance()
         {
+            if (Modal) return;
             if (typing != null && !typing.done) { typing.Finish(true); return; }
             if (!awaitingAdvance) return;
             awaitingAdvance = false;
             autoTimerAt = -1;
-            if (hintText != null) hintText.color = new Color(1, 1, 1, 0.35f);
             var t = advanceTcs;
             advanceTcs = null;
             t?.TrySetResult(true);
@@ -314,7 +315,27 @@ namespace TkfmPlayer
         public void ToggleAuto()
         {
             autoMode = !autoMode;
-            if (autoMode && awaitingAdvance && autoTimerAt < 0) autoTimerAt = CgCameraFx.ClockMs + 1500;
+            if (Dialog != null) Dialog.SetAuto(autoMode);
+            if (autoMode && awaitingAdvance && autoTimerAt < 0 && !Modal)
+                autoTimerAt = CgCameraFx.ClockMs + 1500;
+            if (!autoMode) autoTimerAt = -1;
+            LogFn($"[auto] {(autoMode ? "on" : "off")}");
+        }
+
+        /* 模态窗口（已播放剧本面板）：打开时冻结推进 —— 快进退出、自动定时器清零，
+         * 关闭时若仍停在同一句的推进门上就重新计时，避免一关就立刻跳过一句。 */
+        public bool Modal { get; private set; }
+
+        public void SetModal(bool v)
+        {
+            if (Modal == v) return;
+            Modal = v;
+            if (v)
+            {
+                SetFastForward(false);
+                autoTimerAt = -1;
+            }
+            else if (autoMode && awaitingAdvance) autoTimerAt = CgCameraFx.ClockMs + 1000;
         }
 
         public void SetSpeedK(float k)
@@ -327,12 +348,13 @@ namespace TkfmPlayer
         public void SetLang(string lang)
         {
             data.LoadText(lang);
-            if (!string.IsNullOrEmpty(currentLineTextId) && dialogPanel != null && dialogPanel.activeSelf)
+            if (!string.IsNullOrEmpty(currentLineTextId) && Dialog != null)
             {
                 typing?.Finish(true);
                 var raw = data.GetText(currentLineTextId) ?? $"〔未收录文本 {currentLineTextId}〕";
                 currentLineRaw = raw;
-                bodyText.text = CgText.StripTags(raw);
+                Dialog.SetBody(CgText.StripTags(raw));
+                SetSpeaker(ResolveSpeaker(currentLineActorIdx, currentLineSpCharID));
             }
         }
 
@@ -353,16 +375,23 @@ namespace TkfmPlayer
 
         public async void StartScript(string sid, bool resetPage = true)
         {
+            EnsureDialog();
             SetFastForward(false);
+            SetModal(false);
             runToken++;
             int token = runToken;
             running = false;
             EndKind = null;
             CancelAdvance();
-            HideDialog();
-            audio.StopBgmNow();          // 换剧本时停上一条 BGM（游戏是 ChangeAvg 时重设）
-            audio.StopAllLoops();
+            Dialog.ClearTalk();
+            Dialog.ClearLog();
+            Dialog.SetScript(sid);
+            // 真值 AVG 一进场对话框就在（ClearTalk 只清字、不藏框），原版三个按钮常驻可点
+            Dialog.Show();
+            audio.StopEverything();      // 换剧本：停 BGM/循环轨/单发语音，并作废在途的异步加载
             fx.ResetOverlays();
+            lastSceneEff = 0;
+            lastSceneColor = Color.black;
             opCounts.Clear();
             debugLog.Clear();
 
@@ -372,6 +401,7 @@ namespace TkfmPlayer
             {
                 LogFn($"[script] 读取失败 savg{sid}: {e.Message}");
                 EndKind = "load-failed";
+                Dialog.Hide();
                 return;
             }
             pc = 0;
@@ -421,6 +451,50 @@ namespace TkfmPlayer
             camFx.cgCutOn = false;
             camFx.CamReset();
             LogFn("[cg] clear");
+        }
+
+        /* 跳过剧本（对白框 SKIP 键）：整段终止 + 释放本剧本装载的资源 + 回图鉴。
+         * - runToken++ 让 Execute 在下一个 await 处退出；pending sleep 立即结清，
+         *   否则协程会挂在等待里、把状态留在"半条指令"上。
+         * - 页面/角色/粒子实例全部 DestroyImmediate（无头泵帧没有帧尾，延迟销毁永不落盘）。
+         * - AssetBundle 走 CgStage.SharedBundles 进程级缓存，**不卸载**：Unity 同进程内
+         *   同一内容的 bundle 只能 LoadFromMemory 一次，卸了下次回来就再也装不上
+         *   （AGENTS §五.9 / D21 的多剧本批跑结论）。真正被释放的是实例与贴图，
+         *   末尾 Resources.UnloadUnusedAssets() 让没人引用的贴图/网格回收到空闲内存。 */
+        public void AbortScript()
+        {
+            string sid = scriptId;
+            runToken++;
+            running = false;
+            EndKind = "skipped";
+            SetFastForward(false);
+            SetModal(false);
+            CancelAdvance();
+            CancelSleeps();
+            SetPaused(false);
+            if (Dialog != null)
+            {
+                Dialog.CloseLog();
+                Dialog.Hide();
+            }
+            audio.StopEverything();
+            fx.ResetOverlays();
+            particles.ReleaseAll();
+            actors.ReleaseAll();
+            ClearCg();
+            currentLineTextId = null;
+            currentLineRaw = null;
+            currentSpeaker = "";
+            cmds = new List<int[]>();
+            pc = 0;
+            LogFn($"[script] skip savg{sid}：页面/角色/粒子实例已释放，回图鉴");
+            if (!Headless) Resources.UnloadUnusedAssets();
+        }
+
+        void CancelSleeps()
+        {
+            foreach (var s in sleeps) s.tcs.TrySetResult(true);
+            sleeps.Clear();
         }
 
         // ================================================================ op 名字表（dump 出的 EAvgEffType）
@@ -504,7 +578,15 @@ namespace TkfmPlayer
                         if (wait > 0) await Sleep(wait);   // 真值末尾 GoNextWait(args[4])
                         break;
                     }
-                    case 65534: await WaitForAdvance(autoMode ? 700 : 0); break;
+                    case 65534:
+                        /* 真值（docs §1.2）：mAvgNowStep++ → DoSceneChangeEnd(false)。
+                         * eff=2/3 时补 1.5s 反向擦除；op16 装载 CG 后的黑幕靠这条指令拉上去。
+                         * DoSceneChangeEnd(false) 传了回调（mIsLock=true → 过场结束才置 false），
+                         * 所以先等反向过场播完再等推进。 */
+                        await SceneChangeEnd(false);
+                        if (token != runToken) return;
+                        await WaitForAdvance(autoMode ? 700 : 0);
+                        break;
                     case 12: await fx.OpScreenEffect(args); break;
                     case 26: camFx.OpCamera(args, LogFn); break;   // 位置与角度是两条独立 tween，op22 自己执行
                     case 20: OpCgPos(args); break;
@@ -641,6 +723,24 @@ namespace TkfmPlayer
 
         // ================================================================ op1 对白
 
+        /* UI_Avg.DoTalk @0x2164ea0 的名字分支（机器码 cmp w22,#9 / cmp w25,#1）：
+         *   spCharID >= 1            → GData.GetCharName(spCharID)
+         *   actorIdx > 9 且无 spChar → mAvgData.actorAy[actorIdx-10] 的 charID（剧本自带角色表）
+         *   actorIdx <= 9 且无 spChar → 不写名字（旁白/叙述句）
+         * 真值名字颜色走 GetNameColor(charID)，播放器统一用 prefab 的 #E5A9D3。 */
+        public string ResolveSpeaker(int actorIdx, int spCharID)
+        {
+            int charID = 0;
+            if (spCharID >= 1) charID = spCharID;
+            else if (actorIdx > 9)
+            {
+                var ay = data.GetScriptExtra(scriptId)?.actors;
+                int idx = actorIdx - 10;
+                if (ay != null && idx >= 0 && idx < ay.Length && ay[idx].Length > 0) charID = ay[idx][0];
+            }
+            return charID > 0 ? data.GetCharName(charID) : "";
+        }
+
         async Task HandleLine(int[] args, int token)
         {
             string textId = args.Length > 2 ? args[2].ToString() : "0";
@@ -648,20 +748,26 @@ namespace TkfmPlayer
             currentLineTextId = textId;
             currentLineRaw = raw;
             string text = CgText.StripTags(raw);
+            int actorIdx = (int)Arg(args, 0), spCharID = (int)Arg(args, 4);
+            currentLineActorIdx = actorIdx;
+            currentLineSpCharID = spCharID;
+            string speaker = ResolveSpeaker(actorIdx, spCharID);
             ShowDialog("");
-            SetSpeaker("");
-            var t = TypeText(bodyText, text, Headless ? 0 : TextTypeMs);
+            SetSpeaker(speaker);
+            var t = TypeText(Dialog.BodyText, text, Headless ? 0 : TextTypeMs);
 
             // args[3] = 语音标志（全量 116551 条为 0、27134 条为 1）；少数为 7 位 id
             bool voiced = args.Length > 3 ? args[3] != 0 : true;
             float voiceDur = 0;
+            string voiceName = null;
             if (voiced)
             {
-                string voiceName = null;
                 if (data.ResolveAudio($"se{textId}") != null) voiceName = $"se{textId}";
                 else if (args.Length > 3 && args[3] > 1 && data.ResolveAudio($"se{args[3]}") != null) voiceName = $"se{args[3]}";
                 if (voiceName != null) voiceDur = audio.PlayVoice(voiceName);
             }
+            // 已播放剧本（CanvasLog）：一句一条，带说话人与可重播的语音
+            Dialog.AddLog(speaker, text, voiceName);
             // auto 的等待：max(1400, 语音时长+300)；语音时长用 manifest 实测值（headless 也一致）
             var autoMs = Math.Max(1400, (voiceDur > 0 ? voiceDur : 2.0) * 1000 + 300);
             await t.tcs.Task;                    // 打完再开始等点击（auto 计时也从这里起）
@@ -682,17 +788,30 @@ namespace TkfmPlayer
         {
             int eff = args.Length > 1 ? args[1] : 0;
             var color = ParseColor($"#{((uint)(args.Length > 2 ? args[2] : 0) & 0xffffff):x6}");
+            int a7 = args.Length > 7 ? args[7] : 0;          // praAy[5]：>=1 装载/显示，<1 卸载/清除
+            lastSceneEff = eff;
+            lastSceneColor = color;
             if (eff == 2 || eff == 3)
             {
-                LogFn($"[cg] op16 过场 eff={eff} {color} 1500ms");
+                LogFn($"[cg] op16 过场 eff={eff} {CgEffects.ColorHex(color)} 1500ms");
                 await fx.RunBlindPublic(1500, true, eff == 3, color);
                 if (token != runToken) return;
             }
             else if (eff == 1)
             {
-                LogFn("[cg] op16 过场 eff=1 Fade(0.0s) —— 瞬时");
+                /* DoSceneChange(eff=1) = StartEffWithColor(FadeOut, 0.0s)：时长钳到 1.0s，
+                 * 先 1 秒淡到实色（ShowCGPic 在回调里才执行）；之后由 op65534 / a7<1 的
+                 * DoSceneChangeEnd eff=1 再 1 秒淡回。 */
+                LogFn($"[cg] op16 过场 eff=1 {CgEffects.ColorHex(color)} FadeOut 1000ms（0s → 1.0s 钳制）");
+                await fx.FadeEffect(color, 1000, true);
+                if (token != runToken) return;
             }
             await HandleCg(args, token);
+            if (token != runToken) return;
+            /* ShowCGPic 尾（0x216e840）：praAy[5] >= 1 → 直接 DoAvgEvt，反向过场留给后面的
+             * op65534 CgSettingOver；< 1 → 立刻 DoSceneChangeEnd(false)。
+             * DoSceneChangeEnd(false) 会传回调（mIsLock 保持 true），过场结束前不推进，所以这里 await。 */
+            if (a7 < 1) await SceneChangeEnd(false);
         }
 
         // ShowCGPic @0x216e404：0=卸载 / 同 id=切换（显隐翻转 + 机位照跑）/ 其它=换页
@@ -871,21 +990,59 @@ namespace TkfmPlayer
         {
             int id = args.Length > 0 ? args[0] : 0;
             int eff = args.Length > 1 ? args[1] : 0;
-            var color = $"#{((uint)(args.Length > 2 ? args[2] : 0) & 0xffffff):x6}";
+            var colorHex = $"#{((uint)(args.Length > 2 ? args[2] : 0) & 0xffffff):x6}";
+            var color = ParseColor(colorHex);
+            lastSceneEff = eff;
+            lastSceneColor = color;
             if (eff == 2 || eff == 3)
             {
-                LogFn($"[bg] 过场 eff={eff} {color} 1500ms");
-                await fx.RunBlindPublic(1500, true, eff == 3, ParseColor(color));
+                LogFn($"[bg] 过场 eff={eff} {colorHex} 1500ms");
+                await fx.RunBlindPublic(1500, true, eff == 3, color);
                 if (token != runToken) return;
             }
             else if (eff == 1)
             {
-                LogFn("[bg] 过场 eff=1 Fade(0.0s) —— 瞬时");
+                /* StartEffWithColor(type=1, 0.0s)：时长钳到 1.0s，ShowBGPic 在回调里执行 */
+                LogFn($"[bg] 过场 eff=1 {colorHex} FadeOut 1000ms（0s → 1.0s 钳制）");
+                await fx.FadeEffect(color, 1000, true);
+                if (token != runToken) return;
             }
             bool ok = stage.SetAvgBg(id);
             if (token != runToken) return;
             ClearTalkText();
-            LogFn($"[bg] op9 -> {(ok ? $"bg{id:D4}" : "(空)")} (id={id} eff={eff} {color})");
+            LogFn($"[bg] op9 -> {(ok ? $"bg{id:D4}" : "(空)")} (id={id} eff={eff} {colorHex})");
+            /* ShowBGPic 尾：SetBGPic → ClearTalk → mAvgNowStep++ → DoAvgEvt()
+             * → DoSceneChangeEnd(true)（反向擦除，cb=null 不阻塞）。 */
+            _ = SceneChangeEnd(true);
+        }
+
+        /* DoSceneChangeEnd(bool toNext) @0x216ca58 —— 过场收尾（反向擦除）。
+         * 真值按 mNowChangeSceneEffID（最近一次 DoSceneChange 的 effID）分支：
+         *   eff=2 → ENewCamEffect.VenetianBlindIn(4)，1.5s
+         *   eff=3 → ENewCamEffect.CombIn(8)，1.5s
+         *   eff=1 → FadeIn(2)，0.0s → StartEffWithColor 钳到 1.0s（1 秒淡回）
+         *   其它 → 无视觉（只做 AVG 收尾）
+         * toNext 只决定是否传回调（回调只 SetAutoNextTick，不推进），视觉与时长相同。 */
+        async Task SceneChangeEnd(bool toNext)
+        {
+            string tag = toNext ? "true" : "false";
+            if (lastSceneEff == 2 || lastSceneEff == 3)
+            {
+                LogFn($"[scene] DoSceneChangeEnd({tag}) eff={lastSceneEff} "
+                    + $"{CgEffects.ColorHex(lastSceneColor)} 反向过场 1500ms");
+                await fx.RunBlindPublic(1500, false, lastSceneEff == 3, lastSceneColor);
+            }
+            else if (lastSceneEff == 1)
+            {
+                /* StartEffWithColor(type=2, 0.0s) 的时长被钳到 1.0s，是 1 秒 FadeIn */
+                LogFn($"[scene] DoSceneChangeEnd({tag}) eff=1 "
+                    + $"{CgEffects.ColorHex(lastSceneColor)} FadeIn 1000ms（0s → 1.0s 钳制）");
+                await fx.FadeEffect(lastSceneColor, 1000, false);
+            }
+            else
+            {
+                LogFn($"[scene] DoSceneChangeEnd({tag}) eff={lastSceneEff} —— 无视觉（仅 AVG 收尾）");
+            }
         }
 
         /* GColor.GetColorFromBGR @0x2792678 真值：r=v&0xff（**R 在低字节**）。
@@ -977,6 +1134,9 @@ namespace TkfmPlayer
             ["particles"] = ParticleState(),
             ["actors"] = ActorState(),
             ["endKind"] = EndKind,
+            ["speaker"] = currentSpeaker,
+            ["logLines"] = Dialog?.LogCount ?? 0,
+            ["modal"] = Modal,
         };
 
         // 角色层状态（探针用）

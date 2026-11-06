@@ -355,8 +355,9 @@ public static class CgPlayerProbe
         ex(12, new[] { 13, 0, 300, 0 });
         s.Pump(450);
         var b1 = fx.BlindState();
-        Check("op12 mode13 生成 10 条横向色带且已盖住",
-            b1.layers == 1 && b1.bars == 10 && b1.covered, $"layers={b1.layers} bars={b1.bars} vert={b1.vertical} covered={b1.covered}");
+        Check("op12 mode13 生成 10 条竖向色柱且已盖住",
+            b1.layers == 1 && b1.bars == 10 && b1.vertical && b1.covered,
+            $"layers={b1.layers} bars={b1.bars} vert={b1.vertical} covered={b1.covered}");
         ex(12, new[] { 14, 0, 300, 0 });
         s.Pump(450);
         var b2 = fx.BlindState();
@@ -364,9 +365,18 @@ public static class CgPlayerProbe
         ex(12, new[] { 15, 0, 300, 0 });
         s.Pump(450);
         var b3 = fx.BlindState();
-        Check("op12 mode15 是纵向色带", b3.vertical && b3.bars == 10, $"vert={b3.vertical} bars={b3.bars}");
+        Check("op12 mode15 是横向色行（Comb）", !b3.vertical && b3.bars == 10, $"vert={b3.vertical} bars={b3.bars}");
         ex(12, new[] { 16, 0, 300, 0 });
         s.Pump(450);
+
+        // ---------------- 审计：mode2 = Out 1.5s → ClearTalk → In 1.5s（共 3.0s）
+        ex(12, new[] { 2, 0 });
+        s.Pump(1600);
+        Check("op12 mode2 Out 后进入反向 In（层仍在）", fx.BlindState().layers >= 1,
+            $"layers={fx.BlindState().layers}");
+        s.Pump(1700);
+        Check("op12 mode2 3.0s 后色带层移除", fx.BlindState().layers == 0,
+            $"layers={fx.BlindState().layers}");
 
         // ---------------- op12 11 阻塞 / 12 不阻塞（模拟时间度量）
         double t0 = CgCameraFx.ClockMs;
@@ -398,12 +408,12 @@ public static class CgPlayerProbe
             !camFx.shakeActive && camFx.shakePeak > 0, $"active={camFx.shakeActive} peak={camFx.shakePeak:F2}");
         camFx.StopCameraShake();                         // 清理（18 的 sleep 还挂在时钟上，随会话结束）
 
-        // ---------------- D7（docs §10.1）：mode 7 时长是字面量 0.5s，args[2]/args[3] 不参与
+        // ---------------- D7/审计：mode 7 = 0.5s 淡到实色 + 回调里的 0.3s 淡回，共 0.8s
         double t7 = CgCameraFx.ClockMs;
         var task7 = (Task)ex(12, new[] { 7, 0, 118680, 117101 });
         Spin(task7);                                     // args 给"巨大值"——字面量语义下也只等 500ms
         double el7 = CgCameraFx.ClockMs - t7;
-        Check("D7 op12 mode7 阻塞字面量 0.5s（参数不参与）", el7 >= 480 && el7 <= 700, $"elapsed={el7:F0}ms");
+        Check("D7 op12 mode7 0.5s 淡入 + 0.3s 淡回（参数不参与）", el7 >= 750 && el7 <= 1050, $"elapsed={el7:F0}ms");
         s.Pump(100);
 
         // ---------------- D11（docs §10.1）：mode 20 要求 argc>=10（cmp #9; b.ls）
@@ -516,12 +526,16 @@ public static class CgPlayerProbe
             $"alpha={mid.a:F3} tween={mid.tween}");
         s.Pump(350);
         var fin = fx.MaskState();
-        Check("op33 补间到位（alpha=0xAA/255，色 #00000b）",
-            MathF.Abs(fin.a - 0xAA / 255f) < 0.01f && fin.r == 0 && fin.g == 0 && fin.b == 11,
+        Check("op33 补间到位（alpha=0xAA/255，色 #0b0000，D18 r=低字节）",
+            MathF.Abs(fin.a - 0xAA / 255f) < 0.01f && fin.r == 11 && fin.g == 0 && fin.b == 0,
             $"alpha={fin.a:F3} rgb=({fin.r:F0},{fin.g:F0},{fin.b:F0})");
         t0 = CgCameraFx.ClockMs;
         double wait33 = (double)ex(33, new[] { -16777216, 0, 1, 0, 250 });
         Check("op33 按 args[4] 阻塞", MathF.Abs((float)(wait33 - 250)) < 1f, $"wait={wait33:F0}ms（args[4]=250）");
+        // GoNextWait 对 0<t<0.2s 钳到 200ms（fmax s0,s8,0.2）
+        double wait33s = (double)ex(33, new[] { -16777216, 0, 1, 0, 100 });
+        Check("op33 args[4]=100 → GoNextWait 钳到 200ms", wait33s >= 190 && wait33s <= 450,
+            $"wait={wait33s:F0}ms");
         double wait0 = (double)ex(33, new[] { 16777215, 0, 1, 0 });
         Check("op33 参数不足 5 个 → 不阻塞不生效", wait0 == 0 && fx.MaskState().a > 0.999f,
             $"wait={wait0} a={fx.MaskState().a:F3}");

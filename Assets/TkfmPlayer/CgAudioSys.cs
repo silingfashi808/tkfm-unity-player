@@ -108,6 +108,14 @@ namespace TkfmPlayer
             }
         }
 
+        /// <summary>
+        /// 音频代号：StopEverything() 递增它，所有"异步加载完成后才起播"的回调
+        /// 都以进入时抓到的代号为准。跳过剧本时代号已变，正在下载的上一条语音
+        /// 落地也不会响（否则回到图鉴还能听见刚跳掉的台词）。
+        /// </summary>
+        int gen;
+        public int Generation => gen;
+
         // ------------------------------------------------- op1 语音：返回时长（秒，0=没放）
         public float PlayVoice(string name)
         {
@@ -116,9 +124,10 @@ namespace TkfmPlayer
             LogFn($"[voice] {rel}");
             if (!Enabled) return data.AudioDurationOf(CgData.AudioKeyOf(rel));
             float dur = 0;
+            int g = gen;
             host.StartCoroutine(LoadClip(rel, clip =>
             {
-                if (clip == null) return;
+                if (clip == null || g != gen) return;
                 var src = NewSource(1f, false, Track.Voice);
                 src.clip = clip;
                 src.Play();
@@ -133,9 +142,10 @@ namespace TkfmPlayer
             string rel = data.ResolveAudio(name);
             if (rel == null) { LogFn($"[sfx] 缺少 {name}"); return; }
             if (!Enabled) return;
+            int g = gen;
             host.StartCoroutine(LoadClip(rel, clip =>
             {
-                if (clip == null) return;
+                if (clip == null || g != gen) return;
                 var src = NewSource(Mathf.Clamp01(volume), false, Track.Se);
                 src.clip = clip;
                 src.Play();
@@ -180,9 +190,10 @@ namespace TkfmPlayer
                 LogFn($"[bgm] {name} (headless 记账不播放) loop");
                 return;
             }
+            int g = gen;
             host.StartCoroutine(LoadClip(rel, clip =>
             {
-                if (clip == null) return;
+                if (clip == null || g != gen) return;
                 bgmSource = NewSource(BgmVol, true, Track.Bgm);
                 bgmSource.clip = clip;
                 bgmSource.Play();
@@ -229,24 +240,26 @@ namespace TkfmPlayer
         void PlayLoopInternal(string key, List<string> rels, float vol, bool loopEach)
         {
             if (!Enabled) { LogFn($"[loop-{key}] (headless 记账: {string.Join(",", rels)})"); return; }
+            int g = gen;
             host.StartCoroutine(LoadClip(rels[0], clip =>
             {
-                if (clip == null) return;
+                if (clip == null || g != gen) return;
                 StopLoopInternal(key);
                 var src = NewSource(vol, loopEach, key == "voice" ? Track.Voice : Track.Ambient);
                 src.clip = clip;
                 src.Play();
                 loopSources[key] = src;
                 // op29 的多文件轮换（op30/31 单文件 loop）：列表 >1 时按顺序接播
-                if (!loopEach && rels.Count > 1) host.StartCoroutine(RotateList(key, rels, src, vol));
+                if (!loopEach && rels.Count > 1) host.StartCoroutine(RotateList(key, rels, src, vol, g));
             }));
         }
 
-        IEnumerator RotateList(string key, List<string> rels, AudioSource first, float vol)
+        IEnumerator RotateList(string key, List<string> rels, AudioSource first, float vol, int g)
         {
             int idx = 0;
             while (true)
             {
+                if (g != gen) yield break;
                 var src = loopSources.TryGetValue(key, out var cur) ? cur : null;
                 if (src == null || src != first) yield break;
                 if (!src.isPlaying)
@@ -254,7 +267,7 @@ namespace TkfmPlayer
                     idx = (idx + 1) % rels.Count;
                     AudioClip clip = null;
                     yield return LoadClipClip(rels[idx], c => clip = c);
-                    if (clip == null || !loopSources.TryGetValue(key, out cur) || cur != src) yield break;
+                    if (clip == null || g != gen || !loopSources.TryGetValue(key, out cur) || cur != src) yield break;
                     src.clip = clip;
                     src.Play();
                 }
@@ -278,6 +291,25 @@ namespace TkfmPlayer
         public void StopAllLoops()
         {
             foreach (var k in new List<string>(loopSources.Keys)) StopLoopInternal(k);
+        }
+
+        /// <summary>
+        /// 整段停声（换剧本 / 跳过剧本）：BGM + 循环轨 + 所有单发音源，并作废在途的异步加载。
+        /// clipCache 保留（同一批音频下次播放还要用），只释放 AudioSource 对象。
+        /// </summary>
+        public void StopEverything()
+        {
+            gen++;
+            StopBgmNow();
+            StopAllLoops();
+            foreach (var r in new List<LiveSource>(live))
+            {
+                if (r.src == null) continue;
+                r.src.Stop();
+                UnityEngine.Object.Destroy(r.src.gameObject);
+            }
+            live.Clear();
+            oneShots.Clear();
         }
 
         // ------------------------------------------------- 基建

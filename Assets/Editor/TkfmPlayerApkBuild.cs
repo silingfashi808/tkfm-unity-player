@@ -1,0 +1,146 @@
+// CG 播放器 APK 构建入口（仅编辑器）。
+//
+// 与 TkfmApkBuild（真机渲染探针，已结案）的分工：探针把 cg10009.bundle + alpha_tex 塞进
+// StreamingAssets 验证设备渲染；播放器**不依赖 StreamingAssets** —— Android 上
+// Application.streamingAssetsPath 是 "…/base.apk!/assets" 伪路径，播放器的 File IO
+// （CgData/CgStage/CgParticles 全走 File.*）读不了。设备数据由
+// work/tools/pack_apk_payload.py 打成自包含 playerdata，再 adb push 到
+//   /storage/emulated/0/Android/data/com.tkfm.cgplayer/files/playerdata
+// （= Application.persistentDataPath/playerdata，CgData.ResolveDataRoot 的第三个候选）。
+//
+// 用法：
+//   "D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
+//     -executeMethod TkfmPlayerApkBuild.Build -logFile D:/Unity/exp/out/apk/player_build.log -quit
+//   追加 `-- --dev` 出 Development 包（运行时控制台 + 可调试）。
+//
+// 后端/图形设置照抄 TkfmApkBuild 的结案结论：IL2CPP + 仅 ARM64（Mono 无 ARM64、目标机无 ARMv7）、
+// GLES3 优先（Vulkan 下游戏 shader blob 全灭）。
+using System;
+using System.IO;
+using System.Linq;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.Rendering;
+using TkfmPlayer;
+
+public static class TkfmPlayerApkBuild
+{
+    const string OutApk = @"D:\Unity\exp\out\apk\TkfmPlayer.apk";
+    const string PackageId = "com.tkfm.cgplayer";
+
+    // 运行时 Shader.Find 名单：构建里 Shader.Find 只能命中 Always Included Shaders 表。
+    //   Spine/Skeleton      —— CgPage.FixAllMaterialsInPlace / spine AtlasUtilities 的材质回退
+    //   Legacy Particles/*  —— CgParticles.FallbackShader（粒子 shader 不支持时的加色兜底）
+    //   UI/Default          —— uGUI Text/Image（图鉴、设置弹窗、HUD、对白）
+    static readonly string[] RuntimeShaders =
+    {
+        "Spine/Skeleton",
+        "Legacy Shaders/Particles/Additive",
+        "Particles/Standard Unlit",
+        "UI/Default",
+    };
+
+    // sdkmanager.bat 的 java 行展开 %SDKMANAGER_OPTS%，子进程继承本进程环境变量。
+    // Unity 的 CheckAndroidSDK 无条件跑 `sdkmanager --list`（远端清单），AndroidSdkRoot 写全也跳不过；
+    // dl.google.com 不可达时它走的是慢超时（实测 Detecting Android SDK = 645s，占全程 71%）。
+    // 把 JVM 指向一个必然立即 ECONNREFUSED 的本机代理端口，让拉取秒失败，其余逻辑不变。
+    const string SdkManagerOfflineOpts =
+        "-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1 "
+        + "-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=1";
+
+    static void SilenceSdkManagerNetwork()
+    {
+        var cur = Environment.GetEnvironmentVariable("SDKMANAGER_OPTS") ?? "";
+        if (cur.Contains("proxyHost")) return;
+        Environment.SetEnvironmentVariable("SDKMANAGER_OPTS", cur + " " + SdkManagerOfflineOpts);
+        Debug.Log("[TkfmPlayerApkBuild] SDKMANAGER_OPTS 已置为离线快失败（远端清单拉取不再等超时）");
+    }
+
+    public static void Build()
+    {
+        try
+        {
+            SilenceSdkManagerNetwork();
+            PrepareScene();
+            ConfigurePlayer();
+            IncludeRuntimeShaders();
+
+            var scenes = new[] { CgPlayerPlayMenu.ScenePath };
+            EditorBuildSettings.scenes = scenes.Select(s => new EditorBuildSettingsScene(s, true)).ToArray();
+
+            Directory.CreateDirectory(Path.GetDirectoryName(OutApk));
+            // 默认 Development（debuggable）：这台 Redmi/Android 16 上 adb 对
+            // /sdcard/Android/data 受限（TkfmApkBuild 的结案注释），只能靠 run-as 往内部 files
+            // 里投递 playerdata；release 包 run-as 直接被拒。要干净正式包就加 `-- --rel`。
+            bool rel = Environment.GetCommandLineArgs().Contains("--rel");
+            var opts = rel ? BuildOptions.None : BuildOptions.Development | BuildOptions.AllowDebugging;
+
+            var report = BuildPipeline.BuildPlayer(scenes, OutApk, BuildTarget.Android, opts);
+            var sum = report.summary;
+            Debug.Log($"[TkfmPlayerApkBuild] result={sum.result} size={sum.totalSize / 1048576}MB "
+                + $"errors={sum.totalErrors} warnings={sum.totalWarnings} release={rel} pkg={PackageId}");
+            foreach (var s in report.steps.Where(s => s.duration.TotalSeconds > 1))
+                Debug.Log($"[TkfmPlayerApkBuild] step {s.name} duration={s.duration.TotalSeconds:F1}s");
+            if (File.Exists(OutApk))
+                Debug.Log($"[TkfmPlayerApkBuild] APK {OutApk} = {new FileInfo(OutApk).Length / 1048576}MB");
+
+            EditorApplication.Exit(sum.result == UnityEditor.Build.Reporting.BuildResult.Succeeded ? 0 : 1);
+        }
+        catch (Exception e)
+        {
+            Debug.Log("[TkfmPlayerApkBuild] EXCEPTION " + e);
+            EditorApplication.Exit(2);
+        }
+    }
+
+    // 播放场景：开场 = CG 图鉴（ScriptId 留空），保证装完机没有数据也能先看到界面与错误提示。
+    static void PrepareScene()
+    {
+        CgPlayerPlayMenu.EnsureScene();
+        var scene = EditorSceneManager.OpenScene(CgPlayerPlayMenu.ScenePath);
+        var boot = UnityEngine.Object.FindObjectOfType<CgPlayerBootstrap>();
+        if (boot == null)
+            boot = new GameObject("TkfmPlayer").AddComponent<CgPlayerBootstrap>();
+        if (UnityEngine.Object.FindObjectOfType<AudioListener>() == null)
+            new GameObject("AudioListener").AddComponent<AudioListener>();
+
+        boot.ScriptId = "";
+        boot.OpenGalleryOnStart = true;
+        boot.Headless = false;
+        boot.NoAudio = false;
+        boot.Speed = 1f;
+        EditorSceneManager.MarkSceneDirty(scene);
+        EditorSceneManager.SaveScene(scene, CgPlayerPlayMenu.ScenePath);
+        Debug.Log($"[TkfmPlayerApkBuild] 场景 {CgPlayerPlayMenu.ScenePath}（开场图鉴 / AudioListener ok）");
+    }
+
+    static void ConfigurePlayer()
+    {
+        PlayerSettings.companyName = "pinkcore-research";
+        PlayerSettings.productName = "TkfmPlayer";
+        PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.Android, PackageId);
+        PlayerSettings.SetScriptingBackend(BuildTargetGroup.Android, ScriptingImplementation.IL2CPP);
+        PlayerSettings.SetApiCompatibilityLevel(BuildTargetGroup.Android, ApiCompatibilityLevel.NET_4_6);
+        PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel24;
+        PlayerSettings.Android.targetSdkVersion = AndroidSdkVersions.AndroidApiLevel34;
+        PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
+        PlayerSettings.defaultInterfaceOrientation = UIOrientation.Portrait;
+        PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, false);
+        PlayerSettings.SetGraphicsAPIs(BuildTarget.Android,
+            new[] { GraphicsDeviceType.OpenGLES3, GraphicsDeviceType.Vulkan });
+        // 语音/BGM 走 AudioSource，息屏后没必要继续；图鉴与剧本都按实时时钟推进。
+        PlayerSettings.runInBackground = false;
+        Debug.Log("[TkfmPlayerApkBuild] player configured (IL2CPP, ARM64, min24/target34, portrait, GLES3-first)");
+    }
+
+    static void IncludeRuntimeShaders()
+    {
+        foreach (var name in RuntimeShaders)
+        {
+            var sh = Shader.Find(name);
+            if (sh == null) { Debug.Log($"[TkfmPlayerApkBuild] {name} 找不到，跳过 AlwaysIncluded"); continue; }
+            TkfmApkBuild.IncludeAlwaysShader(sh);
+        }
+    }
+}

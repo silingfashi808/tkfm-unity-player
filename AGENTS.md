@@ -11,13 +11,15 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 
 | 路径 | 类型 | 说明 |
 |---|---|---|
-| `Assets/TkfmPlayer/` | **核心交付** | CG 播放器运行时（11 个 C# 文件，职责见下表；含 2026-11-04 CG 图鉴） |
+| `Assets/TkfmPlayer/` | **核心交付** | CG 播放器运行时（12 个 C# 文件，职责见下表；含 2026-11-04 CG 图鉴、2026-11-06 原版对白框）+ `Resources/Fonts/`（游戏原版正文字体） |
 | `Assets/Editor/CgPlayerCli.cs` | 工具 | 批处理入口：无头跑剧本 / 抓帧 / **showcase 视频录制**（ffmpeg stdin 管道） |
 | `Assets/Editor/CgPlayerProbe.cs` | 工具 | per-op 单测（web 端 probe_cg_ops 的 53 项断言移植），退出码 0 = 全过 |
 | `Assets/Editor/CgGallerySmoke.cs` | 工具 | **CG 图鉴 edit-mode 冒烟**：215 角色/621 槽、属性/稀有度/职业筛选、原生预览、真实按钮点击 + 布局矩形断言 |
 | `Assets/Editor/CgSettingsSmoke.cs` | 工具 | **设置弹窗 edit-mode 冒烟**：皮肤/面板 80% 高/5 轨 Slider/音量传播/静音/取消回滚/确定持久化/回到图鉴/9-slice 比例/按钮文字单行，并渲染 `out/settings_unity.png` 供人眼比对 |
+| `Assets/Editor/CgDialogSmoke.cs` | 工具 | **对白框/已播放剧本/自动/跳过 edit-mode 冒烟（43 项）**：原版 sprite 与字体、1242 版式（正文宽/字号/换行行数/名字色）、说话人解析、三键行为、日志面板与模态冻结、SKIP 的资源卸载，并把画布钉成 720×1600 后渲染 `out/dialog_smoke/dialog_box.png`、`log_panel.png` 做像素断言 |
 | `Assets/Editor/BundleAB.cs` | 工具·已结案 | 桌面渲染 A/B 对照（rotate:270 / alpha 管线定案用） |
-| `Assets/Editor/TkfmApkBuild.cs` `SetAndroidPaths.cs` `DiagNdk*.cs` | 工具 | APK 构建链（IL2CPP/ARM64；工具链坑见 `../out/apk/` 记录） |
+| `Assets/Editor/TkfmApkBuild.cs` `SetAndroidPaths.cs` `DiagNdk*.cs` | 工具 | **探针** APK 构建链（IL2CPP/ARM64；工具链坑见 `../out/apk/` 记录） |
+| `Assets/Editor/TkfmPlayerApkBuild.cs` | 工具 | **播放器** APK 构建入口（场景 TkfmPlayer.unity / 开场图鉴、IL2CPP+ARM64+GLES3 优先、默认 Development 以便 run-as 投数据；数据不进 APK，见下） |
 | `Assets/TkfmProbe/ProbeRuntime.cs` | 交付·已结案 | APK 真机探针（bundle 解密/prefab/材质双模/数值自检） |
 | `Assets/Spine/` | 库 | spine-csharp + spine-unity **3.8**（`Atlas.cs`/`MeshAttachment.cs` 已修补 rotate:270 分支；勿升级） |
 | `Assets/StreamingAssets/` | 数据 | cg10009.bundle（原样带 1 字节前缀）+ alpha_tex 直通 PNG（真机探针用） |
@@ -29,18 +31,19 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 
 | 文件 | 职责 | 改动高风险点 |
 |---|---|---|
-| `CgRunner.cs` | execute() 主循环 + 全部 op 分派 + 打字机/推进/自动/快进 + **StartScript 开场应用（D21：PlayMusic(initBgm) + initBg≠0 时 SetAvgBg）** | op 语义必须与 web 播放器 `work/player/src/main.js` 逐行对应；阻塞/非阻塞规则在注释里有机器码出处；开场时序出处 d__321.MoveNext @0x21afadc–0x21afc14 |
+| `CgRunner.cs` | execute() 主循环 + 全部 op 分派 + 打字机/推进/自动/快进 + **StartScript 开场应用（D21：PlayMusic(initBgm) + initBg≠0 时 SetAvgBg）** + **说话人 `ResolveSpeaker` / 已播放台词 / `AbortScript` 跳过卸载 / `Modal` 模态冻结** | op 语义必须与 web 播放器 `work/player/src/main.js` 逐行对应；阻塞/非阻塞规则在注释里有机器码出处；开场时序出处 d__321.MoveNext @0x21afadc–0x21afc14；说话人分支出处 DoTalk @0x2164f5c（docs §9.1）；**对白 UI 走 `EnsureDialog` 懒建**——`Headless` 是调用方在构造之后用对象初始化器置的，构造期建 UI 会把原版贴图/画布拖进批跑 |
 | `CgCameraFx.cs` | 相机 rig + 四条独立补间 + 32 种 Ease + mode5 运动视差 + 震动 | op26/20/21/22/27/28 的 mode 边界（0..5 / 0..4）；**越界 = 冻结该通道**（Kill 在 cmp 之前，docs §10.1 D15） |
 | `CgPage.cs` | 单页：prefab 实例化、Slot_nn 编号表+装载期硬关、op23/24/25/64/65 | **`FixAllMaterialsInPlace()` 是就地替换**——不要改回"克隆赋回 renderer"（会被 mesh 重建覆盖成品红） |
 | `CgStage.cs` | 三相机分层、背景/遮罩精灵、bundle 加载（剥前缀）、抓帧 | op33 遮罩要 `FitMask()` 铺满；`Background`/`Censors` 节点禁用逻辑 |
 | `CgEffects.cs` | op12 全 mode、op33 补间、op61 弹幕 | 2/3→13/15 归一化；Out 组阻塞、In 组不阻塞 |
-| `CgAudioSys.cs` | op10 BGM / op1 语音 / op11/29/30/31 | headless 只记账（Enabled=false）；语音时长用 manifest 实测值 |
-| `CgData.cs` | manifest/剧本/文本/音频索引 | 剧本 JSON 是 `[i, op, [args...]]`；数据目录定位顺序 env → 文件 → 默认路径 |
+| `CgAudioSys.cs` | op10 BGM / op1 语音 / op11/29/30/31 + **`StopEverything()`（换剧本/跳过：BGM+循环轨+单发全停，并递增 `gen` 作废在途的异步加载）** | headless 只记账（Enabled=false）；语音时长用 manifest 实测值；**任何"协程加载完再起播"的回调都必须带 `g != gen` 守卫**，否则跳过剧本后还能听见刚跳掉那句的语音 |
+| `CgData.cs` | manifest/剧本/文本/音频索引 + **`charnames_<lang>.json` 角色名表（`GetCharName`，50000/10000 双号段互查）** | 剧本 JSON 是 `[i, op, [args...]]`；数据目录定位顺序 env → 文件 → 默认路径；名字表随 `LoadText(lang)` 换语言重载 |
 | `CgEase.cs` | DOTween Ease 0..31 + 循环类型 | 数值照官方实现，别"优化" |
 | `CgParticles.cs` | op51-55/62 粒子：TParticle 等价、三挂载点、组播 Random/Loop/PingPong、EffectItem 自动停止 | 无头必须 ManualSim（Simulate 会把系统置 paused，守卫用自维护 playing）；PC shader 兜底 Legacy Shaders/Particles/Additive |
-| `CgActors.cs` | 角色层：op2 ShowActor（9 kind + DelayedCall 推进）、op17/63/66、GSpineCharObj 等价、cb 两层解析+cb00000 兜底、SetColor 非说话者×0.5 | actorRoot 桥接缩放 1600/2688，op 内保持剧本原值；GColor 解色 r=低字节（D18）；mActorPosAy/滑入起点/showScale [未取到]→校准（PosPresets/ActorShowHeightGamePx） |
+| `CgActors.cs` | 角色层：op2 ShowActor（9 kind + DelayedCall 推进）、op17/63/66、GSpineCharObj 等价、cb 两层解析+cb00000 兜底、SetColor 非说话者×0.5 | actorRoot 桥接缩放 1600/2688，op 内保持剧本原值；GColor 解色 r=低字节（D18）；mActorPosAy/滑入起点/showScale [未取到]→校准（PosPresets/ActorShowHeightGamePx）；**只装载本剧本 actorAy 命中的 cb bundle**（名字索引用 `GetAllAssetNames`，prefab 用 `LoadAsset` 单取）——全量 287 个 cb 一律 `LoadAllAssets` 会因 2048² 贴图瞬间 OOM（2026-11-06） |
 | `CgHeadlessSession.cs` | 自泵帧无头会话：时钟/spine Update/抓帧/逐 pc 快照/dump/视频 | `Frame()` 的推进顺序 = web 的 requestAnimationFrame 顺序；**逐 pc 快照在 `Runner.Tick` 之前取**（D22：上一帧状态变化先过本帧 `SAnim.Update`，否则记到 setup 姿态）；spine 速度只走 `animDt`（dt×Speed），`SAnim.timeScale` 只放快进因子（D22 修 Speed² 双乘） |
-| `CgPlayerBootstrap.cs` | 交互入口（Play 模式）+ 键位；装配 CgGallery（`G` 开关图鉴、`Esc` 关闭；Play 指定剧本时 `OpenGalleryOnStart=false`） | 与无头会话共享 Runner/Stage |
+| `CgPlayerBootstrap.cs` | 交互入口（Play 模式）+ 键位；装配 CgGallery（`G` 开关图鉴、`Esc` 关闭；Play 指定剧本时 `OpenGalleryOnStart=false`）。`N` 顺序翻、**`B` 随机跳**——走 `CgData.AllScriptIds()`（scripts/savg*.json 全量 2262，图鉴的 page_scripts 只有 419），目视抽检用。**`J` 已播放剧本、`X` 跳过剧本、`SkipScript()`**（对白框三键的同款落点）；`LoadDialogueFont()` 取原版 Noto | 与无头会话共享 Runner/Stage；**点击落在 UI 上（`EventSystem.IsPointerOverGameObject`）时不得推进剧本**，否则点 ▶/SKIP/≡ 会顺带跳过一句；面板打开时输入整体不透传 |
+| `CgDialogUi.cs` | **对白框 + 已播放剧本（2026-11-06）**：原版 `UI_Avg/CanvasTextBack`（`UIbak_002` 竖向黑渐变底、`TextName` #E5A9D3/54、`TextTalk` 白/48+黑描边）与右下三键 `BtnAuto(▶)/BtnSkip(SKIP)/BtnLog(≡)`，外加 `CanvasLog` 复刻的已播放台词面板（说话人+正文+语音重播+滚动+关闭）；素材读 `webPublic/ui`（APK 读 `dataRoot/ui`）的 `ui_avg_*.png` + `dialogue_skin.json` | **一切按 1242 设计宽换算 `scale = 画布宽/1242`**（`CanvasTextBack` 本体是 1844×800，两侧 overscan）：旧实现写死 640px 宽 + 34px 字号，在 1080/1920 屏上就是"没到最右就提前换行 + 字号偏小"；字体是工程内 `Resources/Fonts/NotoSansCJKtc-Medium.otf`（原版正文同款）；无头只建隐藏 Text，不建画布 |
 | `CgSettingsUi.cs` | **设置弹窗 UI**（2026-11-05）：右上角菱形菜单键（`UIbtn_001`）+ 面板（宽=屏宽、高=80% 屏高）；5 条音轨 Slider 直连 `CgAudioSys` 分轨总线、静音、回到图鉴、确定/取消；皮肤读 `webPublic/ui/skin.json`（APK 读 `dataRoot/ui`） | **构建期必须置 `building=true`**：Canvas 首次布局会让 Slider 以 0 回调，不挡就把 5 轨音量全写成 0；面板/开关 9-slice 用 `pixelsPerUnitMultiplier=100k`；胶囊滑轨用「半圆+中段+半圆」三段拼（整张圆角图 9-slice 会压成楔形）；手柄/底部按钮用锚点、别用嵌套 LayoutGroup（首帧只算外层） |
 | `CgGallery.cs` | **CG 图鉴 UI**：读 `gallery.json`；底部角色条（点击选中）、上方 CG 宽卡（原生 `cgs<id>_<slot>` 512×128，点击 `Runner.StartScript`）、搜索 + 属性/稀有度/职业三组筛选；打开时 `Runner.Paused=true` + `AudioListener.pause=true` | 数据目录先找 `webPublic/gallery.json`（PC 开发时最新）再找 `dataRoot/gallery.json`；图片 LoadImage 缓存；列表重建用 `DestroyImmediate`（edit-mode 无帧尾） |
 
@@ -63,6 +66,17 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 # 预览图：cd D:/py-uv && uv run --with playwright python \
 #   D:/手游文件夹/tkfm/work/player/tools/render_gallery_previews.py
 
+# 对白框 / 已播放剧本 / 自动 / 跳过 冒烟（43 项：原版素材与字体、1242 版式（换行宽+字号）、
+# 说话人解析、三键、日志面板与模态、SKIP 卸载回图鉴、渲染像素；exit 0 = 全过）
+"D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
+  -executeMethod CgDialogSmoke.Run -logFile out/dialog_smoke.log
+# 素材由工作区导出（uis.bundle 的 UI_Avg + APK 的 font bundle）：
+#   python work/tools/export_ui_dialogue.py     # ui/ui_avg_*.png + ui/dialogue_skin.json
+#                                               # + Assets/TkfmPlayer/Resources/Fonts/NotoSansCJKtc-Medium.otf
+#   python work/tools/export_char_names.py      # text/charnames_<lang>.json（说话人名字表）
+#   cp work/player/public/ui/ui_avg_*.png work/player/public/ui/dialogue_skin.json \
+#      D:/Unity/exp/playerdata/ui/              # 或跑 export_unity.py（会整目录同步）
+
 # 无头跑一个剧本（dump 含逐 pc 快照 + opLog + 帧统计）
 "D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
   -executeMethod CgPlayerCli.Run -logFile out/cli.log -- \
@@ -75,6 +89,15 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
   --scripts 10091,10282,11302,11761,12021,12071,11961,11912 \
   --dump "D:/Unity/exp/out/cli_scripts/{sid}.json"
 python D:/手游文件夹/tkfm/work/player/tools/check_script_unity.py   # 8 条 spec 断言
+
+# 剧本随机抽检（缺资源即 FAIL 口径；工作区侧工具，本工程只需数据目录齐全）
+python D:/手游文件夹/tkfm/work/tools/audit_unity_coverage.py --all --pool-out work/out/coverage/pool_all.txt
+python D:/手游文件夹/tkfm/work/player/tools/sweep_scripts_unity.py --n 60 --seed 20261105
+#   抽检池 = 盘面审计 0-FAIL 的剧本；运行时把 [cg] 缺少页面 / [page] 装载失败 /
+#   [mat] 无 straight PNG / [bg] 未导出 这类优雅降级日志直接判 FAIL，另加结构断言
+#   （fatal 空、endKind ∈ {natural,fade-do-stop}、pc==cmds、errorCount=0、opCounts 逐项相等）
+#   播放器代码不动：判定全在 dump 的 log 上做，保持与 web 端对账基线一致
+#   数据全量导出：python work/tools/export_unity.py --all --jobs 10（215 页 bundle + 287 cb + 2262 剧本）
 
 # showcase 视频录制（自动推进对白、打字机可见、ffmpeg 直写 mp4、无音轨）
 "...Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
@@ -93,6 +116,43 @@ python D:/手游文件夹/tkfm/work/player/tools/check_script_unity.py   # 8 条
 `work/player/public`（只读复用）。粒子库（particles/maindata bundle）与角色 cb bundle 由
 export_unity.py 拷入 `bundles/`，剧本的 particleAy/actorAy 在 `avgdata.json`（savg 二进制尾部解析）。
 
+`CgData.ResolveDataRoot()` 的候选顺序（前三个只有 PC 上存在）：env → `playerdata-path.txt` →
+`D:/Unity/exp/playerdata` → **`Application.persistentDataPath/playerdata`** →
+Android 内部 `getFilesDir()/playerdata` → `StreamingAssets/playerdata`。
+设备上**只有 persistentDataPath / getFilesDir 这两条是真路径**：StreamingAssets 在 APK 里是
+`…base.apk!/assets` 伪路径，播放器的 `File.*` IO 读不了（探针用 UnityWebRequest 才读得动）。
+
+### Android 安装包（APK）
+
+```bash
+# 1) 出 APK（IL2CPP/ARM64；-- --rel 出不可 run-as 的 release）
+"D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
+  -executeMethod TkfmPlayerApkBuild.Build -logFile D:/Unity/exp/out/apk/player_build.log -quit
+
+# 2) 打自包含数据载荷（默认硬链接，秒完成；manifest 的 unity.web_public 会被清空）
+python D:/手游文件夹/tkfm/work/tools/pack_apk_payload.py --clean
+python D:/手游文件夹/tkfm/work/tmp/check_apk_payload.py      # 上机前的载荷自检
+
+# 3) 装机 + 投数据 + 拉起（手机连着才有效）
+python D:/手游文件夹/tkfm/work/tools/pack_apk_payload.py --install
+# MuMu（免真机回归）：adb connect 127.0.0.1:16384 后加 --serial 127.0.0.1:16384。
+# MuMu 的 persistentDataPath 在**内部** /data/user/0/<pkg>/files，且 adbd 拒绝 push 的
+# secure_mkdirs（只能 adb shell mkdir -p）→ 工具会先建好远端目录树再 push；
+# 内部副本用 root 灌：push /data/local/tmp → cp 到 /data/data/<pkg>/files/playerdata。
+```
+
+包名 `com.tkfm.cgplayer`，数据落点 `/storage/emulated/0/Android/data/com.tkfm.cgplayer/files/playerdata`
+（失败则 `adb push /data/local/tmp` + `run-as com.tkfm.cgplayer cp` 走内部 files —— 这条路要求
+Development/debuggable 包，所以构建默认 Development）。日志 `adb logcat -s Unity`。
+
+**构建耗时**：大头原本是 `Detecting Android SDK`（实测 645 s / 全程 910 s）——Unity 的 CheckAndroidSDK
+无条件跑 `sdkmanager --list` 拉远端清单，`AndroidSdkRoot` 写全也跳不过，而 dl.google.com 不可达时它等的是
+慢超时。`TkfmPlayerApkBuild.SilenceSdkManagerNetwork()` 给子进程注入 `SDKMANAGER_OPTS` 指向本机 1 端口代理，
+让拉取立即 ECONNREFUSED（输出结构不变，只是不再有可安装版本列表）。核对：
+`grep "Detecting Android SDK took" <日志>` 应从 645093 ms 掉到个位数千毫秒。
+剩下的地板是 IL2CPP ~203 s + Gradle ~53 s（Mono 无 ARM64，换不了后端；别清 `Library/Bee`，
+Defender 排除本工程目录还能再省一截）。
+
 与 web 播放器对账（改行为后必跑）：
 
 ```bash
@@ -101,13 +161,15 @@ cd D:/py-uv && uv run --with playwright python work/player/tools/dump_unity_base
 python work/player/tools/compare_unity_baseline.py   # 30 项全 PASS 为干净
 ```
 
-## 三、验收基线（2026-10-31，回归时对齐这些数字）
+## 三、验收基线（2026-10-31 起，回归时对齐这些数字）
 
 | 项 | 基线 |
 |---|---|
-| CgPlayerProbe | **161/161 PASS**（D1–D21、op51-55/62 粒子 37 条、op17/63/66 角色层 21 条、op2 十条、D20 op16 门序三条、D21 开场 initBg/initBgm 五条，2026-11-04） |
-| 8 剧本无头批跑（10091/10282/11302/11761/12021/12071/11961/11912，`--scripts`） | 全部到结尾、0 错误、pc == cmds，`check_script_unity.py` spec 断言全过 |
+| CgPlayerProbe | **164/164 PASS**（D1–D22 基线 + 2026-11-05 CameraEff 修正新增的 D24–D28 断言：色带几何/时长钳制/op12 回调链/op33 解色） |
+| CgDialogSmoke | **43/43 PASS**（2026-11-06：原版素材与字体、1242 版式（正文 1050 设计宽 / 20 字一行 24 字两行 / 名字 54 号 #E5A9D3）、说话人（savg10091 actorIdx 10 → 艾可）、▶ 自动态 = 同一张 `UIbtn_002` 三角换色（白 1.0 ⇄ `CLR_HALF_WHITE` 0.5，不换图）、≡ 面板（模态冻结推进/语音按钮/遮罩 0.784）、SKIP（页面+角色+粒子释放、音频代号递增、对白隐藏、cmds 清零）；产物 `out/dialog_smoke/dialog_box.png`、`log_panel.png`） |
+| 8 剧本无头批跑（10091/10282/11302/11761/12021/12071/11961/11912，`--scripts`） | 全部到结尾、0 错误、pc == cmds，`check_script_unity.py` spec 断言 **55/55** |
 | 与 web 逐 pc 对账 | **40/40 PASS**（8 剧本；endKind/opCounts/相机 1e-3/页面/**op25 硬关集合 hardHidden**；可见集为动画相位信息项，11302 剩 2 点） |
+| CgGallerySmoke / CgSettingsSmoke | ALL PASS（32 项 / 设置弹窗全套） |
 | 渲染品红 | 0 |
 | 单剧本耗时（speed 8） | ~3s |
 
@@ -117,6 +179,16 @@ python work/player/tools/compare_unity_baseline.py   # 30 项全 PASS 为干净
 2. DX11 上 Android-blob shader `HasProperty("_MainTex")` 不可信，直接读 `mainTexture`。
 3. `ExposedList<T>` 不实现 IList：按 `Count` 字段 + `Items` 字段反射/访问。
 4. `Slot.A`（属性）可写，内部字段 r/g/b/a 不可见。
+10. **UI 尺寸一律按游戏设计宽 1242 换算，别写死像素**：`CgStage.UiRoot` 的 CanvasScaler 是默认的
+    ConstantPixelSize（画布 1 单位 = 1 屏幕像素），图鉴/设置各自带了 ScaleWithScreenSize 画布所以没事，
+    而对白框当年写死 640px 宽 + 34px 字号，在 1080/1920 屏上就是"没到最右就提前换行 + 字号偏小"。
+    `CgDialogUi` 用 `scale = 画布宽/1242` 把 `CanvasTextBack`(1844×800) 整体缩放，正文回到
+    1050/1242=84.5% 屏宽、字号回到 48/1242=3.86%，与游戏截图逐比例一致。
+9. **cb bundle 不能全量 `LoadAllAssets`**：`bundles/` 里有 287 个 cb（全量抽检数据），一次全装会创建几千张
+   2048² 贴图，D3D11 报 `failed to create 2D texture ... 8007000e` 后 mono fatal。按 actorAy 的 cb 号
+   只装需要的（含 cb00000 兜底），名字索引用 `AssetBundle.GetAllAssetNames()`，prefab 用 `LoadAsset`。
+   同理 `savg` 资源名是游戏侧 `savg{0:D5}`，avgdata.json 的键归一成不补零的 `savg<id>`（2026-11-06，
+   否则 339 个小号剧本丢 initBg/BGM/actors/particles）。
 8. **无头手动泵帧里用 `DestroyImmediate`**（不用 `Destroy`）：`CgHeadlessSession.Frame()` 不走
    PlayerLoop，延迟销毁永不落盘，被"销毁"的色带层/旧页面会一直渲染（CgEffects/CgPage 已改）。
 5. 剧本 JSON 顶层是对象（cmds 在 `cmds` 键下）；manifest `prefab` 字段不带 `.prefab` 扩展名。
@@ -133,6 +205,7 @@ python work/player/tools/compare_unity_baseline.py   # 30 项全 PASS 为干净
 | 播放器验收与结构文档 | `D:/手游文件夹/tkfm/work/out/unity-cg-player.md` |
 | Unity 侧总索引 | `D:/手游文件夹/tkfm/work/out/unity-index.md` |
 | 数据生成器 | `D:/手游文件夹/tkfm/work/tools/export_unity.py` → `D:/Unity/exp/playerdata` |
+| 设备载荷打包/装机 | `D:/手游文件夹/tkfm/work/tools/pack_apk_payload.py`（`--clean` 打载荷，`--install` 装机投数据）；上机自检 `work/tmp/check_apk_payload.py` |
 | 对账/基线脚本 | `D:/手游文件夹/tkfm/work/player/tools/{dump_unity_baseline,compare_unity_baseline}.py` |
 | 视频产物 | `D:/Unity/exp/out/video/*.mp4` |
 | rotate:270 结案文档 | `../TODO-spine-rotate270.md`、`../FINDING-rotate270.md` |

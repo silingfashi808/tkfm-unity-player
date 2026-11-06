@@ -1,9 +1,10 @@
 // 运行时入口：装配 数据/舞台/特效/音频/执行器，驱动全局时钟，处理交互输入。
 // 交互（编辑器 Play / PC player）：
-//   点击画面     推进一句 / 打字中先补全
+//   点击画面     推进一句 / 打字中先补全（点在对白框按钮等 UI 上时不推进）
 //   长按 ≥1s     快进（松手退出）
-//   R 重播  A 自动  N 下一个剧本  L 切语言  V 切画幅  S 抓帧存 PNG  H 收起/显示 HUD
+//   R 重播  A 自动  J 已播放剧本  X 跳过剧本  N 下一个剧本  B 随机剧本  L 切语言  V 切画幅  S 抓帧  H 收起 HUD
 //   G 图鉴  M 设置（右上角菱形键同效；弹窗内 Esc = 取消）
+//   对白框右下三个按钮 = ▶ 自动 / SKIP 跳过剧本 / ≡ 已播放剧本（原版 UI_Avg 的 BtnAuto/BtnSkip/BtnLog）
 // 无头批跑：Editor/CgPlayerCli.cs -executeMethod CgPlayerCli.Run（headless + dump JSON）。
 using System;
 using System.Collections;
@@ -11,6 +12,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using UnityEngine;
+using UnityEngine.EventSystems;
 
 namespace TkfmPlayer
 {
@@ -54,6 +56,7 @@ namespace TkfmPlayer
         {
             Instance = this;
             if (CliArgs.Length > 0) ParseCliArgs();
+            if (!Headless) Screen.sleepTimeout = SleepTimeout.NeverSleep;   // 设备上放 CG 中途不息屏
 
             UnityEngine.Random.InitState(Seed);
             CamFx = new CgCameraFx();
@@ -69,6 +72,7 @@ namespace TkfmPlayer
             {
                 FatalError = "manifest 加载失败: " + e.Message;
                 Debug.LogError("[TKFM] " + FatalError);
+                ShowFatal(FatalError);      // 设备上没有 logcat 可看，必须把缺数据这件事画在屏上
                 Finished = true;
                 yield break;
             }
@@ -80,11 +84,12 @@ namespace TkfmPlayer
             Stage.LogFn = Log;
             Fx = new CgEffects(Stage, CamFx, font) { LogFn = Log };
             Audio = new CgAudioSys(Data, this) { LogFn = Log, Enabled = !NoAudio };
-            Runner = new CgRunner(Data, Stage, CamFx, Fx, Audio, font)
+            Runner = new CgRunner(Data, Stage, CamFx, Fx, Audio, LoadDialogueFont())
             {
                 LogFn = Log,
                 Headless = Headless,
                 SpeedK = Speed,
+                OnSkip = SkipScript,
             };
 
             // CG 图鉴（非无头）。是否自动打开由 OpenGalleryOnStart 控制；
@@ -115,10 +120,41 @@ namespace TkfmPlayer
 
         void Log(string s) => Debug.Log("[TKFM] " + s);
 
+        // 致命错误（多为设备端没放 playerdata）：Overlay Canvas 直接写字在屏上，
+        // 不依赖 CgStage（此时舞台还没建）。
+        void ShowFatal(string msg)
+        {
+            if (Headless) return;
+            var go = new GameObject("TkfmFatal");
+            var canvas = go.AddComponent<Canvas>();
+            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            canvas.sortingOrder = 9999;
+            var tgo = new GameObject("Text", typeof(RectTransform));
+            tgo.transform.SetParent(go.transform, false);
+            var rt = (RectTransform)tgo.transform;
+            rt.anchorMin = Vector2.zero; rt.anchorMax = Vector2.one;
+            rt.offsetMin = new Vector2(24, 24); rt.offsetMax = new Vector2(-24, -24);
+            var txt = tgo.AddComponent<UnityEngine.UI.Text>();
+            txt.font = LoadUiFont();
+            txt.fontSize = 28;
+            txt.color = Color.white;
+            txt.alignment = TextAnchor.MiddleCenter;
+            txt.horizontalOverflow = HorizontalWrapMode.Wrap;
+            txt.verticalOverflow = VerticalWrapMode.Overflow;
+            txt.text = "CG 播放器启动失败\n\n" + msg;
+        }
+
         public static Font LoadUiFont()
         {
-            // CJK 动态字体（PC 测试机有系统字体；APK 化时改为随包字体资产）
-            string[] candidates = { "Microsoft YaHei", "微软雅黑", "SimHei", "Noto Sans CJK SC", "Arial" };
+            // CJK 动态字体：Unity 的 OS 动态字体**不做系统级字形回退**，选中的 typeface 没有汉字就变方框。
+            // PC 侧用雅黑/黑体；Android 侧要命中带 CJK 的字体名（DroidSansFallback / NotoSansCJK 是
+            // AOSP 的中文回退字体，HyperOS/MIUI 另有 MiSans），"sans-serif"=Roboto 只兜底拉丁。
+            string[] candidates =
+            {
+                "Microsoft YaHei", "微软雅黑", "SimHei",
+                "Droid Sans Fallback", "NotoSansCJK-Regular", "Noto Sans CJK SC",
+                "Source Han Sans SC", "MiSans", "sans-serif", "Arial"
+            };
             foreach (var c in candidates)
             {
                 try
@@ -129,6 +165,18 @@ namespace TkfmPlayer
                 catch { }
             }
             return Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+        }
+
+        /// <summary>
+        /// 对白/剧本记录用的原版字体：UI_Avg 的 TextTalk/TextName 实际就是
+        /// NotoSansCJKtc-Medium（APK 的 font_assets_all bundle，由
+        /// work/tools/export_ui_dialogue.py 抽成工程内 Resources/Fonts/*.otf）。
+        /// 缺失时退回系统字体，只影响字形观感，不影响播放。
+        /// </summary>
+        public static Font LoadDialogueFont()
+        {
+            var f = Resources.Load<Font>("Fonts/NotoSansCJKtc-Medium");
+            return f != null ? f : LoadUiFont();
         }
 
         // ================================================================ CLI 参数
@@ -256,11 +304,19 @@ namespace TkfmPlayer
                 if (Input.GetKeyDown(KeyCode.G)) { Gallery.Open(); return; }
             }
 
+            // 已播放剧本面板（对白框 ≡）打开时：只留 Esc 关闭，推进/快进/其它键都不透传
+            if (Runner != null && Runner.Dialog != null && Runner.Dialog.LogVisible)
+            {
+                if (Input.GetKeyDown(KeyCode.Escape)) Runner.Dialog.CloseLog();
+                return;
+            }
+
             if (Input.GetMouseButtonDown(0))
             {
                 pressAt = now;
+                pressOnUi = PointerOverUi();      // 按在对白框按钮/菜单键上 → 这次点击不算推进
             }
-            if (Input.GetMouseButton(0) && pressAt >= 0 && now - pressAt >= CgRunner.FfHoldMs)
+            if (Input.GetMouseButton(0) && pressAt >= 0 && !pressOnUi && now - pressAt >= CgRunner.FfHoldMs)
             {
                 pressAt = -1;                       // 只触发一次
                 Runner?.SetFastForward(true);
@@ -268,16 +324,21 @@ namespace TkfmPlayer
             if (Input.GetMouseButtonUp(0))
             {
                 double held = pressAt >= 0 ? now - pressAt : double.MaxValue;
-                pressAt = -1;
+                bool fromUi = pressOnUi;
+                pressAt = -1; pressOnUi = false;
                 if (Runner == null) return;
-                if (Runner.fastForward) Runner.SetFastForward(false);   // 松手只结束快进
-                else if (held < CgRunner.FfHoldMs) Runner.Advance();    // 短按 = 正常推进
+                if (Runner.fastForward) { Runner.SetFastForward(false); return; }   // 松手只结束快进
+                if (fromUi) return;
+                if (held < CgRunner.FfHoldMs) Runner.Advance();                      // 短按 = 正常推进
             }
 
             if (Input.GetKeyDown(KeyCode.R) && Runner != null && Runner.scriptId != null)
                 Runner.StartScript(Runner.scriptId, true);
             if (Input.GetKeyDown(KeyCode.A)) Runner?.ToggleAuto();
+            if (Input.GetKeyDown(KeyCode.J) && Runner != null) Runner.Dialog?.OpenLog();
+            if (Input.GetKeyDown(KeyCode.X) && Runner != null) SkipScript();
             if (Input.GetKeyDown(KeyCode.N) && Runner != null) StartNextScript();
+            if (Input.GetKeyDown(KeyCode.B) && Runner != null) StartRandomScript();
             if (Input.GetKeyDown(KeyCode.L) && Runner != null)
             {
                 langIdx = (langIdx + 1) % Langs.Length;
@@ -289,16 +350,59 @@ namespace TkfmPlayer
             if (Input.GetKeyDown(KeyCode.H) && Runner != null) ShowHud = !ShowHud;
         }
 
+        bool pressOnUi;
+
+        // uGUI 命中判定：GraphicRaycaster 只认 raycastTarget 的 Graphic，
+        // 对白框底/文字/特效都是 false，所以只有三个按钮、菜单键、图鉴/设置会拦住推进。
+        static bool PointerOverUi()
+        {
+            var es = EventSystem.current;
+            if (es == null) return false;
+            try
+            {
+                if (Input.touchCount > 0) return es.IsPointerOverGameObject(Input.GetTouch(0).fingerId);
+                return es.IsPointerOverGameObject();
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// SKIP 键：整段终止剧本（含卸载页面/角色/粒子实例与停声），回到 CG 图鉴。
+        /// 与"快进"不同 —— 快进是把剧本跑完，跳过是不再跑。
+        /// </summary>
+        public void SkipScript()
+        {
+            if (Runner == null || Headless) return;
+            if (Runner.Dialog != null && Runner.Dialog.LogVisible) Runner.Dialog.CloseLog();
+            Runner.AbortScript();
+            ScriptId = null;
+            AudioListener.pause = false;
+            Finished = false;
+            if (Gallery != null && Gallery.Visible == false) Gallery.Open();
+            Log("[skip] 剧本已跳过并释放资源，回到图鉴");
+        }
+
         public bool ShowHud = true;
 
         public void StartNextScript()
         {
-            var ps = Data.pageScripts;
-            if (ps.Count == 0) return;
-            int idx = ps.FindIndex(kv => kv.Value == Runner.scriptId);
-            idx = (idx + 1) % ps.Count;
-            Log($"[picker] -> savg{ps[idx].Value}");
-            Runner.StartScript(ps[idx].Value, true);
+            var ids = Data?.AllScriptIds();
+            if (ids == null || ids.Count == 0 || Runner == null) return;
+            int idx = ids.IndexOf(Runner.scriptId);
+            idx = (idx + 1) % ids.Count;
+            Log($"[picker] -> savg{ids[idx]}（{idx + 1}/{ids.Count}）");
+            Runner.StartScript(ids[idx], true);
+        }
+
+        // 目视抽检用：全量剧本里盲跳一个（避开当前这个）
+        public void StartRandomScript()
+        {
+            var ids = Data?.AllScriptIds();
+            if (ids == null || ids.Count == 0 || Runner == null) return;
+            int idx = UnityEngine.Random.Range(0, ids.Count);
+            if (ids.Count > 1 && ids[idx] == Runner.scriptId) idx = (idx + 1) % ids.Count;
+            Log($"[picker] 随机 -> savg{ids[idx]}（{idx + 1}/{ids.Count}）");
+            Runner.StartScript(ids[idx], true);
         }
 
         void CycleAspect()

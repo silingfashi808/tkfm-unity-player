@@ -44,6 +44,11 @@ namespace TkfmPlayer
         public readonly Dictionary<string, float> audioDuration = new Dictionary<string, float>();
         // ---- 文本：textId -> 原文（含富文本标签）
         public Dictionary<string, string> textData = new Dictionary<string, string>();
+        // ---- 角色号 -> 名字：游戏原表 CharacterStr_<lang>（work/tools/export_char_names.py
+        //      导出成 text/charnames_<lang>.json，3686 行全量）。
+        //      对白说话人（UI_Avg.DoTalk → GData.GetCharName）与已播放剧本面板都查这张表；
+        //      gallery.json 只有 215 个 R+ 角色，覆盖不到 NPC 与 50000 号段。
+        public readonly Dictionary<int, string> charNames = new Dictionary<int, string>();
         // ---- page_scripts：页键 -> 剧本号
         public readonly List<KeyValuePair<string, string>> pageScripts = new List<KeyValuePair<string, string>>();
         public List<string> avgbgNames = new List<string>();
@@ -65,6 +70,10 @@ namespace TkfmPlayer
 
         public static string ResolveDataRoot()
         {
+            // 候选顺序 = 开发机优先（环境变量/工程内提示文件/PC 默认目录），设备上前三个都不存在，
+            // 命中第四个 persistentDataPath —— Android 上这是**唯一可直接 File IO 的自有目录**
+            // （/storage/emulated/0/Android/data/<包名>/files）。StreamingAssets 在 APK 里是
+            // "...base.apk!/assets" 这种伪路径，File.Exists/ReadAllBytes 一律失败，只能兜底。
             string env = Environment.GetEnvironmentVariable("TKFM_PLAYERDATA");
             if (!string.IsNullOrEmpty(env) && Directory.Exists(env)) return env;
             string proj = Path.GetDirectoryName(Application.dataPath);
@@ -76,10 +85,45 @@ namespace TkfmPlayer
             }
             string def = @"D:\Unity\exp\playerdata";
             if (Directory.Exists(def)) return def;
+            string pd = Path.Combine(Application.persistentDataPath, "playerdata");
+            if (File.Exists(Path.Combine(pd, "manifest.json"))) return pd;
+            foreach (var cand in AndroidInternalRoots())
+                if (File.Exists(Path.Combine(cand, "manifest.json"))) return cand;
             // 工程内兜底（例如把数据放进 Assets/StreamingAssets/playerdata 的打包形态）
             string sa = Path.Combine(Application.streamingAssetsPath, "playerdata");
             if (Directory.Exists(sa)) return sa;
-            throw new FileNotFoundException("找不到 playerdata（设 TKFM_PLAYERDATA 或写 playerdata-path.txt）");
+            throw new FileNotFoundException(
+                $"找不到 playerdata：请把自包含数据目录（含 manifest.json）放到 {pd}"
+                + (Application.platform == RuntimePlatform.Android ? $" 或 {AndroidInternalRoot()}" : "")
+                + "，或设环境变量 TKFM_PLAYERDATA / 写 <工程根>/playerdata-path.txt");
+        }
+
+        // Android 上数据的两个可投递落点：persistentDataPath 通常在外部私有目录
+        // （/storage/emulated/0/Android/data/<包名>/files），OEM 或无外置存储时落回内部
+        // /data/data/<包名>/files。adb push 只能写前者、run-as cp 只能写后者，所以两个都探。
+        static string AndroidInternalRoot()
+        {
+            string p = AndroidFilesDir();
+            return string.IsNullOrEmpty(p) ? null : Path.Combine(p, "playerdata");
+        }
+
+        static IEnumerable<string> AndroidInternalRoots()
+        {
+            if (Application.platform != RuntimePlatform.Android) yield break;
+            var r = AndroidInternalRoot();
+            if (r != null) yield return r;
+        }
+
+        static string AndroidFilesDir()
+        {
+            try
+            {
+                using (var up = new AndroidJavaClass("com.unity3d.player.UnityPlayer"))
+                using (var act = up.GetStatic<AndroidJavaObject>("currentActivity"))
+                using (var dir = act == null ? null : act.Call<AndroidJavaObject>("getFilesDir"))
+                    return dir == null ? null : dir.Call<string>("getAbsolutePath");
+            }
+            catch { return null; }
         }
 
         public void LoadManifest()
@@ -108,6 +152,9 @@ namespace TkfmPlayer
             if (man["avgbg"] is JArray ab)
                 foreach (var t in ab) avgbgNames.Add(t.ToString());
 
+            // 数据根是设备侧最难从现象反推的一项（黑屏到底是没数据、还是数据不全），
+            // 无论交互还是无头都先把它打到日志里。
+            Debug.Log($"[data] root={dataRoot} webPublic={webPublic} pages={(man["pages"] as JObject)?.Count ?? 0}");
             scriptExtras.Clear();
             string ap = Path.Combine(dataRoot, "avgdata.json");
             if (File.Exists(ap))
@@ -140,9 +187,68 @@ namespace TkfmPlayer
             }
         }
 
+        // 角色名表：text/charnames_<lang>.json（CharacterStr_<lang> 的原版导出）。
+        void LoadCharNames()
+        {
+            charNames.Clear();
+            string p = Path.Combine(webPublic, "text", "charnames_" + Lang + ".json");
+            if (!File.Exists(p)) return;
+            try
+            {
+                var jo = JObject.Parse(File.ReadAllText(p));
+                foreach (var kv in jo)
+                {
+                    int id;
+                    if (int.TryParse(kv.Key, out id) && kv.Value != null)
+                    {
+                        var s = kv.Value.ToString();
+                        if (s.Length > 0) charNames[id] = s;
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[data] charnames 读取失败: " + e.Message);
+            }
+        }
+
+        /* GData.GetCharName 的等价物。剧本 actorAy 用的是 50000 号段（如 50009=艾可），
+         * 图鉴/角色卡用 10000 号段（10009=魔管家　艾可），两边都要能查到 ——
+         * 与 work/tools/build_gallery.py 的 `for q in (cid, cid - 40000)` 同一口径。
+         * 查不到（真值也没有该角色行）返回空串，走真值"不写名字"的旁白分支。 */
+        public string GetCharName(int charID)
+        {
+            string n;
+            if (charNames.TryGetValue(charID, out n)) return n;
+            if (charID >= 50000 && charNames.TryGetValue(charID - 40000, out n)) return n;
+            if (charID < 10000 && charNames.TryGetValue(charID + 40000, out n)) return n;
+            return "";
+        }
+
         // 剧本的 particleAy / actorAy（无条目 = 真值空表）
         public ScriptExtra GetScriptExtra(string sid) =>
             scriptExtras.TryGetValue($"savg{sid}", out var se) ? se : null;
+
+        // scripts/savg*.json 的全量剧本号，升序（抽检时 N 顺序翻、B 随机跳）。
+        // manifest.page_scripts 只有图鉴关联的 419 个，覆盖不到全量 2262。
+        List<string> allScriptIds;
+        public List<string> AllScriptIds()
+        {
+            if (allScriptIds != null) return allScriptIds;
+            allScriptIds = new List<string>();
+            var dir = Path.Combine(webPublic, "scripts");
+            if (Directory.Exists(dir))
+                foreach (var f in Directory.GetFiles(dir, "savg*.json"))
+                {
+                    var id = Path.GetFileNameWithoutExtension(f).Substring(4);
+                    if (int.TryParse(id, out _)) allScriptIds.Add(id);
+                }
+            allScriptIds.Sort((a, b) => int.Parse(a).CompareTo(int.Parse(b)));
+            if (allScriptIds.Count == 0)
+                foreach (var kv in pageScripts)
+                    if (!allScriptIds.Contains(kv.Value)) allScriptIds.Add(kv.Value);
+            return allScriptIds;
+        }
 
         public void LoadText(string lang)
         {
@@ -152,6 +258,7 @@ namespace TkfmPlayer
             var map = new Dictionary<string, string>();
             foreach (var kv in d) map[kv.Key] = kv.Value?.ToString() ?? "";
             textData = map;
+            LoadCharNames();   // 名字表按语言走，切语言时要跟着换
         }
 
         // manifest.audio 的键是"相对 audio/ 的路径"，查表用 basename 去扩展名（同 web 的 audioKeyOf）
@@ -228,6 +335,15 @@ namespace TkfmPlayer
             var dir = Path.Combine(dataRoot, "bundles");
             if (!Directory.Exists(dir)) return new string[0];
             return Directory.GetFiles(dir, "cb*.bundle").Select(Path.GetFileName).OrderBy(n => n).ToArray();
+        }
+
+        // 单个 cb 编号 -> 文件名（同号多哈希取第一个；不命中 = 本地没有这个角色数据）
+        public string ActorBundleFileFor(int cbNum)
+        {
+            var dir = Path.Combine(dataRoot, "bundles");
+            if (!Directory.Exists(dir)) return null;
+            var files = Directory.GetFiles(dir, $"cb{cbNum:D5}_assets_all_*.bundle");
+            return files.Length > 0 ? Path.GetFileName(files[0]) : null;
         }
 
         public float AudioDurationOf(string name) => audioDuration.TryGetValue(name, out var d) ? d : 0f;
