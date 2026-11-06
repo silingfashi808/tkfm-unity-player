@@ -79,9 +79,12 @@ public static class CgFfCameraAudit
                   $"条数 正常={nRows.Count} 快进={fRows.Count}");
             Check($"savg{sid}-end-tween-idle", !nEnd.tween && !fEnd.tween,
                   $"正常={nEnd.tween} 快进={fEnd.tween}");
-            // 快进压的是"真实时间"，不是模拟时间轴：逐指令的 sim 间隔只允许差一个 FF 帧步长
-            Check($"savg{sid}-sim-timeline-kept", SimDrift(nRows, fRows) <= 1000f / 30f * CgRunner.FfTimeScale,
-                  $"平均逐指令 sim 时差={SimDrift(nRows, fRows):F1}ms 总模拟 {nEnd.simMs / 1000:F1}s → {fEnd.simMs / 1000:F1}s");
+            // 快进 = 时钟倍率 10×（真实时间）+ 推进门再压到 1/3（模拟时间）。
+            // 门压缩会缩短整条模拟时间轴，但必须给镜头补间留出到位时间 ——
+            // 由上面 cam-miss 与 end-tween-idle 两条守着，这里只断言"确实变短了"。
+            Check($"savg{sid}-ff-gate-compressed", fEnd.simMs < nEnd.simMs * 0.85f,
+                  $"总模拟 {nEnd.simMs / 1000:F1}s → {fEnd.simMs / 1000:F1}s"
+                  + $"（平均逐指令 sim 时差 {SimDrift(nRows, fRows):F0}ms）");
             Check($"savg{sid}-auto-restored", ff.autoDuringFf && ff.autoAfterExit == ff.autoBeforeFf,
                   $"进入前 auto={ff.autoBeforeFf} 快进中={ff.autoDuringFf} 退出后={ff.autoAfterExit}");
         }

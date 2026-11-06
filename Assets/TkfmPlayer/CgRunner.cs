@@ -254,6 +254,14 @@ namespace TkfmPlayer
 
         TaskCompletionSource<bool> advanceTcs;
 
+        /* 快进时"文字显示完 → 下一句"的等待再单独压到 1/3。
+         * 真值的 timeScale=10 是统一倍率（镜头/特效/等待一起快），但实测这个节奏
+         * 仍然偏慢 —— 慢的部分几乎全部来自推进门本身（max(1400, 语音时长+300)）。
+         * 所以只缩这道门，不动时钟倍率：镜头补间、op15 等待、op12 过场仍按 10× 走，
+         * 不会重新把镜头甩下（CgFfCameraAudit 的 miss 断言守着这一点）。 */
+        const double FfAdvanceDivisor = 3.0;
+        static double FfAdvanceMs(double ms) => Math.Max(1.0, ms / FfAdvanceDivisor);
+
         Task WaitForAdvance(double autoMs)
         {
             var tcs = new TaskCompletionSource<bool>();
@@ -268,6 +276,7 @@ namespace TkfmPlayer
                 tcs.TrySetResult(true);
                 return tcs.Task;
             }
+            if (fastForward) autoMs = FfAdvanceMs(autoMs);
             if (autoMode && autoMs > 0 && !Modal) autoTimerAt = CgCameraFx.ClockMs + autoMs;
             return tcs.Task;
         }
@@ -318,7 +327,7 @@ namespace TkfmPlayer
             autoMode = on;
             if (Dialog != null) Dialog.SetAuto(autoMode);
             if (autoMode && awaitingAdvance && autoTimerAt < 0 && !Modal)
-                autoTimerAt = CgCameraFx.ClockMs + 1500;
+                autoTimerAt = CgCameraFx.ClockMs + (fastForward ? FfAdvanceMs(1500) : 1500);
             if (!autoMode) autoTimerAt = -1;
             LogFn($"[auto] {(autoMode ? "on" : "off")}");
         }
@@ -336,7 +345,8 @@ namespace TkfmPlayer
                 SetFastForward(false);
                 autoTimerAt = -1;
             }
-            else if (autoMode && awaitingAdvance) autoTimerAt = CgCameraFx.ClockMs + 1000;
+            else if (autoMode && awaitingAdvance)
+                autoTimerAt = CgCameraFx.ClockMs + (fastForward ? FfAdvanceMs(1000) : 1000);
         }
 
         public void SetSpeedK(float k)
