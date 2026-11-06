@@ -31,6 +31,12 @@ namespace TkfmPlayer
          * 所以游戏里同一时刻只有一段句语音，不会叠。 */
         AudioSource voiceSource;
         AudioSource voice3DSource;
+        /* 每槽递增请求号（gen 的槽级版）：LoadClip 落地时槽号已前进 = 这句在真值里
+         * 已被后续 StopVoiceBox（下一句 DoTalk / op16 / StopEverything）掐掉，直接丢弃。
+         * 不能在回调里掐槽 occupant —— 旧句未缓存（异步下载）而新句缓存命中（同步起播）时，
+         * 旧句的完成回调会把新句杀掉、让旧句盖在新句台词上（本地 file:// 完成顺序不保证）。 */
+        int voiceReq2D;
+        int voiceReq3D;
         public int VoiceStartCount { get; private set; }
         public int VoiceStopCount { get; private set; }
 
@@ -147,15 +153,15 @@ namespace TkfmPlayer
                 return dur;
             }
             int g = gen;
+            int req = ++voiceReq2D;
             host.StartCoroutine(LoadClip(rel, clip =>
             {
-                if (clip == null || g != gen) return;
-                StopSlot(ref voiceSource);                  // 单槽：先掐上一条句语音
+                if (clip == null || g != gen || req != voiceReq2D) return;   // 过期请求：丢弃，不去掐槽
+                StopSlot(ref voiceSource);                  // 现请求仍先掐槽（回想重播不经过 StopVoiceBox）
                 voiceSource = NewSource(1f, false, Track.Voice);
                 voiceSource.clip = clip;
                 voiceSource.Play();
                 VoiceStartCount++;
-                if (dur <= 0f) dur = clip.length;
             }));
             return dur;
         }
@@ -170,22 +176,26 @@ namespace TkfmPlayer
             LogFn($"[voice3d] {rel}");
             if (!Enabled || SpeedMode) return dur;
             int g = gen;
+            int req = ++voiceReq3D;
             host.StartCoroutine(LoadClip(rel, clip =>
             {
-                if (clip == null || g != gen) return;
+                if (clip == null || g != gen || req != voiceReq3D) return;
                 StopSlot(ref voice3DSource);
                 voice3DSource = NewSource(1f, false, Track.Voice);
                 voice3DSource.clip = clip;
                 voice3DSource.Play();
                 VoiceStartCount++;
-                if (dur <= 0f) dur = clip.length;
             }));
             return dur;
         }
 
-        /// <summary>UI_Avg.StopVoiceBox @0x216d2c0：停掉句语音 + 3D 人声（两个槽都停）。</summary>
+        /// <summary>UI_Avg.StopVoiceBox @0x216d2c0：停掉句语音 + 3D 人声（两个槽都停）。
+        /// 槽号一并前进 —— 加载中的那条还没起槽，靠请求号过期丢弃（真值 StopVoiceBox 是同步的，
+        /// 播放器的异步窗口必须在这里收口）。</summary>
         public void StopVoiceBox()
         {
+            voiceReq2D++;
+            voiceReq3D++;
             bool any = voiceSource != null || voice3DSource != null;
             StopSlot(ref voiceSource);
             StopSlot(ref voice3DSource);

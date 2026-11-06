@@ -754,19 +754,20 @@ namespace TkfmPlayer
             return charID > 0 ? data.GetCharName(charID) : "";
         }
 
-        /* op1 语音分支（DoTalk @0x21652a4 起，w20 = args[3] = soundID）：
+        /* op1 语音分支（DoTalk @0x21652a4 起，w20 = args[3] = soundID；docs §9.2）：
          *   == 1        句语音；CG 模式且当前 CG 已在 mCgDic → 3D 人声（Play3DVoice(textID, actorIdx)），
          *                否则 2D（PlayVoice(textID)）
-         *   >= 100001   3D 人声（Play3DVoice(soundID, actorIdx)），且只在 CG 模式下
+         *   >= 100001   3D 人声（Play3DVoice(soundID, actorIdx)），门只查 CG 模式（mIsCgMode）——
+         *                §9.2 表「只在 CG 模式出声」，与 == 1 不同、不要求 CG 已创建
          *   其它        不出声（全量 145931 条里 0 有 115818 条、1 有 27134 条、
          *                2..100000 只有 10 条、>=100001 有 2969 条）
          * 两条出声分支都先 StopVoiceBox @0x216d2c0 —— 同一时刻只留一段人声。 */
         public const int VoiceNone = 0, Voice2D = 1, Voice3D = 2;
 
-        public static int VoiceKindOf(int soundID, bool cgInDict)
+        public static int VoiceKindOf(int soundID, bool cgMode, bool cgInDict)
         {
-            if (soundID == 1) return cgInDict ? Voice3D : Voice2D;
-            if (soundID >= 100001) return cgInDict ? Voice3D : VoiceNone;
+            if (soundID == 1) return cgMode && cgInDict ? Voice3D : Voice2D;
+            if (soundID >= 100001) return cgMode ? Voice3D : VoiceNone;
             return VoiceNone;
         }
 
@@ -785,14 +786,16 @@ namespace TkfmPlayer
             SetSpeaker(speaker);
             var t = TypeText(Dialog.BodyText, text, Headless ? 0 : TextTypeMs);
 
-            // 语音分支按真值走（DoTalk @0x21652a4 起）：
+            // 语音分支按真值走（DoTalk @0x21652a4 起，docs §9.2）：
             //   soundID == 1       → 先 StopVoiceBox，CG 模式且 CG 已装载 → 3D 人声（se<textID>），否则 2D 句语音
-            //   soundID >= 100001  → 先 StopVoiceBox，且只在 CG 模式下走 3D 人声（se<soundID>）
+            //   soundID >= 100001  → 先 StopVoiceBox，只在 CG 模式下走 3D 人声（se<soundID>；不要求 CG 已创建）
             //   其它               → 不出声（旧实现把 args[3] 当"非 0 即有语音"，多声了 2..100000 这一段）
             int soundID = (int)Arg(args, 3, 0);
             float voiceDur = 0;
             string voiceName = null;
-            int voiceKind = VoiceKindOf(soundID, cgModeOpen && nowCgId != 0 && cgCreated.Contains(nowCgId));
+            int voiceKind = VoiceKindOf(soundID,
+                cgModeOpen,                                                 // mIsCgMode：>=100001 只查这个
+                cgModeOpen && nowCgId != 0 && cgCreated.Contains(nowCgId)); // ==1 的 3D 还要求 CG 已创建
             if (voiceKind != VoiceNone)
             {
                 audio.StopVoiceBox();                 // 真值两条出声分支都先掐掉上一条人声

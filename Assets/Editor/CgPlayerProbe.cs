@@ -936,18 +936,19 @@ public static class CgPlayerProbe
         // ---------------- op1 语音路由与快进静音
         // 真值 DoTalk @0x21652a4 / PlayVoice @0x216d654 / StopVoiceBox @0x216d2c0 / ShowCGPic @0x216e474
         Check("op1 soundID=0 不出声（全量 115818 条）",
-              CgRunner.VoiceKindOf(0, false) == CgRunner.VoiceNone && CgRunner.VoiceKindOf(0, true) == CgRunner.VoiceNone,
-              $"{CgRunner.VoiceKindOf(0, false)}/{CgRunner.VoiceKindOf(0, true)}");
+              CgRunner.VoiceKindOf(0, false, false) == CgRunner.VoiceNone && CgRunner.VoiceKindOf(0, true, true) == CgRunner.VoiceNone,
+              $"{CgRunner.VoiceKindOf(0, false, false)}/{CgRunner.VoiceKindOf(0, true, true)}");
         Check("op1 soundID=2..100000 也不出声（旧实现会误播，全量仅 10 条）",
-              CgRunner.VoiceKindOf(2, true) == CgRunner.VoiceNone && CgRunner.VoiceKindOf(100000, true) == CgRunner.VoiceNone,
-              $"2→{CgRunner.VoiceKindOf(2, true)} 100000→{CgRunner.VoiceKindOf(100000, true)}");
+              CgRunner.VoiceKindOf(2, true, true) == CgRunner.VoiceNone && CgRunner.VoiceKindOf(100000, true, true) == CgRunner.VoiceNone,
+              $"2→{CgRunner.VoiceKindOf(2, true, true)} 100000→{CgRunner.VoiceKindOf(100000, true, true)}");
         Check("op1 soundID=1 非 CG 模式 → 2D 句语音（27134 条）",
-              CgRunner.VoiceKindOf(1, false) == CgRunner.Voice2D, $"kind={CgRunner.VoiceKindOf(1, false)}");
-        Check("op1 soundID=1 且 CG 在字典 → 3D 人声（Play3DVoice(textID, actorIdx)）",
-              CgRunner.VoiceKindOf(1, true) == CgRunner.Voice3D, $"kind={CgRunner.VoiceKindOf(1, true)}");
-        Check("op1 soundID>=100001：只在 CG 模式出声、走 3D 槽（2969 条）",
-              CgRunner.VoiceKindOf(100001, true) == CgRunner.Voice3D && CgRunner.VoiceKindOf(100001, false) == CgRunner.VoiceNone,
-              $"true→{CgRunner.VoiceKindOf(100001, true)} false→{CgRunner.VoiceKindOf(100001, false)}");
+              CgRunner.VoiceKindOf(1, false, true) == CgRunner.Voice2D, $"kind={CgRunner.VoiceKindOf(1, false, true)}");
+        Check("op1 soundID=1 CG 模式且 CG 已创建 → 3D 人声、未创建 → 2D（Play3DVoice(textID, actorIdx)）",
+              CgRunner.VoiceKindOf(1, true, true) == CgRunner.Voice3D && CgRunner.VoiceKindOf(1, true, false) == CgRunner.Voice2D,
+              $"created→{CgRunner.VoiceKindOf(1, true, true)} not→{CgRunner.VoiceKindOf(1, true, false)}");
+        Check("op1 soundID>=100001：门只查 CG 模式（不要求 CG 已创建）、走 3D 槽（2969 条）",
+              CgRunner.VoiceKindOf(100001, true, false) == CgRunner.Voice3D && CgRunner.VoiceKindOf(100001, false, true) == CgRunner.VoiceNone,
+              $"mode→{CgRunner.VoiceKindOf(100001, true, false)} nomode→{CgRunner.VoiceKindOf(100001, false, true)}");
 
         // 快进期间一律不出声（真值 PlayVoice 在 mGoSpeedMode=true 时直接 return），
         // 但仍返回 manifest 时长 —— 推进门的节奏不能跟着变。
