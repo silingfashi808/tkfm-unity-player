@@ -24,6 +24,19 @@ namespace TkfmPlayer
         double bgmFadeT0;
         public const float BgmVol = 0.5f;
 
+        /* ---- 人声单槽（真值 UI_Avg.mVoiceBox 字段 0x180 / m3DVoiceBox 字段 0x188）----
+         * DoTalk @0x21652b0 / 0x21652fc 在起播本句人声之前先调 StopVoiceBox @0x216d2c0
+         * （里面：mVoiceBox != null && isPlaying → SoundBox.StopSound，字段置空，
+         *   再对 m3DVoiceBox 做同样的事），ShowCGPic @0x216e474（op16）也调一次。
+         * 所以游戏里同一时刻只有一段句语音，不会叠。 */
+        AudioSource voiceSource;
+        AudioSource voice3DSource;
+        public int VoiceStartCount { get; private set; }
+        public int VoiceStopCount { get; private set; }
+
+        /// <summary>mGoSpeedMode：快进期间句语音一律不出声（真值 PlayVoice @0x216d654 直接 return）。</summary>
+        public bool SpeedMode;
+
         // ---- 分轨音量总线（游戏 UI_Avg.CanvasSetting 的 5 条轨）----
         // master 乘在所有轨之上；muted 直接把增益归零（不用 AudioListener.pause，
         // 那个是图鉴的暂停语义）。所有 AudioSource 都登记在 live 里，改音量即时生效。
@@ -117,23 +130,79 @@ namespace TkfmPlayer
         public int Generation => gen;
 
         // ------------------------------------------------- op1 语音：返回时长（秒，0=没放）
+        // 真值 DoTalk 的三分支（w20 = args[3] = soundID）：
+        //   == 1        → StopVoiceBox() + （CG 模式且 CG 在字典里 ? Play3DVoice(textID, actorIdx) : PlayVoice(textID)）
+        //   >= 100001   → StopVoiceBox() + （CG 模式 ? Play3DVoice(soundID, actorIdx) : 不出声）
+        //   其它（0 / 2..100000）→ 既不停也不播
+        // 时长一律用 manifest 实测值（快进/无头都不出声，但推进门仍按这个节奏）。
         public float PlayVoice(string name)
         {
             string rel = data.ResolveAudio(name);
             if (rel == null) { LogFn($"[voice] 缺少 {name}"); return 0; }
+            float dur = data.AudioDurationOf(CgData.AudioKeyOf(rel));
             LogFn($"[voice] {rel}");
-            if (!Enabled) return data.AudioDurationOf(CgData.AudioKeyOf(rel));
-            float dur = 0;
+            if (!Enabled || SpeedMode)
+            {
+                if (SpeedMode) LogFn("[voice] 快进中不出声（真值 PlayVoice 的 mGoSpeedMode 早退）");
+                return dur;
+            }
             int g = gen;
             host.StartCoroutine(LoadClip(rel, clip =>
             {
                 if (clip == null || g != gen) return;
-                var src = NewSource(1f, false, Track.Voice);
-                src.clip = clip;
-                src.Play();
-                dur = clip.length;
+                StopSlot(ref voiceSource);                  // 单槽：先掐上一条句语音
+                voiceSource = NewSource(1f, false, Track.Voice);
+                voiceSource.clip = clip;
+                voiceSource.Play();
+                VoiceStartCount++;
+                if (dur <= 0f) dur = clip.length;
             }));
-            return dur;   // 异步加载下首帧拿不到时长 → headless/自动模式走 manifest 时长
+            return dur;
+        }
+
+        /// <summary>真值 Play3DVoice：CG 模式下的句语音走 3D 槽（m3DVoiceBox）。
+        /// 播放器不做空间化（没有角色位置的音频 rig），只保留"独立单槽 + 被 StopVoiceBox 掐掉"的语义。</summary>
+        public float PlayVoice3D(string name)
+        {
+            string rel = data.ResolveAudio(name);
+            if (rel == null) { LogFn($"[voice3d] 缺少 {name}"); return 0; }
+            float dur = data.AudioDurationOf(CgData.AudioKeyOf(rel));
+            LogFn($"[voice3d] {rel}");
+            if (!Enabled || SpeedMode) return dur;
+            int g = gen;
+            host.StartCoroutine(LoadClip(rel, clip =>
+            {
+                if (clip == null || g != gen) return;
+                StopSlot(ref voice3DSource);
+                voice3DSource = NewSource(1f, false, Track.Voice);
+                voice3DSource.clip = clip;
+                voice3DSource.Play();
+                VoiceStartCount++;
+                if (dur <= 0f) dur = clip.length;
+            }));
+            return dur;
+        }
+
+        /// <summary>UI_Avg.StopVoiceBox @0x216d2c0：停掉句语音 + 3D 人声（两个槽都停）。</summary>
+        public void StopVoiceBox()
+        {
+            bool any = voiceSource != null || voice3DSource != null;
+            StopSlot(ref voiceSource);
+            StopSlot(ref voice3DSource);
+            if (any)
+            {
+                VoiceStopCount++;
+                LogFn("[voice] StopVoiceBox");
+            }
+        }
+
+        void StopSlot(ref AudioSource slot)
+        {
+            if (slot == null) return;
+            slot.Stop();
+            Forget(slot);
+            UnityEngine.Object.Destroy(slot.gameObject);
+            slot = null;
         }
 
         // ------------------------------------------------- op11 / spine event 音效
@@ -302,6 +371,7 @@ namespace TkfmPlayer
             gen++;
             StopBgmNow();
             StopAllLoops();
+            StopVoiceBox();
             foreach (var r in new List<LiveSource>(live))
             {
                 if (r.src == null) continue;

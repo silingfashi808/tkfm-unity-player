@@ -311,6 +311,7 @@ namespace TkfmPlayer
             if (fastForward == on) return;
             fastForward = on;
             if (!Headless) Time.timeScale = on ? FfTimeScale : 1f;    // 真值就是改全局 timeScale
+            audio.SpeedMode = on;                                     // 真值 PlayVoice 的 mGoSpeedMode 早退
             if (on)
             {
                 autoModeBeforeFf = autoMode;
@@ -753,6 +754,22 @@ namespace TkfmPlayer
             return charID > 0 ? data.GetCharName(charID) : "";
         }
 
+        /* op1 语音分支（DoTalk @0x21652a4 起，w20 = args[3] = soundID）：
+         *   == 1        句语音；CG 模式且当前 CG 已在 mCgDic → 3D 人声（Play3DVoice(textID, actorIdx)），
+         *                否则 2D（PlayVoice(textID)）
+         *   >= 100001   3D 人声（Play3DVoice(soundID, actorIdx)），且只在 CG 模式下
+         *   其它        不出声（全量 145931 条里 0 有 115818 条、1 有 27134 条、
+         *                2..100000 只有 10 条、>=100001 有 2969 条）
+         * 两条出声分支都先 StopVoiceBox @0x216d2c0 —— 同一时刻只留一段人声。 */
+        public const int VoiceNone = 0, Voice2D = 1, Voice3D = 2;
+
+        public static int VoiceKindOf(int soundID, bool cgInDict)
+        {
+            if (soundID == 1) return cgInDict ? Voice3D : Voice2D;
+            if (soundID >= 100001) return cgInDict ? Voice3D : VoiceNone;
+            return VoiceNone;
+        }
+
         async Task HandleLine(int[] args, int token)
         {
             string textId = args.Length > 2 ? args[2].ToString() : "0";
@@ -768,15 +785,20 @@ namespace TkfmPlayer
             SetSpeaker(speaker);
             var t = TypeText(Dialog.BodyText, text, Headless ? 0 : TextTypeMs);
 
-            // args[3] = 语音标志（全量 116551 条为 0、27134 条为 1）；少数为 7 位 id
-            bool voiced = args.Length > 3 ? args[3] != 0 : true;
+            // 语音分支按真值走（DoTalk @0x21652a4 起）：
+            //   soundID == 1       → 先 StopVoiceBox，CG 模式且 CG 已装载 → 3D 人声（se<textID>），否则 2D 句语音
+            //   soundID >= 100001  → 先 StopVoiceBox，且只在 CG 模式下走 3D 人声（se<soundID>）
+            //   其它               → 不出声（旧实现把 args[3] 当"非 0 即有语音"，多声了 2..100000 这一段）
+            int soundID = (int)Arg(args, 3, 0);
             float voiceDur = 0;
             string voiceName = null;
-            if (voiced)
+            int voiceKind = VoiceKindOf(soundID, cgModeOpen && nowCgId != 0 && cgCreated.Contains(nowCgId));
+            if (voiceKind != VoiceNone)
             {
-                if (data.ResolveAudio($"se{textId}") != null) voiceName = $"se{textId}";
-                else if (args.Length > 3 && args[3] > 1 && data.ResolveAudio($"se{args[3]}") != null) voiceName = $"se{args[3]}";
-                if (voiceName != null) voiceDur = audio.PlayVoice(voiceName);
+                audio.StopVoiceBox();                 // 真值两条出声分支都先掐掉上一条人声
+                voiceName = voiceKind == Voice3D && soundID >= 100001 ? $"se{soundID}" : $"se{textId}";
+                if (data.ResolveAudio(voiceName) == null) voiceName = null;
+                else voiceDur = voiceKind == Voice2D ? audio.PlayVoice(voiceName) : audio.PlayVoice3D(voiceName);
             }
             // 已播放剧本（CanvasLog）：一句一条，带说话人与可重播的语音
             Dialog.AddLog(speaker, text, voiceName);
@@ -836,6 +858,8 @@ namespace TkfmPlayer
              * 旧实现用分支前的旧 cgModeOpen 判定：首载 CG 时错跳 HideAllActor（验收反馈
              * 'cg10282 角色 spine 全程不消失'的根因），同 id 隐藏分支又错跑。 */
             int id = args.Length > 0 ? args[0] : 0;
+            // 真值 ShowCGPic 入口第一件事就是 StopVoiceBox @0x216e474（换 CG 时掐掉正在放的人声）
+            audio.StopVoiceBox();
             if (id == 0)
             {
                 // 真值：隐藏当前 CG → OpenCGMode(false) → mNowCgPicID=0；

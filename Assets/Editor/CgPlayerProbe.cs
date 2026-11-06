@@ -933,6 +933,34 @@ public static class CgPlayerProbe
                 $"AvgBgLoaded={s2.Stage.AvgBgLoaded}");
         }
 
+        // ---------------- op1 语音路由与快进静音
+        // 真值 DoTalk @0x21652a4 / PlayVoice @0x216d654 / StopVoiceBox @0x216d2c0 / ShowCGPic @0x216e474
+        Check("op1 soundID=0 不出声（全量 115818 条）",
+              CgRunner.VoiceKindOf(0, false) == CgRunner.VoiceNone && CgRunner.VoiceKindOf(0, true) == CgRunner.VoiceNone,
+              $"{CgRunner.VoiceKindOf(0, false)}/{CgRunner.VoiceKindOf(0, true)}");
+        Check("op1 soundID=2..100000 也不出声（旧实现会误播，全量仅 10 条）",
+              CgRunner.VoiceKindOf(2, true) == CgRunner.VoiceNone && CgRunner.VoiceKindOf(100000, true) == CgRunner.VoiceNone,
+              $"2→{CgRunner.VoiceKindOf(2, true)} 100000→{CgRunner.VoiceKindOf(100000, true)}");
+        Check("op1 soundID=1 非 CG 模式 → 2D 句语音（27134 条）",
+              CgRunner.VoiceKindOf(1, false) == CgRunner.Voice2D, $"kind={CgRunner.VoiceKindOf(1, false)}");
+        Check("op1 soundID=1 且 CG 在字典 → 3D 人声（Play3DVoice(textID, actorIdx)）",
+              CgRunner.VoiceKindOf(1, true) == CgRunner.Voice3D, $"kind={CgRunner.VoiceKindOf(1, true)}");
+        Check("op1 soundID>=100001：只在 CG 模式出声、走 3D 槽（2969 条）",
+              CgRunner.VoiceKindOf(100001, true) == CgRunner.Voice3D && CgRunner.VoiceKindOf(100001, false) == CgRunner.VoiceNone,
+              $"true→{CgRunner.VoiceKindOf(100001, true)} false→{CgRunner.VoiceKindOf(100001, false)}");
+
+        // 快进期间一律不出声（真值 PlayVoice 在 mGoSpeedMode=true 时直接 return），
+        // 但仍返回 manifest 时长 —— 推进门的节奏不能跟着变。
+        var vAudio = new CgAudioSys(s.Data, null) { Enabled = true, SpeedMode = true, LogFn = _ => { } };
+        float vd = vAudio.PlayVoice("se100166");
+        Check("快进中 PlayVoice 不建音源（SpeedMode 早退）",
+              vAudio.VoiceStartCount == 0 && vAudio.LiveCount == 0,
+              $"start={vAudio.VoiceStartCount} live={vAudio.LiveCount}");
+        Check("快进中仍返回语音时长", vd > 0f, $"dur={vd:F2}s");
+        vAudio.SpeedMode = false;
+        vAudio.StopVoiceBox();
+        Check("StopVoiceBox 空槽时不计数", vAudio.VoiceStopCount == 0, $"stop={vAudio.VoiceStopCount}");
+
         // ---------------- 汇总
         Debug.Log($"[PROBE-SUMMARY] pass={Pass.Count} fail={Fail.Count}");
         if (Fail.Count > 0) Debug.Log("[PROBE-FAILS] " + string.Join(" | ", Fail));

@@ -32,12 +32,12 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 
 | 文件 | 职责 | 改动高风险点 |
 |---|---|---|
-| `CgRunner.cs` | execute() 主循环 + 全部 op 分派 + 打字机/推进/自动/快进 + **StartScript 开场应用（D21：PlayMusic(initBgm) + initBg≠0 时 SetAvgBg）** + **说话人 `ResolveSpeaker` / 已播放台词 / `AbortScript` 跳过卸载 / `Modal` 模态冻结** | op 语义必须与 web 播放器 `work/player/src/main.js` 逐行对应；阻塞/非阻塞规则在注释里有机器码出处；开场时序出处 d__321.MoveNext @0x21afadc–0x21afc14；说话人分支出处 DoTalk @0x2164f5c（docs §9.1）；**快进 = `Time.timeScale=10` + 强制 auto（真值 set_GoSpeedMode @0x21622EC），不是压 sleep**——旧口径只压缩等待、相机补间照旧 1× 走，实测快进下 83%~93% 镜头指令到不了目标值（docs §10.1 D29）；快进时推进门 `max(1400, 语音+300)` 再单独 ÷3（`FfAdvanceDivisor`，只缩门不动时钟，整段模拟 305.4→183.7s）；**对白 UI 走 `EnsureDialog` 懒建**——`Headless` 是调用方在构造之后用对象初始化器置的，构造期建 UI 会把原版贴图/画布拖进批跑 |
+| `CgRunner.cs` | execute() 主循环 + 全部 op 分派 + 打字机/推进/自动/快进 + **StartScript 开场应用（D21：PlayMusic(initBgm) + initBg≠0 时 SetAvgBg）** + **说话人 `ResolveSpeaker` / 已播放台词 / `AbortScript` 跳过卸载 / `Modal` 模态冻结 / `VoiceKindOf` 人声路由** | op 语义必须与 web 播放器 `work/player/src/main.js` 逐行对应；阻塞/非阻塞规则在注释里有机器码出处；开场时序出处 d__321.MoveNext @0x21afadc–0x21afc14；说话人分支出处 DoTalk @0x2164f5c（docs §9.1）；**人声只认 `soundID` ∈ {1, ≥100001}，且 `≥100001` 与 CG 内的 `1` 走 3D 槽**（`VoiceKindOf`，docs §9.2；语料 0:115818 / 1:27134 / 2..100000:10 不出声 / ≥100001:2969），起播句语音与 op16 切 CG 前都要 `audio.StopVoiceBox()`（真值 `DoTalk @0x21652b0`/`@0x21652fc`、`ShowCGPic @0x216e474`）；**快进 = `Time.timeScale=10` + 强制 auto（真值 set_GoSpeedMode @0x21622EC），不是压 sleep**——旧口径只压缩等待、相机补间照旧 1× 走，实测快进下 83%~93% 镜头指令到不了目标值（docs §10.1 D29）；快进时推进门 `max(1400, 语音+300)` 再单独 ÷3（`FfAdvanceDivisor`，只缩门不动时钟，整段模拟 305.4→183.7s）；**对白 UI 走 `EnsureDialog` 懒建**——`Headless` 是调用方在构造之后用对象初始化器置的，构造期建 UI 会把原版贴图/画布拖进批跑 |
 | `CgCameraFx.cs` | 相机 rig + 四条独立补间 + 32 种 Ease + mode5 运动视差 + 震动 | op26/20/21/22/27/28 的 mode 边界（0..5 / 0..4）；**越界 = 冻结该通道**（Kill 在 cmp 之前，docs §10.1 D15） |
 | `CgPage.cs` | 单页：prefab 实例化、Slot_nn 编号表+装载期硬关、op23/24/25/64/65 | **`FixAllMaterialsInPlace()` 是就地替换**——不要改回"克隆赋回 renderer"（会被 mesh 重建覆盖成品红） |
 | `CgStage.cs` | 三相机分层、背景/遮罩精灵、bundle 加载（剥前缀）、抓帧 | op33 遮罩要 `FitMask()` 铺满；`Background`/`Censors` 节点禁用逻辑 |
 | `CgEffects.cs` | op12 全 mode、op33 补间、op61 弹幕 | 2/3→13/15 归一化；Out 组阻塞、In 组不阻塞 |
-| `CgAudioSys.cs` | op10 BGM / op1 语音 / op11/29/30/31 + **`StopEverything()`（换剧本/跳过：BGM+循环轨+单发全停，并递增 `gen` 作废在途的异步加载）** | headless 只记账（Enabled=false）；语音时长用 manifest 实测值；**任何"协程加载完再起播"的回调都必须带 `g != gen` 守卫**，否则跳过剧本后还能听见刚跳掉那句的语音 |
+| `CgAudioSys.cs` | op10 BGM / op1 语音 / op11/29/30/31 + **人声两个单槽 `voiceSource`/`voice3DSource`（真值 `mVoiceBox 0x180` / `m3DVoiceBox 0x188`）+ `StopVoiceBox()` + 快进静音 `SpeedMode`** + **`StopEverything()`（换剧本/跳过：BGM+循环轨+单发+人声全停，并递增 `gen` 作废在途的异步加载）** | headless 只记账（Enabled=false）；语音时长用 manifest 实测值；**任何"协程加载完再起播"的回调都必须带 `g != gen` 守卫**，否则跳过剧本后还能听见刚跳掉那句的语音；**同时只允许一段人声**：`PlayVoice`/`PlayVoice3D` 起播前先掐自己槽里的上一条（真值 `DoTalk @0x21652b0`/`@0x21652fc` 先调 `StopVoiceBox @0x216d2c0`，docs §9.2）——旧实现每句新建音源不管旧的，正常播放会叠音，那条结论是错的；**快进不出声**：`SpeedMode` 下直接返回时长不建音源（真值 `PlayVoice @0x216d654` 的 `mGoSpeedMode` 早退），语音时长仍要返回，否则推进门会塌 |
 | `CgData.cs` | manifest/剧本/文本/音频索引 + **`charnames_<lang>.json` 角色名表（`GetCharName`，50000/10000 双号段互查）** | 剧本 JSON 是 `[i, op, [args...]]`；数据目录定位顺序 env → 文件 → 默认路径；名字表随 `LoadText(lang)` 换语言重载 |
 | `CgEase.cs` | DOTween Ease 0..31 + 循环类型 | 数值照官方实现，别"优化" |
 | `CgParticles.cs` | op51-55/62 粒子：TParticle 等价、三挂载点、组播 Random/Loop/PingPong、EffectItem 自动停止 | 无头必须 ManualSim（Simulate 会把系统置 paused，守卫用自维护 playing）；PC shader 兜底 Legacy Shaders/Particles/Additive |
@@ -170,7 +170,7 @@ python work/player/tools/compare_unity_baseline.py   # 30 项全 PASS 为干净
 
 | 项 | 基线 |
 |---|---|
-| CgPlayerProbe | **164/164 PASS**（D1–D22 基线 + 2026-11-05 CameraEff 修正新增的 D24–D28 断言：色带几何/时长钳制/op12 回调链/op33 解色） |
+| CgPlayerProbe | **172/172 PASS**（D1–D22 基线 + 2026-11-05 CameraEff 修正新增的 D24–D28 断言：色带几何/时长钳制/op12 回调链/op33 解色 + 2026-11-06 语音 8 项：`soundID` 路由表（0 不出声 / `2..100000` 不出声 / 1 → 2D 句语音、CG 内则 3D / ≥100001 仅 CG 模式且走 3D）、快进中 `SpeedMode` 早退不建音源、早退仍返回语音时长、空槽 `StopVoiceBox` 不计数） |
 | CgFfCameraAudit | **64/64 PASS**（8 剧本 × 8 项，2026-11-06：快进独有镜头 miss=0、结束时"还在动"的子系统集合与正常完全一致（10282 两边都剩 1 条相机补间 —— 剧本最后一条运镜比剩余脚本长，属真值行为）、opCounts/指令序列/页面·动画·皮肤·op25 硬关·endKind 全同、最后一句正文不截断（13/10/28/14/23/45/23/54 字）、整段模拟 305.4→183.7s 等、auto 进出还原） |
 | CgDialogSmoke | **43/43 PASS**（2026-11-06：原版素材与字体、1242 版式（正文 1050 设计宽 / 20 字一行 24 字两行 / 名字 54 号 #E5A9D3）、说话人（savg10091 actorIdx 10 → 艾可）、▶ 自动态 = 同一张 `UIbtn_002` 三角换色（白 1.0 ⇄ `CLR_HALF_WHITE` 0.5，不换图）、≡ 面板（模态冻结推进/语音按钮/遮罩 0.784）、SKIP（页面+角色+粒子释放、音频代号递增、对白隐藏、cmds 清零）；产物 `out/dialog_smoke/dialog_box.png`、`log_panel.png`） |
 | 8 剧本无头批跑（10091/10282/11302/11761/12021/12071/11961/11912，`--scripts`） | 全部到结尾、0 错误、pc == cmds，`check_script_unity.py` spec 断言 **55/55** |
