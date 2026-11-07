@@ -64,6 +64,11 @@ public static class CgGalleryShot
             canvas.renderMode = RenderMode.ScreenSpaceCamera;
             canvas.worldCamera = cam;
             canvas.scaleFactor = 1f;
+            // 画布在设计期是 batchmode 游戏视图宽（2133），网格按它算过 cellW=900；
+            // 钉成 720 后必须强制重建（edit-mode 下 CgGallery.Update 不跑，宽度 watcher 失效）
+            Canvas.ForceUpdateCanvases();
+            gallery.ApplyFilter(0, 0, 0, gallery.Query ?? "");
+            Canvas.ForceUpdateCanvases();
             cam.Render();
 
             RenderTexture.active = rt;

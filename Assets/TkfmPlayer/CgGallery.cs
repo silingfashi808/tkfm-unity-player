@@ -283,8 +283,8 @@ namespace TkfmPlayer
             gridContent.anchorMin = new Vector2(0, 1); gridContent.anchorMax = new Vector2(1, 1);
             gridContent.pivot = new Vector2(0.5f, 1); gridContent.sizeDelta = new Vector2(0, 0); gridContent.anchoredPosition = Vector2.zero;
             grid = gridContent.gameObject.GetComponent<GridLayoutGroup>();
-            grid.cellSize = new Vector2(672, 242); grid.spacing = new Vector2(0, 14);
-            grid.padding = new RectOffset(16, 16, 12, 20);
+            grid.cellSize = new Vector2(672, 242); grid.spacing = new Vector2(0, 6);
+            grid.padding = new RectOffset(16, 16, 12, 12);
             grid.childAlignment = TextAnchor.UpperCenter;
             grid.constraint = GridLayoutGroup.Constraint.FixedColumnCount;
             grid.constraintCount = 1;
@@ -340,7 +340,8 @@ namespace TkfmPlayer
             stripContent.anchorMin = new Vector2(0, 0); stripContent.anchorMax = new Vector2(0, 1);
             stripContent.pivot = new Vector2(0, 0.5f); stripContent.sizeDelta = new Vector2(0, 0); stripContent.anchoredPosition = Vector2.zero;
             var shlg = stripContent.gameObject.GetComponent<HorizontalLayoutGroup>();
-            shlg.childAlignment = TextAnchor.MiddleLeft; shlg.spacing = 1;   // 游戏卡距 ≈ 卡宽（几乎无缝）
+            // 顶部对齐：MiddleLeft 会把卡垂直居中，卡底压住下方名字带（2026-11-07 修复）
+            shlg.childAlignment = TextAnchor.UpperLeft; shlg.spacing = 1;   // 游戏卡距 ≈ 卡宽（几乎无缝）
             shlg.padding = new RectOffset(20, 20, 8, 8);
             shlg.childControlWidth = false; shlg.childControlHeight = false;
             shlg.childForceExpandWidth = false; shlg.childForceExpandHeight = false;
@@ -706,7 +707,8 @@ namespace TkfmPlayer
             float mainW = mainRect.rect.width > 0 ? mainRect.rect.width : 720f;
             float cellW = Mathf.Min(900f, mainW - 32f);
             float imgH = cellW / 4f;
-            float cellH = imgH + 76f;
+            // 卡高 = 预览图 + 标题下半外露(18) + 底距(10)：标题一半压在预览图上、一半在外
+            float cellH = imgH + 28f;
             grid.cellSize = new Vector2(cellW, cellH);
             grid.constraintCount = 1;
 
@@ -759,21 +761,19 @@ namespace TkfmPlayer
                     else raw.color = new Color(0.13f, 0.12f, 0.15f);
                 }
 
-                float textLeft = cg.previewNative ? 12f : 106f;
-                var tt = NewText("Title", rt, font, 18, new Color(0.92f, 0.89f, 0.83f), TextAnchor.UpperLeft);
+                // 标题：右下角、字号 24、一半压住预览图一半露在外（对齐游戏回想列表样式），
+                // 黑描边保证图上可读；剧本编号/句数/共演说明已去除（2026-11-07 用户要求）
+                var tt = NewText("Title", rt, LoadGameFont(), 24, new Color(0.95f, 0.93f, 0.88f), TextAnchor.MiddleRight);
                 var trt = (RectTransform)tt.transform;
                 trt.anchorMin = new Vector2(0, 0); trt.anchorMax = new Vector2(1, 0);
-                trt.pivot = new Vector2(0.5f, 0); trt.sizeDelta = new Vector2(-textLeft - 12, 44); trt.anchoredPosition = new Vector2(0, 28);
+                trt.pivot = new Vector2(0.5f, 0.5f);
+                trt.sizeDelta = new Vector2(-26, 36);
+                trt.anchoredPosition = new Vector2(0, cg.previewNative ? cellH - 1f - imgH : 22f);
+                var toutline = tt.gameObject.AddComponent<Outline>();
+                toutline.effectColor = new Color(0, 0, 0, 0.85f);
+                toutline.effectDistance = new Vector2(1.5f, -1.5f);
                 tt.text = string.IsNullOrEmpty(cg.title) ? cg.page : cg.title;
                 tt.horizontalOverflow = HorizontalWrapMode.Wrap;
-
-                var mt = NewText("Meta", rt, font, 14, new Color(0.52f, 0.53f, 0.57f), TextAnchor.MiddleLeft);
-                var mrt = (RectTransform)mt.transform;
-                mrt.anchorMin = new Vector2(0, 0); mrt.anchorMax = new Vector2(1, 0);
-                mrt.pivot = new Vector2(0.5f, 0); mrt.sizeDelta = new Vector2(-textLeft - 12, 24); mrt.anchoredPosition = new Vector2(0, 2);
-                var others = cg.cast.Where(x => !string.IsNullOrEmpty(x) && x != c.shortName).Take(2).ToList();
-                string castTxt = others.Count > 0 ? " · 共演 " + string.Join("、", others) + (cg.cast.Count > others.Count + 1 ? "等" : "") : "";
-                mt.text = $"savg{cg.script} · {cg.lines} 句{castTxt}" + (cg.previewNative ? "" : " · 渲染预览");
 
                 string sid = cg.script;
                 btn.onClick.AddListener(() => Play(sid));
