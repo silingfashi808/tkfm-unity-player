@@ -109,6 +109,7 @@ namespace TkfmPlayer
         IEnumerator LoadClip(string rel, Action<AudioClip> done)
         {
             if (clipCache.TryGetValue(rel, out var cached) && cached != null) { done(cached); yield break; }
+            int g = gen;   // 跨批量清（ClearAudioCache）的在途装载：落地时代号已变 = 已被剧本边界作废，不再入缓存
             string path = data.AudioPath(rel);
             string uri = "file:///" + path.Replace('\\', '/').Replace(" ", "%20");
             using (var req = UnityWebRequestMultimedia.GetAudioClip(uri, TypeOf(rel)))
@@ -122,7 +123,7 @@ namespace TkfmPlayer
                 }
                 var clip = DownloadHandlerAudioClip.GetContent(req);
                 if (clip != null) clip.name = rel;
-                clipCache[rel] = clip;
+                if (g == gen && clip != null) clipCache[rel] = clip;   // null 不入缓存（= 永久 miss 反复重载）
                 done(clip);
             }
         }
@@ -372,9 +373,13 @@ namespace TkfmPlayer
             foreach (var k in new List<string>(loopSources.Keys)) StopLoopInternal(k);
         }
 
+        /// <summary>缓存 clip 条数（观测/探针用；headless/NoAudio 下恒为 0）。</summary>
+        public int ClipCacheCount => clipCache.Count;
+
         /// <summary>
         /// 整段停声（换剧本 / 跳过剧本）：BGM + 循环轨 + 所有单发音源，并作废在途的异步加载。
-        /// clipCache 保留（同一批音频下次播放还要用），只释放 AudioSource 对象。
+        /// clipCache 保留（同一剧本内复用），只释放 AudioSource 对象。
+        /// 剧本边界的批量回收（对齐真值 ClearCache/FreeALL，docs §2.4-2）走 ClearAudioCache。
         /// </summary>
         public void StopEverything()
         {
@@ -390,6 +395,29 @@ namespace TkfmPlayer
             }
             live.Clear();
             oneShots.Clear();
+        }
+
+        /// <summary>
+        /// 批量清音频缓存（真值 ClearCache/FreeALL 的对应物，docs §2.4-2 的修复）：
+        /// 先整段停声（StopEverything：作废在途异步加载，保证没有音源还挂着要销毁的 clip），
+        /// 再销毁并清空 clipCache。与 StopEverything 的分工：后者保留 clipCache 供剧本内复用，
+        /// 本入口在剧本边界（换剧本 / 跳过剧本）调用 —— 任意时刻最多驻留一个剧本的语音/BGM，
+        /// 长图鉴会话不再单调累积（UnloadUnusedAssets 回收不到被字段持有的 clip，只能在这里销毁）。
+        /// 返回销毁的 clip 数（headless / NoAudio 下恒为 0）。
+        /// </summary>
+        public int ClearAudioCache(string why = "batch")
+        {
+            StopEverything();
+            int n = 0;
+            foreach (var kv in clipCache)
+            {
+                if (kv.Value == null) continue;
+                UnityEngine.Object.Destroy(kv.Value);
+                n++;
+            }
+            clipCache.Clear();
+            if (n > 0) LogFn($"[audio] 批量清缓存 {n} clips ({why})");
+            return n;
         }
 
         // ------------------------------------------------- 基建

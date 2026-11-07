@@ -401,7 +401,7 @@ namespace TkfmPlayer
             Dialog.SetScript(sid);
             // 真值 AVG 一进场对话框就在（ClearTalk 只清字、不藏框），原版三个按钮常驻可点
             Dialog.Show();
-            audio.StopEverything();      // 换剧本：停 BGM/循环轨/单发语音，并作废在途的异步加载
+            audio.ClearAudioCache("换剧本");   // 剧本边界批量回收（docs §2.4-2）：停 BGM/循环轨/单发语音、作废在途异步加载，并销毁上一剧本驻留的 clipCache
             fx.ResetOverlays();
             lastSceneEff = 0;
             lastSceneColor = Color.black;
@@ -490,7 +490,7 @@ namespace TkfmPlayer
                 Dialog.CloseLog();
                 Dialog.Hide();
             }
-            audio.StopEverything();
+            audio.ClearAudioCache("跳过剧本");   // 批量回收本剧本已驻留的 clip（回图鉴浏览期间不占音频内存，docs §2.4-2）
             fx.ResetOverlays();
             particles.ReleaseAll();
             actors.ReleaseAll();

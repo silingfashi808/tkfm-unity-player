@@ -987,6 +987,23 @@ public static class CgPlayerProbe
         vAudio.StopVoiceBox();
         Check("StopVoiceBox 空槽时不计数", vAudio.VoiceStopCount == 0, $"stop={vAudio.VoiceStopCount}");
 
+        // ---------------- D33（docs §2.4-2）：批量清音频缓存入口 —— 真值 ClearCache/FreeALL 的对应物。
+        // StopEverything 刻意保留 clipCache（剧本内复用）；批量回收走 ClearAudioCache：
+        // 先整段停声（gen++ 作废在途装载），再销毁并清空 clipCache；接线在 CgRunner 换剧本/跳过两处，
+        // 任意时刻最多驻留一个剧本的语音/BGM（UnloadUnusedAssets 回收不到被字段持有的 clip）。
+        {
+            var cAudio = new CgAudioSys(s.Data, null) { Enabled = false, LogFn = _ => { } };
+            int g0 = cAudio.Generation;
+            int cleared = cAudio.ClearAudioCache("probe");
+            Check("D33 headless 空缓存批量清 = 安全 no-op",
+                  cleared == 0 && cAudio.ClipCacheCount == 0 && cAudio.LiveCount == 0,
+                  $"cleared={cleared} clips={cAudio.ClipCacheCount} live={cAudio.LiveCount}");
+            Check("D33 批量清先整段停声（gen++ 作废在途）", cAudio.Generation == g0 + 1, $"{g0} → {cAudio.Generation}");
+            int cleared2 = cAudio.ClearAudioCache("probe-2");
+            Check("D33 重复批量清幂等", cleared2 == 0 && cAudio.Generation == g0 + 2,
+                  $"cleared2={cleared2} gen={cAudio.Generation}");
+        }
+
         // ---------------- 非内容节点禁用（savg10301 / cg10301 黑块回归）
         // prefab 里同名背景节点被 Unity 重命名成 "Background (1)"；旧实现精确匹配 "Background"
         // 只禁掉第一个，第二个带着无 alpha 的 ETC_RGB4 材质渲染成不透明黑矩形 —— 相机 roll
