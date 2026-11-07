@@ -128,6 +128,11 @@ namespace TkfmPlayer
             foreach (var m in Resources.FindObjectsOfTypeAll<Material>())
             {
                 if (m == null || m.shader == null || m.shader.isSupported) continue;
+                // 【缓存污染防护 2026-11-07】粒子 bundle 走进程级缓存，其原始材质归
+                // CgParticles 专属回退管线管 —— 全局扫描若把它们就地换掉，下一趟
+                // CgParticles.FixUnsupportedShaders 会因 isSupported=true 跳过，
+                // 同会话第二次加载粒子时就会 ETC1 RGB 不透明渲染（黑区/白块）。
+                if (CgParticles.IsOriginalParticleMaterial(m)) continue;
                 Texture2D mt = null;
                 try { mt = m.mainTexture as Texture2D; } catch { mt = null; }
                 m.shader = fallback;

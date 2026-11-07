@@ -224,6 +224,25 @@ namespace TkfmPlayer
             blobTex.name = "particle-fallback-blob";
             return blobTex;
         }
+        // 【缓存污染防护 2026-11-07】粒子 bundle 走 CgStage.LoadBundleShared 进程级缓存，
+        // 原始材质对象常驻内存。CgPage/CgActors.FixAllMaterialsInPlace 的全局扫描
+        // （Resources.FindObjectsOfTypeAll）会把它们"就地"换成 Spine/Skeleton（贴图按名字
+        // 在 alpha_png 顶层找不到 → 保留 ETC1 RGB）。下一次实例化 prefab 时本类看到
+        // isSupported=true 就跳过 → 渲染器带污染材质：ETC1 RGB（alpha=1）× One/OneMinusSrcAlpha
+        // = 整矩形不透明，表现为"文字粒子出现黑区/白块"（第一次播放正常、同会话再开剧本必坏）。
+        // 对策：登记见过的原始粒子材质 —— 本类对它们无条件重建 fallback（自愈），
+        // CgPage.FixAllMaterialsInPlace 则跳过它们（断根）。
+        static readonly HashSet<Material> originalParticleMaterials = new HashSet<Material>();
+        public static bool IsOriginalParticleMaterial(Material m) =>
+            m != null && originalParticleMaterials.Contains(m);
+
+        // 供探针/外部管线登记（真实登记路径在 FixUnsupportedShaders 内）
+        public static void RegisterOriginalParticleMaterial(Material m)
+        {
+            if (m != null && !m.name.EndsWith("(fallback)", StringComparison.Ordinal))
+                originalParticleMaterials.Add(m);
+        }
+
         void FixUnsupportedShaders(GameObject root)
         {
             var renderers = root.GetComponentsInChildren<Renderer>(true);
@@ -234,7 +253,13 @@ namespace TkfmPlayer
                 for (int i = 0; i < mats.Length; i++)
                 {
                     var m = mats[i];
-                    if (m == null || m.shader == null || m.shader.isSupported) continue;
+                    if (m == null || m.shader == null) continue;
+                    if (m.name.EndsWith("(fallback)", StringComparison.Ordinal)) continue;
+                    // 登记原始材质（fallback 材质不登记）；无论 shader 当前是否"受支持"
+                    //（可能已被 spine 侧全局扫描就地污染）都强制重建 fallback —— 自愈路径。
+                    // 粒子 prefab 的原始材质本来就是 Android blob（isSupported=false），
+                    // 正常路径行为与旧版一致。
+                    originalParticleMaterials.Add(m);
                     var fb = FallbackShader != null && FallbackShader.isSupported
                         ? FallbackShader
                         : Shader.Find("Particles/Additive");
