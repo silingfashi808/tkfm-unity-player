@@ -85,6 +85,9 @@ public static class CgGallerySmoke
             gallery.SelectCharacter(10088);
             Check("select-10088", gallery.SelectedCharacter == 10088, gallery.SelectedCharacter);
             Check("grid-10088", gallery.GridCardCount == 3, gallery.GridCardCount);
+            // 名字带只显示选中角色全名（2026-11-07 改版：卡内无文字，名字在条带下方）
+            Check("sel-name-single", gallery.SelectedCharacterName == "双星之红\u3000安丝蒂",
+                gallery.SelectedCharacterName);
 
             // 魔管家 艾可：3 个槽（10091/10092/10093）
             gallery.SelectCharacter(10009);

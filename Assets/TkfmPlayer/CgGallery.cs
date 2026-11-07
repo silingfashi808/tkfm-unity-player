@@ -9,9 +9,11 @@
 // 交互：底部角色条点击选中；上方 CG 宽卡（原生 cgs<id>_<slot> 512×128）点击播放；
 // 搜索 + 属性/稀有度/职业三组筛选（AND，面板在角色条上方）。
 // 关闭入口 = Esc 键 / 点击 CG 播放（2026-11-07 删除右上角返回按钮及其代码）。
-// 角色卡属性：稀有度/职业用游戏解包图形（gallery/ui/，export_gallery_ui.py 从
-// uis.bundle 的 UI_FilterSort 序列化引用提取），属性 = 缩略图左侧属性色竖线
-// （颜色取自游戏属性图标 UIicon_013..017 主色，采样值见 export_gallery_ui.py）。
+// 角色卡（对齐游戏回想界面 2026-11-07 截图 + MemberSample prefab 真值 242×710→136×400）：
+// 立绘满铺、职业图标左上（IconClass 100→56，左缘悬出）、稀有度字样右下（RareWord
+// 78×40→44×23，游戏解包图形 gallery/ui/），左缘全高属性色竖线（UIicon_013..017 主色）；
+// 星级不做（用户裁决）。卡内无文字，名字带只显示当前选中角色（游戏唯一 CJK 字体
+// NotoSansCJKtc-Medium 48 号白字）。
 //
 // 打开图鉴时暂停剧本（Runner.Paused + AudioListener.pause），关闭恢复。
 
@@ -66,7 +68,11 @@ namespace TkfmPlayer
         CgData data;
         CgRunner runner;
         Font font;
+        Font gameFont;
         string galleryRoot;
+
+        // 角色条面板总高 = 卡 400 + 顶 padding 8 + viewport 偏移 6 + 名字带 90 ≈ 504
+        const float StripHeight = 504f;
 
         readonly List<CharEntry> chars = new List<CharEntry>();
         readonly Dictionary<int, CharEntry> byId = new Dictionary<int, CharEntry>();
@@ -88,6 +94,7 @@ namespace TkfmPlayer
         ScrollRect gridScroll, stripScroll;
         GridLayoutGroup grid;
         Text charNameText, charMetaText, countText, emptyText;
+        Text selNameText;
         InputField searchInput;
         readonly Dictionary<int, Image> stripCards = new Dictionary<int, Image>();
 
@@ -250,17 +257,16 @@ namespace TkfmPlayer
             filtersRect = (RectTransform)filtersGo.transform;
             filtersRect.anchorMin = new Vector2(0, 0); filtersRect.anchorMax = new Vector2(1, 0);
             filtersRect.pivot = new Vector2(0.5f, 0); filtersRect.sizeDelta = new Vector2(0, 138);
-            filtersRect.anchoredPosition = new Vector2(0, 384);
+            filtersRect.anchoredPosition = new Vector2(0, StripHeight);
             BuildFilterRows(filtersRect);
 
             // ---- 主区
             var main = Panel("Main", root.transform, new Color(0, 0, 0, 0.15f));
             mainRect = (RectTransform)main.transform;
             Stretch(mainRect);
-            // 角色条高度 = 游戏 2026-11-07 截图实测：卡 148×433px@864×1920 → ×2688/1920 → 2688 设计
-            // → ×1600/2688(播放器逻辑) = 卡 123×361；面板另含 viewport 偏移 6 + padding 8×2 ≈ 384
-            // 主区底 = 角色条 384 + 筛选面板 138 = 522
-            mainRect.offsetMin = new Vector2(0, 522);
+            // 角色条 = 卡 400 + 顶 padding 8 + viewport 偏移 6 + 名字带 ~90 = 504
+            // 主区底 = 角色条 504 + 筛选面板 138 = 642
+            mainRect.offsetMin = new Vector2(0, StripHeight + 138);
             mainRect.offsetMax = new Vector2(0, -76);
             main.AddComponent<RectMask2D>();
 
@@ -304,12 +310,21 @@ namespace TkfmPlayer
             ert.sizeDelta = new Vector2(0, 60); ert.anchoredPosition = Vector2.zero;
             emptyText.text = "没有匹配的角色";
 
-            // ---- 底部角色条
+            // ---- 底部角色条（对齐游戏回想界面：上方卡列表 + 下方选中角色名字带）
             var stripPanel = Panel("Strip", root.transform, new Color(0.075f, 0.07f, 0.09f, 0.99f));
             var sprt = (RectTransform)stripPanel.transform;
             stripPanelRect = sprt;
             sprt.anchorMin = new Vector2(0, 0); sprt.anchorMax = new Vector2(1, 0);
-            sprt.pivot = new Vector2(0.5f, 0); sprt.sizeDelta = new Vector2(0, 384); sprt.anchoredPosition = Vector2.zero;
+            sprt.pivot = new Vector2(0.5f, 0); sprt.sizeDelta = new Vector2(0, StripHeight); sprt.anchoredPosition = Vector2.zero;
+
+            // 名字带：只显示当前选中角色（游戏为 NotoSansCJKtc-Medium 48 白字，左对齐）
+            var selName = NewText("SelName", sprt, LoadGameFont(), 48, Color.white, TextAnchor.LowerLeft);
+            var snrt = (RectTransform)selName.transform;
+            snrt.anchorMin = new Vector2(0, 0); snrt.anchorMax = new Vector2(1, 0);
+            snrt.pivot = new Vector2(0, 0); snrt.sizeDelta = new Vector2(-52, 84); snrt.anchoredPosition = new Vector2(26, 12);
+            selName.horizontalOverflow = HorizontalWrapMode.Overflow;
+            selName.resizeTextForBestFit = false;
+            selNameText = selName;
 
             var stripGo = new GameObject("StripScroll", typeof(RectTransform), typeof(ScrollRect));
             stripGo.transform.SetParent(sprt, false);
@@ -325,7 +340,7 @@ namespace TkfmPlayer
             stripContent.anchorMin = new Vector2(0, 0); stripContent.anchorMax = new Vector2(0, 1);
             stripContent.pivot = new Vector2(0, 0.5f); stripContent.sizeDelta = new Vector2(0, 0); stripContent.anchoredPosition = Vector2.zero;
             var shlg = stripContent.gameObject.GetComponent<HorizontalLayoutGroup>();
-            shlg.childAlignment = TextAnchor.MiddleLeft; shlg.spacing = 10;
+            shlg.childAlignment = TextAnchor.MiddleLeft; shlg.spacing = 1;   // 游戏卡距 ≈ 卡宽（几乎无缝）
             shlg.padding = new RectOffset(20, 20, 8, 8);
             shlg.childControlWidth = false; shlg.childControlHeight = false;
             shlg.childForceExpandWidth = false; shlg.childForceExpandHeight = false;
@@ -492,77 +507,74 @@ namespace TkfmPlayer
             stripCards.Clear();
             foreach (var c in vis)
             {
-                var card = Panel("C_" + c.id, stripContent, RarityColor(c.rarity));
+                var card = Panel("C_" + c.id, stripContent, new Color(0.05f, 0.045f, 0.06f, 1f));
                 var rt = (RectTransform)card.transform;
-                // 卡尺寸 = 游戏真机截图实测（2688 设计 → ×1600/2688 播放器逻辑）：123×361，卡距 224 设计 → spacing 10
-                rt.sizeDelta = new Vector2(123, 361);
+                // 卡尺寸：游戏回想界面 prefab 真值 242×710（MemberSample.Background）
+                // × 720/242×(242/242)…即 k=0.562 → 136×400；卡距 137（游戏渲染几乎无缝）
+                rt.sizeDelta = new Vector2(136, 400);
                 var btn = card.AddComponent<Button>();
                 var bg = card.GetComponent<Image>();
                 btn.targetGraphic = bg;
                 int id = c.id;
                 btn.onClick.AddListener(() => Select(id));
 
+                // 立绘满铺整卡（游戏卡无卡内文字，名字在条带下方）
                 var imgGo = new GameObject("Pic", typeof(RectTransform), typeof(RawImage));
                 imgGo.transform.SetParent(rt, false);
                 var irt = (RectTransform)imgGo.transform;
-                irt.anchorMin = new Vector2(0, 1); irt.anchorMax = new Vector2(1, 1);
-                irt.pivot = new Vector2(0.5f, 1); irt.sizeDelta = new Vector2(-8, 295); irt.anchoredPosition = new Vector2(0, -4);
+                Stretch(irt);
                 var raw = imgGo.GetComponent<RawImage>();
                 raw.raycastTarget = false;
                 var tex = LoadTex(c.portrait);
                 if (tex != null) raw.texture = tex;
                 else raw.color = new Color(0.16f, 0.15f, 0.18f);
 
-                // 属性竖线（复刻游戏：缩略图左侧一道属性色竖线；色 = 游戏属性图标主色）
+                // 属性竖线（复刻游戏：缩略图左缘全高一道属性色竖线，色 = 游戏属性图标主色；
+                // 游戏实测 火#DA582E 暗#AC77DA，取图标主色略深，方向一致）
                 if (ElementColor(c.element) is Color ecol)
                 {
                     var lineGo = new GameObject("ElemLine", typeof(RectTransform), typeof(Image));
                     lineGo.transform.SetParent(rt, false);
                     var lrt = (RectTransform)lineGo.transform;
-                    lrt.anchorMin = new Vector2(0, 1); lrt.anchorMax = new Vector2(0, 1);
-                    lrt.pivot = new Vector2(0, 1); lrt.sizeDelta = new Vector2(5, 295);
-                    lrt.anchoredPosition = new Vector2(1, -4);
+                    lrt.anchorMin = new Vector2(0, 0); lrt.anchorMax = new Vector2(0, 1);
+                    lrt.pivot = new Vector2(0, 0.5f); lrt.sizeDelta = new Vector2(5, 0);
+                    lrt.anchoredPosition = Vector2.zero;
                     var limg = lineGo.GetComponent<Image>();
                     limg.color = ecol;
                     limg.raycastTarget = false;
                 }
 
-                // 稀有度 = 游戏解包字样（UIicon_055b/a/055 = R/SR/SSR）
-                var rareTex = LoadTex(RaritySpritePath(c.rarity));
-                if (rareTex != null)
-                {
-                    var rgo = new GameObject("RareWord", typeof(RectTransform), typeof(RawImage));
-                    rgo.transform.SetParent(rt, false);
-                    var rrt2 = (RectTransform)rgo.transform;
-                    rrt2.anchorMin = new Vector2(0, 0); rrt2.anchorMax = new Vector2(0, 0);
-                    rrt2.pivot = new Vector2(0, 0); rrt2.anchoredPosition = new Vector2(6, 2);
-                    rrt2.sizeDelta = FitSize(rareTex, 16f);
-                    var rraw = rgo.GetComponent<RawImage>();
-                    rraw.texture = rareTex;
-                    rraw.raycastTarget = false;
-                }
-
-                // 职业 = 游戏解包图标（UIicon_008..012 = 攻击/守护/治疗/辅助/妨碍）
+                // 职业 = 游戏解包图标（UIicon_008..012），左上角、左缘悬出 4px
+                // （prefab IconClass 100×100 @(-78,305) → ×0.562 = 56，中心距左缘 24）
                 var kindTex = LoadTex(KindSpritePath(c.kind));
                 if (kindTex != null)
                 {
                     var kgo = new GameObject("KindIcon", typeof(RectTransform), typeof(RawImage));
                     kgo.transform.SetParent(rt, false);
                     var krt = (RectTransform)kgo.transform;
-                    krt.anchorMin = new Vector2(1, 0); krt.anchorMax = new Vector2(1, 0);
-                    krt.pivot = new Vector2(1, 0); krt.anchoredPosition = new Vector2(-6, 2);
-                    krt.sizeDelta = FitSize(kindTex, 22f);
+                    krt.anchorMin = new Vector2(0, 1); krt.anchorMax = new Vector2(0, 1);
+                    krt.pivot = new Vector2(0, 1); krt.anchoredPosition = new Vector2(-4, 0);
+                    krt.sizeDelta = new Vector2(56, 56);
                     var kraw = kgo.GetComponent<RawImage>();
                     kraw.texture = kindTex;
                     kraw.raycastTarget = false;
                 }
 
-                var nm = NewText("N", rt, font, 13, new Color(0.88f, 0.89f, 0.91f), TextAnchor.MiddleCenter);
-                var nrt = (RectTransform)nm.transform;
-                nrt.anchorMin = new Vector2(0, 0); nrt.anchorMax = new Vector2(1, 0);
-                nrt.pivot = new Vector2(0.5f, 0); nrt.sizeDelta = new Vector2(-4, 26); nrt.anchoredPosition = new Vector2(0, 26);
-                nm.text = string.IsNullOrEmpty(c.shortName) ? c.name : c.shortName;
-                nm.horizontalOverflow = HorizontalWrapMode.Wrap;
+                // 稀有度 = 游戏解包字样（UIicon_055b/a/055 = R/SR/SSR），右下角
+                // （prefab RareWord 78×40 @(+76,-328)，右边距/底距 ≈ 3.4/4）
+                var rareTex = LoadTex(RaritySpritePath(c.rarity));
+                if (rareTex != null)
+                {
+                    var rgo = new GameObject("RareWord", typeof(RectTransform), typeof(RawImage));
+                    rgo.transform.SetParent(rt, false);
+                    var rrt2 = (RectTransform)rgo.transform;
+                    rrt2.anchorMin = new Vector2(1, 0); rrt2.anchorMax = new Vector2(1, 0);
+                    rrt2.pivot = new Vector2(1, 0); rrt2.anchoredPosition = new Vector2(-3, 4);
+                    rrt2.sizeDelta = FitSize(rareTex, 23f);
+                    var rraw = rgo.GetComponent<RawImage>();
+                    rraw.texture = rareTex;
+                    rraw.raycastTarget = false;
+                }
 
                 stripCards[id] = bg;
             }
@@ -570,6 +582,23 @@ namespace TkfmPlayer
                 LayoutRebuilder.ForceRebuildLayoutImmediate(stripContent);
             UpdateStripSelection();
             ScrollToSelected();
+            UpdateSelName();
+        }
+
+        // 名字带：只显示当前选中角色（最多一个）
+        void UpdateSelName()
+        {
+            if (selNameText == null) return;
+            selNameText.text = selectedId >= 0 && byId.TryGetValue(selectedId, out var c)
+                ? (string.IsNullOrEmpty(c.name) ? c.shortName : c.name)
+                : "";
+        }
+
+        Font LoadGameFont()
+        {
+            // 游戏唯一 CJK 动态字体（font_assets_all bundle 解包，工程内 Resources）
+            if (gameFont == null) gameFont = CgPlayerBootstrap.LoadDialogueFont();
+            return gameFont != null ? gameFont : font;
         }
 
         static Color RarityColor(int rarity)
@@ -769,6 +798,7 @@ namespace TkfmPlayer
             selectedId = id;
             UpdateStripSelection();
             ScrollToSelected();
+            UpdateSelName();
             BuildGrid();
         }
 
@@ -849,6 +879,7 @@ namespace TkfmPlayer
         public int StripCardCount => stripContent != null ? stripContent.childCount : 0;
         public int GridCardCount => gridContent != null ? gridContent.childCount : 0;
         public int SelectedCharacter => selectedId;
+        public string SelectedCharacterName => selNameText != null ? selNameText.text : "";
         public int LoadedTextureCount => texCache.Count(t => t.Value != null);
         public int ActiveElement => activeElement;
         public int ActiveRarity => activeRarity;
