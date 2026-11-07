@@ -265,7 +265,9 @@ namespace TkfmPlayer
             var main = Panel("Main", root.transform, new Color(0, 0, 0, 0.15f));
             mainRect = (RectTransform)main.transform;
             Stretch(mainRect);
-            mainRect.offsetMin = new Vector2(0, 252);
+            // 角色条高度 = 游戏 2026-11-07 截图实测：卡 148×433px@864×1920 → ×2688/1920 → 2688 设计
+            // → ×1600/2688(播放器逻辑) = 卡 123×361；面板另含 viewport 偏移 6 + padding 8×2 ≈ 384
+            mainRect.offsetMin = new Vector2(0, 384);
             mainRect.offsetMax = new Vector2(0, -214);
             main.AddComponent<RectMask2D>();
 
@@ -314,7 +316,7 @@ namespace TkfmPlayer
             var sprt = (RectTransform)stripPanel.transform;
             stripPanelRect = sprt;
             sprt.anchorMin = new Vector2(0, 0); sprt.anchorMax = new Vector2(1, 0);
-            sprt.pivot = new Vector2(0.5f, 0); sprt.sizeDelta = new Vector2(0, 252); sprt.anchoredPosition = Vector2.zero;
+            sprt.pivot = new Vector2(0.5f, 0); sprt.sizeDelta = new Vector2(0, 384); sprt.anchoredPosition = Vector2.zero;
 
             var stripGo = new GameObject("StripScroll", typeof(RectTransform), typeof(ScrollRect));
             stripGo.transform.SetParent(sprt, false);
@@ -499,7 +501,8 @@ namespace TkfmPlayer
             {
                 var card = Panel("C_" + c.id, stripContent, RarityColor(c.rarity));
                 var rt = (RectTransform)card.transform;
-                rt.sizeDelta = new Vector2(106, 238);
+                // 卡尺寸 = 游戏真机截图实测（2688 设计 → ×1600/2688 播放器逻辑）：123×361，卡距 224 设计 → spacing 10
+                rt.sizeDelta = new Vector2(123, 361);
                 var btn = card.AddComponent<Button>();
                 var bg = card.GetComponent<Image>();
                 btn.targetGraphic = bg;
@@ -510,7 +513,7 @@ namespace TkfmPlayer
                 imgGo.transform.SetParent(rt, false);
                 var irt = (RectTransform)imgGo.transform;
                 irt.anchorMin = new Vector2(0, 1); irt.anchorMax = new Vector2(1, 1);
-                irt.pivot = new Vector2(0.5f, 1); irt.sizeDelta = new Vector2(-8, 190); irt.anchoredPosition = new Vector2(0, -4);
+                irt.pivot = new Vector2(0.5f, 1); irt.sizeDelta = new Vector2(-8, 295); irt.anchoredPosition = new Vector2(0, -4);
                 var raw = imgGo.GetComponent<RawImage>();
                 raw.raycastTarget = false;
                 var tex = LoadTex(c.portrait);
