@@ -43,7 +43,7 @@ public static class CgGallerySmoke
             gallery.Initialize(null, session.Data, session.Runner, CgPlayerBootstrap.LoadUiFont());
 
             Check("total-chars", gallery.TotalCharacters == 212, gallery.TotalCharacters);   // 2026-11-07 剔除 3 个特殊剧情 NPC（29151/42001/47375）
-            Check("total-slots", gallery.TotalSlots == 603, gallery.TotalSlots);             // 槽位对账 cgpack 房间号：15 个对不到房间号的串场剧本移出图鉴
+            Check("total-slots", gallery.TotalSlots == 621, gallery.TotalSlots);             // 槽位真值 = Femdom_C 调教房间表：642 房 - 16 空（doneAvgID=0）- 2 非图鉴角色
             gallery.Open();
             Check("visible", gallery.Visible);
             Check("strip-cards", gallery.StripCardCount == 212, gallery.StripCardCount);
@@ -86,12 +86,13 @@ public static class CgGallerySmoke
             gallery.SelectCharacter(10009);
             Check("grid-10009", gallery.GridCardCount == 3, gallery.GridCardCount);
 
-            // 偶像 伊布力斯：原生房间号 {1,3}（第二房间只有道具奖励）→ 2 卡 + h2 空位占位卡
+            // 偶像 伊布力斯：Femdom_C 真值 [10251, 空, 10252]（第二房间仅道具奖励）
+            // → 2 卡 + h2 空位占位卡；h3 = 10252（H事件2），共演的 11282 不属于她的房间
             gallery.SelectCharacter(10025);
             Check("grid-10025-empty-slot", gallery.GridCardCount == 3
                 && GameObject.Find("G_empty_2") != null
-                && GameObject.Find("G_10251") != null && GameObject.Find("G_11282") != null
-                && GameObject.Find("G_10252") == null,
+                && GameObject.Find("G_10251") != null && GameObject.Find("G_10252") != null
+                && GameObject.Find("G_11282") == null,
                 $"children={gallery.GridCardCount}");
             gallery.SelectCharacter(10001);
 
