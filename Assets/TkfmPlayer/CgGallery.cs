@@ -283,7 +283,7 @@ namespace TkfmPlayer
             gridContent.anchorMin = new Vector2(0, 1); gridContent.anchorMax = new Vector2(1, 1);
             gridContent.pivot = new Vector2(0.5f, 1); gridContent.sizeDelta = new Vector2(0, 0); gridContent.anchoredPosition = Vector2.zero;
             grid = gridContent.gameObject.GetComponent<GridLayoutGroup>();
-            grid.cellSize = new Vector2(672, 242); grid.spacing = new Vector2(0, 6);
+            grid.cellSize = new Vector2(672, 242); grid.spacing = new Vector2(0, 12);
             grid.padding = new RectOffset(16, 16, 12, 12);
             grid.childAlignment = TextAnchor.UpperCenter;
             grid.constraint = GridLayoutGroup.Constraint.FixedColumnCount;
@@ -774,6 +774,19 @@ namespace TkfmPlayer
                 toutline.effectDistance = new Vector2(1.5f, -1.5f);
                 tt.text = string.IsNullOrEmpty(cg.title) ? cg.page : cg.title;
                 tt.horizontalOverflow = HorizontalWrapMode.Wrap;
+
+                // 灰色半透明底条（游戏原样 #302C2E @ 黑盒 ⇒ 半透明灰），贴文字宽度、与标题同中心
+                var tbg = new GameObject("TitleBg", typeof(RectTransform), typeof(Image));
+                tbg.transform.SetParent(rt, false);
+                var brt = (RectTransform)tbg.transform;
+                brt.anchorMin = new Vector2(1, 0); brt.anchorMax = new Vector2(1, 0);
+                brt.pivot = new Vector2(1, 0.5f);
+                brt.sizeDelta = new Vector2(tt.preferredWidth + 28f, 34f);
+                brt.anchoredPosition = new Vector2(-13, cg.previewNative ? cellH - 1f - imgH : 22f);
+                var bimg = tbg.GetComponent<Image>();
+                bimg.color = new Color(0.32f, 0.30f, 0.31f, 0.6f);
+                bimg.raycastTarget = false;
+                tbg.transform.SetSiblingIndex(tt.transform.GetSiblingIndex());   // 垫在标题下、预览图上
 
                 string sid = cg.script;
                 btn.onClick.AddListener(() => Play(sid));
