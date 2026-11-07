@@ -50,23 +50,21 @@ public static class CgGallerySmoke
             Check("textures-loaded", gallery.LoadedTextureCount >= 210, gallery.LoadedTextureCount);
             Check("grid-nonempty", gallery.GridCardCount == 3, gallery.GridCardCount);
 
-            // 布局：搜索框不压关闭按钮/标题；筛选、主区、角色条自上而下不重叠
+            // 布局：标题/搜索框在顶部（2026-11-07 删除返回按钮）；主区→筛选→角色条自上而下不重叠
             var rects = gallery.LayoutRects();
             foreach (var kv in rects)
                 Debug.Log($"[gallery-smoke] rect {kv.Key} {kv.Value.xMin:F0},{kv.Value.yMin:F0} {kv.Value.width:F0}x{kv.Value.height:F0}");
-            if (rects.TryGetValue("search", out var rSearch) && rects.TryGetValue("close", out var rClose)
-                && rects.TryGetValue("title", out var rTitle))
+            if (rects.TryGetValue("search", out var rSearch) && rects.TryGetValue("title", out var rTitle))
             {
-                Check("layout-search-close", rSearch.xMax <= rClose.xMin + 0.5f, $"{rSearch.xMax:F0}<={rClose.xMin:F0}");
                 Check("layout-title-search", rTitle.xMax <= rSearch.xMin + 0.5f, $"{rTitle.xMax:F0}<={rSearch.xMin:F0}");
                 Check("layout-search-width", rSearch.width > 120, rSearch.width);
             }
             if (rects.TryGetValue("head", out var rHead) && rects.TryGetValue("filters", out var rFilters)
                 && rects.TryGetValue("main", out var rMain) && rects.TryGetValue("strip", out var rStrip))
             {
-                Check("layout-filters-under-head", rFilters.yMax <= rHead.yMin + 1f, $"{rFilters.yMax:F0}<={rHead.yMin:F0}");
-                Check("layout-main-under-filters", rMain.yMax <= rFilters.yMin + 1f, $"{rMain.yMax:F0}<={rFilters.yMin:F0}");
-                Check("layout-strip-under-main", rStrip.yMax <= rMain.yMin + 1f, $"{rStrip.yMax:F0}<={rMain.yMin:F0}");
+                Check("layout-main-under-head", rMain.yMax <= rHead.yMin + 1f, $"{rMain.yMax:F0}<={rHead.yMin:F0}");
+                Check("layout-filters-under-main", rFilters.yMax <= rMain.yMin + 1f, $"{rFilters.yMax:F0}<={rMain.yMin:F0}");
+                Check("layout-strip-under-filters", rStrip.yMax <= rFilters.yMin + 1f, $"{rStrip.yMax:F0}<={rFilters.yMin:F0}");
                 if (rects.TryGetValue("gridCard0", out var rCard))
                     Check("layout-card-in-main", rCard.xMin >= rMain.xMin - 1 && rCard.xMax <= rMain.xMax + 1
                         && rCard.yMin >= rMain.yMin - 1 && rCard.yMax <= rMain.yMax + 1,
@@ -75,6 +73,12 @@ public static class CgGallerySmoke
                     Check("layout-stripcard-in-strip", rSc.yMin >= rStrip.yMin - 1 && rSc.yMax <= rStrip.yMax + 1
                         && rSc.height <= rStrip.height, $"{rSc.height:F0}<={rStrip.height:F0}");
             }
+
+            // 角色卡属性控件（2026-11-07）：属性竖线 + 稀有度字样 + 职业图标（游戏解包图形）
+            Check("strip-attr-widgets",
+                GameObject.Find("ElemLine") != null && GameObject.Find("RareWord") != null
+                && GameObject.Find("KindIcon") != null,
+                $"elem={GameObject.Find("ElemLine") != null} rare={GameObject.Find("RareWord") != null} kind={GameObject.Find("KindIcon") != null}");
 
             // 双星之红 安丝蒂：3 个槽（10881/10882/10883）
             gallery.ApplyFilter(0, 0, 0, "");
