@@ -95,9 +95,27 @@ namespace TkfmPlayer
             canvas.renderMode = RenderMode.ScreenSpaceCamera;
             canvas.worldCamera = uiCamera;
             canvas.sortingOrder = 0;
-            canvasGo.AddComponent<UnityEngine.UI.CanvasScaler>();
             canvasGo.AddComponent<UnityEngine.UI.GraphicRaycaster>();
             UiRoot = canvasGo.transform;
+
+            /* 画布矩形钉在 ViewW×ViewH 逻辑单位（2026-11-07，D31 收尾）。
+             * ScreenSpaceCamera 画布的 rect 默认跟随渲染目标的像素高：无头 RT(1600) → 正确；
+             * 设备模拟器 / 真机全屏(≈2712) → rect 2712 → 挂在画布下的角色层按 1600/2712=59%
+             * 缩水 = 目视「角色 spine 比游戏小一号」（对白按 1242 宽自适应、CG 相机不挂画布，
+             * 所以只有角色错）。等价真值：游戏 NGUI UIRoot=2688 与设备像素无关。
+             * 做法：去掉默认 CanvasScaler（ConstantPixelSize 的 rect=屏幕像素），改为每次画布
+             * 渲染前把 canvas.scaleFactor 同步为 渲染目标像素高/ViewH —— RT 渲染时
+             * pixelHeight=RT 高（headless 抓帧保持 720×1600 口径），屏幕渲染时=窗口高。 */
+            var canvasRef = canvas;
+            Camera camRef = uiCamera;
+            CgStage stageRef = this;
+            Canvas.willRenderCanvases += () =>
+            {
+                if (canvasRef == null || camRef == null) return;
+                float h = Mathf.Max(1f, camRef.pixelHeight);
+                canvasRef.scaleFactor = h / (float)stageRef.ViewH;
+            };
+            canvas.scaleFactor = Mathf.Max(1f, uiCamera.pixelHeight) / (float)ViewH;
 
             ApplyViewSize();
 

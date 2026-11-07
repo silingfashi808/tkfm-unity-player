@@ -10,11 +10,18 @@
 //   GSpineCharObj.SetColor @0x28602ec：**非说话者 ×0.5**（isNowTalker 0xE4），写骨架色不动 alpha
 //   GSpineCharObj.Show/Hide = SetGobjActive(true/false)；SetPosScale = localPosition + localScale
 //
-// 坐标系：角色层在游戏 NGUI UI 像素空间（UI_HEIGHT=2688，op17 语料 posX=±2000、posY=±400）。
-// 播放器 UI 空间是 720×1600（web 对齐），actorRoot 用 localScale=1600/2688 一档桥接——
-// op17/63/66 内部全部保持剧本原值（真值数字），不做逐 op 换算。
-// showPos/showScale 的 GData 静态初值与 mActorPosAy 预设 [未取到]（prefab 序列化数据），
-// actor 显示大小以骨架 setup AABB 校准到约 2400 游戏像素高（立绘常规占比，记校准）。
+// 坐标系：角色层在游戏 UI 像素空间（GConst.UI_HEIGHT=2688、GrpCharacter=1242×2688，
+// op17 语料 posX=±2000、posY=±400）。播放器 UI 空间是 720×1600（web 对齐），actorRoot 用
+// localScale=1600/2688 一档桥接——op17/63/66 内部全部保持剧本原值（真值数字），不做逐 op 换算。
+// 2026-11-07 尺寸取证（旧版"2400px 校准"作废，那会让 op17/op2 的缩放补间从 0.75 起步，
+// 表现为"角色比游戏小一号"）：
+//   创建  CreateSpineChar 收到的 showPos=UI_Avg.POS_ACTOR_HIDER=(2000,0,0)（rodata 0xbe2188）、
+//         showScale=Vector3.one（CreateActor @0x21703a8 读 UnityEngine.Vector3.oneVector，
+//         cctor @0x21759cc 转写）→ transChar.localScale=(1,1,1)，无任何按高度归一化；
+//   预设  mActorPosAy = GrpCharacter 下 PosLeft/PosMiddle/PosRight 节点的 anchoredPosition
+//         (-400,0)/(0,0)/(400,0)（uis bundle 序列化真值；语料 op17 终点 (6,0)≈PosMiddle 佐证）；
+//   立绘  cb 骨架 SkeletonDataAsset scale=1、prefab 全链 scale=1，cb10009 setup AABB 高 3202px
+//         （≈119% 屏高，底部截断是游戏本相），显示尺寸=骨架原生 × 剧本 args 缩放。
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -32,7 +39,9 @@ namespace TkfmPlayer
         public Transform transChar;            // +0x60（op17 的 LocalMove_3/LocalSize2D 目标）
         public SkeletonAnimation SAnim;        // charSkeletonAni（+0x28）
         public bool visible;                   // SetGobjActive 的当前值
-        public bool isNowTalker;               // +0xE4（SetColor 的 ×0.5 因子；op1 链路未接入前恒 false）
+        public bool isNowTalker;               // +0xE4（SetColor 的 ×0.5 因子；op1 DoTalk 的
+                                               // SetTalkState 循环驱动，2026-11-07 接线：
+                                               // 说话者原色、其余 ×0.5，ctor 初始 false=暗态）
         public Color setColor = Color.white;   // SetColor 的缓存（+0x84..0x94）
 
         public CgTween mover, scaler;          // op17 的位移/缩放（游戏不 Kill 旧的，播放器按
@@ -41,7 +50,6 @@ namespace TkfmPlayer
         public CgTween fader;                  // op2 的 FadeAlpha（skeleton.A from→to）
         public float fadeFrom, fadeTo;
         public bool pendingHide;               // 淡出/滑出补间完成后 SetActive(false)
-        public float CalibK = 1f;              // 立绘显示高度校准系数（[未取到] showScale 的替代）
     }
 
     public class CgActors
@@ -62,11 +70,8 @@ namespace TkfmPlayer
         readonly HashSet<string> loadedCbFiles = new HashSet<string>();
         CgStage stage;
 
-        // 游戏 UI 像素（UI_HEIGHT=2688）→ 播放器 UI 单位（1600）
+        // 游戏 UI 像素（GConst.UI_HEIGHT=2688，dump.cs 实测常量）→ 播放器 UI 单位（1600）
         public const float UiK = 1600f / 2688f;
-        // 立绘显示高度校准值（游戏像素）。真值 showScale 是 GData 静态 [未取到]，
-        // 按骨架 setup AABB 高度折算，让立绘占屏 ~89%（与游戏 AVG 目测一致）。
-        public const float ActorShowHeightGamePx = 2400f;
 
         public CgActors(CgStage stage, Transform uiRoot)
         {
@@ -107,24 +112,16 @@ namespace TkfmPlayer
                 SetLayer(actor.Root.transform, CgStage.LayerUi);
                 actor.transChar = actor.Root.transform;
                 actor.transChar.SetParent(actorParent, false);
-                actor.transChar.localPosition = new Vector3(0, -ActorShowHeightGamePx / 2f, 0);
+                // CreateSpineChar 装载真值（2026-11-07 取证，docs §5.9）：
+                //   showPos = UI_Avg.POS_ACTOR_HIDER = (2000,0,0)（rodata 0xbe2188，屏右外，
+                //   直到 op2 才进场）；showScale = Vector3.one（CreateActor @0x21703a8 读
+                //   Vector3.oneVector）。没有按高度归一化这回事——立绘以骨架原生尺寸参与，
+                //   旧版在这里做 2400px AABB 校准，系数会留在 transChar 上成为 op17/op2
+                //   缩放补间的起点（0.75→args 的可见放大），表现为"角色比游戏小一号"。
+                actor.transChar.localPosition = new Vector3(2000f, 0f, 0f);
                 actor.transChar.localScale = Vector3.one;
                 actor.SAnim = actor.Root.GetComponentInChildren<SkeletonAnimation>(true);
-                if (actor.SAnim != null)
-                {
-                    if (!actor.SAnim.valid) actor.SAnim.Initialize(true);
-                    actor.SAnim.LateUpdate();
-                    // 立绘校准：渲染器世界 AABB 高度 → ActorShowHeightGamePx×UiK（播放器单位）。
-                    // SkeletonDataAsset 的 scale=1（spine px = 游戏像素），所以直接用渲染高度折算。
-                    float h = RendererWorldHeight(actor.Root);
-                    if (h > 1f)
-                    {
-                        float k = ActorShowHeightGamePx * UiK / h;
-                        var s = actor.Root.transform.localScale;
-                        actor.Root.transform.localScale = new Vector3(s.x * k, s.y * k, 1f);
-                        actor.CalibK = k;
-                    }
-                }
+                if (actor.SAnim != null && !actor.SAnim.valid) actor.SAnim.Initialize(true);
                 actor.Root.SetActive(false);   // CreateActor 只创建不 Show（显隐归 op2）
                 actor.visible = false;
                 LogFn($"[actor] 装载 {actor.assetName}（charID={actor.charID} cloth={actor.cloth}）sanim={actor.SAnim != null}");
@@ -226,19 +223,6 @@ namespace TkfmPlayer
             var key = name.ToLowerInvariant();
             if (!assetPathByName.TryGetValue(key, out var path)) return null;
             return bundleOfAsset[key].LoadAsset<GameObject>(path);
-        }
-
-        static float RendererWorldHeight(GameObject root)
-        {
-            Bounds b = default;
-            bool has = false;
-            foreach (var r in root.GetComponentsInChildren<Renderer>(true))
-            {
-                if (r == null) continue;
-                if (!has) { b = r.bounds; has = true; }
-                else b.Encapsulate(r.bounds);
-            }
-            return has ? b.size.y : 0f;
         }
 
         static void SetLayer(Transform t, int layer)
@@ -364,15 +348,46 @@ namespace TkfmPlayer
             ApplyColor(a, c);
         }
 
+        // ---------------------------------------------------------------- 说话者变暗（2026-11-07 补）
+
+        // UI_Avg.DoTalk 的 SetTalkState 双循环（真值，docs §9.1 的名字解析之后同步执行）：
+        //   actor 说话（actorIdx>9）→ LOOP2 @0x21653b0：for i: SetTalkState(actor[i], i == actorIdx-10)
+        //     —— 说话者保持原色，其余 ×0.5；
+        //   非 actor 说话（actorIdx≤9，纯旁白/具名旁白）→ LOOP1 @0x2165040：
+        //     SetTalkState(actor[i], actorIdx == 4) —— actorIdx==4 是「全员恢复原色」哨兵
+        //     （跳转表 0xc1c0e6：0/4 走无名标签块），其余旁白全员 ×0.5；
+        //   两条循环都有 mIsCgMode 门（0x2165038 / 0x2165194）：CG 模式整段跳过，状态保持。
+        // GSpineCharObj.SetTalkState @0x2860200 = isNowTalker 置位 + SetColor_2（用 oriColor
+        // 重应用；ctor @0x285fd28 把 oriColor 初始化为白色 → 新装载的立绘默认 ×0.5 暗态，
+        // 直到它自己成为说话者）。
+        public void SetTalkState(int speakerActorIdx, bool cgMode)
+        {
+            if (cgMode) return;                           // mIsCgMode 门：CG 模式不动状态
+            for (int i = 0; i < list.Count; i++)
+            {
+                var a = list[i];
+                if (a?.SAnim?.skeleton == null) continue; // SetColor_2 对 null charSkeleton 直接 return
+                bool talker = speakerActorIdx > 9 ? (i == speakerActorIdx - 10) : (speakerActorIdx == 4);
+                bool changed = a.isNowTalker != talker;
+                a.isNowTalker = talker;
+                ApplyColor(a, a.setColor);                // SetColor_2 **无条件重应用**（基色 × (talker?1:0.5)，
+                                                          // alpha 不动）——首句 DoTalk 由此把全员压暗
+                if (changed) LogFn($"[talk] {a.assetName} isNowTalker={talker}（speaker=actorIdx {speakerActorIdx}）");
+            }
+        }
+
         // ---------------------------------------------------------------- 显隐 / 每帧
 
         // ---------------------------------------------------------------- op2 DoShowActor
 
-        // 位置预设（mActorPosAy [未取到] 的校准表）：语料 posIdx 只有 0/1/2。
-        // 游戏 UI 像素系（2688 高），三机位 x=-400/0/+400、y=-500（立绘中腰偏下）。
-        // 滑入/滑出的屏外起点也是 GData 静态 [未取到]，按屏外 ±1400 校准（半宽 605 的 2.3 倍）。
-        public static readonly (float x, float y)[] PosPresets = { (-400f, -500f), (0f, -500f), (400f, -500f) };
-        public const float OffscreenX = 1400f, OffscreenY = -2000f;
+        // 位置预设（mActorPosAy [实测 2026-11-07]）：UI_Avg prefab 的 GrpCharacter 下
+        // PosLeft/PosMiddle/PosRight 节点 anchoredPosition = (-400,0)/(0,0)/(400,0)
+        // （uis bundle 序列化真值；语料 op17 终点 (6,0)≈PosMiddle 佐证）。
+        // 滑入/滑出锚（UI_Avg.POS_ACTOR_HIDER/HIDEL [实测]）：(±2000, 0, 0)（cctor rodata
+        // 0xbe2188 / 0xbe2708）；kind3/4 的滑入起点经 SetPosScale(POS_ACTOR_HIDER) 把 y 一并
+        // 复位为 0。kind9 的屏下落点 [未取到]，仍按 -2000 校准。
+        public static readonly (float x, float y)[] PosPresets = { (-400f, 0f), (0f, 0f), (400f, 0f) };
+        public const float OffscreenX = 2000f, OffscreenY = -2000f;
 
         // DoShowActor @0x2166214（docs §5.9）。actionSec/nextSec 单位秒（op 块已 /1000）。
         // 返回阻塞 ms：nextSec>0 且 !isGoNext → nextSec*1000（DelayedCall 推进）；否则 0（立即）。
@@ -406,15 +421,15 @@ namespace TkfmPlayer
                     a.Root.SetActive(false);
                     a.visible = false;
                     break;
-                case 3: // RtoLShow：从屏右滑入（起点=GData 静态 Vector3 [未取到]→校准屏外）
-                    PlaceAndShow(a, OffscreenX, py, scaleX);
+                case 3: // RtoLShow：SetPosScale(POS_ACTOR_HIDER=(2000,0)) → y 复位 0，从屏右滑入
+                    PlaceAndShow(a, OffscreenX, 0f, scaleX);
                     StartFade(a, 0f, 1f, dur);
-                    slideFrom = Vec.Of(OffscreenX, py, 0);
+                    slideFrom = Vec.Of(OffscreenX, 0f, 0);
                     break;
-                case 4: // LtoRShow：从屏左滑入
-                    PlaceAndShow(a, -OffscreenX, py, scaleX);
+                case 4: // LtoRShow：同上，起点 = POS_ACTOR_HIDEL=(-2000,0)
+                    PlaceAndShow(a, -OffscreenX, 0f, scaleX);
                     StartFade(a, 0f, 1f, dur);
-                    slideFrom = Vec.Of(-OffscreenX, py, 0);
+                    slideFrom = Vec.Of(-OffscreenX, 0f, 0);
                     break;
                 case 5: // HideToR：滑向屏右 + 淡出 + 落幕 Hide
                 case 6: // HideToL：滑向屏左

@@ -784,6 +784,9 @@ namespace TkfmPlayer
             string speaker = ResolveSpeaker(actorIdx, spCharID);
             ShowDialog("");
             SetSpeaker(speaker);
+            // DoTalk 的 SetTalkState 双循环（0x2165040 / 0x21653b0，名字标签之后同步执行）：
+            // 说话者保持原色、其余 ×0.5；CG 模式整段跳过（mIsCgMode 门，0x2165038/0x2165194）。
+            actors.SetTalkState(actorIdx, cgModeOpen);
             var t = TypeText(Dialog.BodyText, text, Headless ? 0 : TextTypeMs);
 
             // 语音分支按真值走（DoTalk @0x21652a4 起，docs §9.2）：

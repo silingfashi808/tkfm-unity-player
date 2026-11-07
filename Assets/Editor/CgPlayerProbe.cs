@@ -776,6 +776,31 @@ public static class CgPlayerProbe
             $"name={aFb.assetName}");
         Check("actor 创建后隐藏（CreateActor 只创建不 Show）", !a0.visible && !a0.Root.activeSelf);
 
+        // ---------------- DoTalk SetTalkState 说话者变暗（2026-11-07 取证补齐）
+        // SetTalkState @0x2860200 = isNowTalker 置位 + SetColor_2（oriColor × (talker?1:0.5)，alpha 不动）；
+        // ctor @0x285fd28 只写 oriColor=白、不调 SetColor_2（0 次）→ 新装载立绘全亮，
+        // ×0.5 从第一句 DoTalk 才生效；SetColor_2 对 null charSkeleton 直接 return（0x2860244→0x28602d0）。
+        float SkR(CgActor x) => x.SAnim.skeleton.R;
+        var aOther = a1.SAnim?.skeleton != null ? a1 : aFb;   // cb10028 无骨架时用兜底立绘对照
+        Check("talk ctor 不应用变暗（首句 DoTalk 才 ×0.5）",
+            MathF.Abs(SkR(a0) - 1f) < 1e-4 && MathF.Abs(a0.SAnim.skeleton.A - 1f) < 1e-4,
+            $"R={SkR(a0):F3} A={a0.SAnim.skeleton.A:F3}");
+        runner.actors.SetTalkState(10, false);            // actor 说话：talker = actor[0]
+        Check("talk actorIdx=10 → 说话者原色、其余 ×0.5",
+            MathF.Abs(SkR(a0) - 1f) < 1e-4 && a0.isNowTalker && !aOther.isNowTalker && MathF.Abs(SkR(aOther) - 0.5f) < 1e-4,
+            $"a0.R={SkR(a0):F3} other.R={SkR(aOther):F3}");
+        runner.actors.SetTalkState(1, false);             // 具名旁白（凯萨）→ 全员 ×0.5
+        Check("talk actorIdx=1（旁白）→ 全员 ×0.5",
+            MathF.Abs(SkR(a0) - 0.5f) < 1e-4 && MathF.Abs(SkR(aOther) - 0.5f) < 1e-4,
+            $"a0.R={SkR(a0):F3} other.R={SkR(aOther):F3}");
+        runner.actors.SetTalkState(10, true);             // CG 模式门（mIsCgMode）：整段跳过，状态保持
+        Check("talk CG 模式门 → 状态不变", MathF.Abs(SkR(a0) - 0.5f) < 1e-4 && !a0.isNowTalker,
+            $"a0.R={SkR(a0):F3}");
+        runner.actors.SetTalkState(4, false);             // actorIdx==4 哨兵（跳转表 0xc1c0e6）→ 全员恢复原色
+        Check("talk actorIdx=4 哨兵 → 全员恢复原色",
+            MathF.Abs(SkR(a0) - 1f) < 1e-4 && a0.isNowTalker && aOther.isNowTalker, $"a0.R={SkR(a0):F3}");
+        runner.actors.SetTalkState(1, false);             // 还原全员暗态（后续 op63 断言口径）
+
         // op17 CharPosScale：显示（探针原语，等价 Show()）→ 位移 + 缩放 + 阻塞
         runner.actors.ProbeShow(0);
         var r17 = (double)ex(17, new[] { 10, -2000, -200, 130, 1000, 5 });
@@ -867,9 +892,9 @@ public static class CgPlayerProbe
         // ---------------- op2 ShowActor（docs §5.9，9 种 kind）
         double exWaitMs = 0;
         var r2 = (double)ex(2, new[] { 10, 1, 1 });                       // kind1 Show，posIdx=1
-        Check("op2 kind1 Show：立即可见 + 校准机位（0,-500）", a0.visible
+        Check("op2 kind1 Show：立即可见 + 真值机位（0,0）（PosMiddle，2026-11-07 取证）", a0.visible
             && MathF.Abs(a0.transChar.localPosition.x) < 1e-3
-            && MathF.Abs(a0.transChar.localPosition.y + 500) < 1e-3,
+            && MathF.Abs(a0.transChar.localPosition.y) < 1e-3,
             $"visible={a0.visible} pos=({a0.transChar.localPosition.x:F0},{a0.transChar.localPosition.y:F0}) wait={r2}");
         s.Pump(350);
         Check("op2 kind1 Show：0.2s 淡入完成（skeleton.A≈1）", MathF.Abs(a0.SAnim.skeleton.A - 1f) < 0.02f,
