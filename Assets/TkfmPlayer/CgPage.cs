@@ -131,7 +131,7 @@ namespace TkfmPlayer
             ("SkeletonPMAAdditive", "Spine/Blend Modes/Skeleton PMA Additive"),
         };
 
-        public static int FixAllMaterialsInPlace(CgStage stage, Action<string> log)
+        public static int FixAllMaterialsInPlace(CgStage stage, Action<string> log, string pageDir = null)
         {
             var fallback = Shader.Find("Spine/Skeleton");
             if (fallback == null) { log("[mat] 无 Spine/Skeleton 可用，跳过材质替换"); return 0; }
@@ -165,7 +165,10 @@ namespace TkfmPlayer
                 if (target != fallback) m.EnableKeyword("_STRAIGHT_ALPHA_INPUT");
                 if (mt != null)
                 {
-                    var tex = stage.LoadPng(stage.Data.AlphaPngPath(mt.name));
+                    // 同名多版贴图：优先取本页分页目录（alpha_png/<prefab>/<tex>.png，仅冲突名存在），
+                    // 再回退平铺 alpha_png/<tex>.png。
+                    var tex = stage.LoadPng(stage.Data.AlphaPngPathIn(pageDir, mt.name))
+                            ?? stage.LoadPng(stage.Data.AlphaPngPath(mt.name));
                     if (tex != null) { tex.name = mt.name; m.mainTexture = tex; }
                     else if (mt.format == TextureFormat.ETC_RGB4 || mt.format == TextureFormat.ETC2_RGBA8)
                         log($"[mat] {m.name} 无 straight PNG {mt.name}（保留 {mt.format}）");
@@ -180,7 +183,7 @@ namespace TkfmPlayer
             return fixedCount;
         }
 
-        public int FixAllMaterialsInPlace() => FixAllMaterialsInPlace(Stage, LogFn);
+        public int FixAllMaterialsInPlace() => FixAllMaterialsInPlace(Stage, LogFn, Meta?.prefab);
 
         // 兜底：材质回退后仍然没有任何贴图的 renderer（马赛克占位四边形等）一律关掉 ——
         // 正常 spine mesh / 背景四边形都有贴图；无贴图的就是"运行时才指派贴图"的节点。

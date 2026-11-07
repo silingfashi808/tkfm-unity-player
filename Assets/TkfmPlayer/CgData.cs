@@ -311,6 +311,15 @@ namespace TkfmPlayer
 
         public string AlphaPngPath(string texName) => Path.Combine(dataRoot, "alpha_png", texName + ".png");
 
+        // 【同名多版贴图 2026-11-08】分页目录：同一 bundle 内多个正式版 prefab（如花嫁兰儿
+        // cg11961/11962/11963）各自独立打包同名贴图页（CG10196_01 等），平铺文件只能服务
+        // 其中一个页。导出端对"冲突名"按 prefab 落子目录 alpha_png/<prefab>/<tex>.png，
+        // 此处给出分页路径；调用方先用它、取不到再回退平铺。
+        public string AlphaPngPathIn(string subDir, string texName) =>
+            string.IsNullOrEmpty(subDir)
+                ? Path.Combine(dataRoot, "alpha_png", texName + ".png")
+                : Path.Combine(dataRoot, "alpha_png", subDir, texName + ".png");
+
         public string BundlePath(string bundleFile) => Path.Combine(dataRoot, "bundles", bundleFile);
 
         // 粒子库 bundle（op51-55/op62，docs §5.7）：bundles/ 下 particles_* 与 maindata_*

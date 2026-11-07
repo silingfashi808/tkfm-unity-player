@@ -125,8 +125,11 @@ namespace TkfmPlayer
                 actor.Root.SetActive(false);   // CreateActor 只创建不 Show（显隐归 op2）
                 actor.visible = false;
                 LogFn($"[actor] 装载 {actor.assetName}（charID={actor.charID} cloth={actor.cloth}）sanim={actor.SAnim != null}");
+                // cb 也可能同名多版（各 cloth/平台变体独立打包）——分页目录按装载名
+                // （cb10095_0）优先查 alpha_png/<装载名>/<tex>.png，再回退平铺。
+                // 每立绘各跑一次：分页目录不同；登记集/跳过条件保证重复调用幂等。
+                CgPage.FixAllMaterialsInPlace(stage, LogFn, actor.assetName);   // 全局就地修复（复用 CG 页管线）
             }
-            CgPage.FixAllMaterialsInPlace(stage, LogFn);   // 全局就地修复（复用 CG 页管线）
             LogFn($"[actor] mActorCharAy={list.Count}");
         }
 
