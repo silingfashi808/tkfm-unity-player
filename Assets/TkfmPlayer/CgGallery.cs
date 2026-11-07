@@ -612,8 +612,15 @@ namespace TkfmPlayer
             grid.cellSize = new Vector2(cellW, cellH);
             grid.constraintCount = 1;
 
-            foreach (var cg in shown)
+            // 游戏"调教房间"空位（build_gallery 槽位对账 cgpack 原生预览房间号）：
+            // 剧本按房间号落位后，缺失的中间槽位（如第二房间只有道具奖励的角色的 h2）
+            // 渲染空位占位卡——h2 标为空，h3 正常显示；首尾之外的空槽不渲染。
+            for (int i = 0; i < shown.Count; i++)
             {
+                if (i > 0)
+                    for (int s = shown[i - 1].slot + 1; s < shown[i].slot; s++)
+                        BuildGridEmptyCell(s, cellW, cellH);
+                var cg = shown[i];
                 var card = Panel("G_" + cg.script, gridContent, new Color(1, 1, 1, 0.04f));
                 var rt = (RectTransform)card.transform;
                 rt.sizeDelta = new Vector2(cellW, cellH);
@@ -675,6 +682,16 @@ namespace TkfmPlayer
             }
             LayoutRebuilder.ForceRebuildLayoutImmediate(gridContent);
             gridScroll.verticalNormalizedPosition = 1f;
+        }
+
+        void BuildGridEmptyCell(int slot, float cellW, float cellH)
+        {
+            var card = Panel("G_empty_" + slot, gridContent, new Color(1, 1, 1, 0.018f));
+            var rt = (RectTransform)card.transform;
+            rt.sizeDelta = new Vector2(cellW, cellH);
+            var t = NewText("Empty", rt, font, 17, new Color(0.40f, 0.41f, 0.46f), TextAnchor.MiddleCenter);
+            Stretch((RectTransform)t.transform);
+            t.text = $"房间 {slot} · 空（无 CG 剧本）";
         }
 
         void Select(int id)

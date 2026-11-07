@@ -27,6 +27,7 @@ public static class CgGalleryShot
             var gallery = go.AddComponent<CgGallery>();
             gallery.Initialize(null, session.Data, session.Runner, CgPlayerBootstrap.LoadUiFont());
             gallery.Open();
+            gallery.SelectCharacter(10025);   // 偶像伊布力斯：原生槽位 {1,3}，验证 h2 空位占位卡
 
             // ---- 数值 dump：canvas / 条带卡片 / 图区
             var canvasField = typeof(CgGallery).GetField("canvasGo", BindingFlags.NonPublic | BindingFlags.Instance);
