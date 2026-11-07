@@ -118,11 +118,25 @@ namespace TkfmPlayer
         // 同一对象被图集页/blend 表/renderer 共享，就地改一次全部生效。
         // 真机 GLES3 上游戏 shader supported → 原样保留（与 APK 探针同分支）。
         // 【静态版】全局扫描（Resources.FindObjectsOfTypeAll）——CgActor 装载后复用同一修复。
+        // 混合模式变体材质的 shader 分派表：bundle 内 SkeletonDataAsset 挂 BlendModeMaterials
+        // （dump.cs BlendModeMaterialsAsset，模板名 SkeletonPMAScreen/Multiply/Additive），
+        // 运行时克隆命名 "<页材质> <模板名>"——按子串匹配同时覆盖模板与克隆。
+        // 【2026-11-08 修复】此前一律回退 Spine/Skeleton（One/OneMinusSrcAlpha）丢失混合语义：
+        // Screen 槽（如 cg10145_02 的 Light 层）贴图 55% 是不透明黑——游戏里黑=中性（Screen
+        // 混合下不加不减）只显示光斑，回退后黑区直接把背景擦成大黑块（撒旦 h2 胸口黑环）。
+        static readonly (string marker, string shaderName)[] BlendVariantShaders =
+        {
+            ("SkeletonPMAScreen",   "Spine/Blend Modes/Skeleton PMA Screen"),
+            ("SkeletonPMAMultiply", "Spine/Blend Modes/Skeleton PMA Multiply"),
+            ("SkeletonPMAAdditive", "Spine/Blend Modes/Skeleton PMA Additive"),
+        };
+
         public static int FixAllMaterialsInPlace(CgStage stage, Action<string> log)
         {
             var fallback = Shader.Find("Spine/Skeleton");
             if (fallback == null) { log("[mat] 无 Spine/Skeleton 可用，跳过材质替换"); return 0; }
             int fixedCount = 0;
+            int blendCount = 0;
             // 只替换"shader 不支持"的材质 —— bundle 里 Android blob 的游戏 shader / blend 变体；
             // 工程与编辑器自带的材质都是 supported，不会被动到。
             foreach (var m in Resources.FindObjectsOfTypeAll<Material>())
@@ -133,9 +147,22 @@ namespace TkfmPlayer
                 // CgParticles.FixUnsupportedShaders 会因 isSupported=true 跳过，
                 // 同会话第二次加载粒子时就会 ETC1 RGB 不透明渲染（黑区/白块）。
                 if (CgParticles.IsOriginalParticleMaterial(m)) continue;
+
+                // 混合模式变体 → 对应 PMA 混合 shader（保住 Screen/Multiply/Additive 语义）；
+                // 合成 PNG 是 straight RGBA，需开 _STRAIGHT_ALPHA_INPUT 让 frag 先 rgb*=a。
+                Shader target = fallback;
+                foreach (var (marker, shaderName) in BlendVariantShaders)
+                {
+                    if (m.name.IndexOf(marker, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    var s = Shader.Find(shaderName);
+                    if (s != null && s.isSupported) { target = s; blendCount++; }
+                    break;
+                }
+
                 Texture2D mt = null;
                 try { mt = m.mainTexture as Texture2D; } catch { mt = null; }
-                m.shader = fallback;
+                m.shader = target;
+                if (target != fallback) m.EnableKeyword("_STRAIGHT_ALPHA_INPUT");
                 if (mt != null)
                 {
                     var tex = stage.LoadPng(stage.Data.AlphaPngPath(mt.name));
@@ -145,9 +172,11 @@ namespace TkfmPlayer
                 }
                 if (m.IsKeywordEnabled("SPINE_ALPHA_TEXTURE")) m.DisableKeyword("SPINE_ALPHA_TEXTURE");
                 if (m.IsKeywordEnabled("_ALPHATEXTURE_ON")) m.DisableKeyword("_ALPHATEXTURE_ON");
+                if (target != fallback)
+                    log($"[mat] 混合变体 {m.name} -> {target.name}（_STRAIGHT_ALPHA_INPUT）");
                 fixedCount++;
             }
-            log($"[mat] 就地替换不支持 shader 的材质 x{fixedCount}（图集页/blend 变体/renderer 共享同对象）");
+            log($"[mat] 就地替换不支持 shader 的材质 x{fixedCount}（其中混合变体 x{blendCount}；图集页/blend 变体/renderer 共享同对象）");
             return fixedCount;
         }
 
