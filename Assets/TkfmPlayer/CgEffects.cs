@@ -673,7 +673,9 @@ namespace TkfmPlayer
             }
         }
 
-        float GameYToTop(float gameY) => stage.ViewH / 2f - gameY * (stage.ViewH / BulletUiHeight);
+        // 游戏弹幕 y 是画布中心系向上为正；播放器子弹锚定顶边 (0,1)、向下为负。
+        // 上带 lane0（游戏 y=1244）应在顶边下方 1244k 处 → y_top = gameY*k - ViewH/2（负值）。
+        float GameYToTop(float gameY) => gameY * (stage.ViewH / BulletUiHeight) - stage.ViewH / 2f;
 
         async Task SpawnBulletLater(double delayMs, string text, Color color, int size, Bullet b)
         {
