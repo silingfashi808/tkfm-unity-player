@@ -54,8 +54,30 @@ namespace TkfmPlayer
 
         // op61 弹幕
         public double bulletDelay;                   // mBulletScreenDelaySec（累积值）
-        class Bullet { public RectTransform rt; public float speed; public double bornT; public float width; }
-        readonly List<Bullet> bullets = new List<Bullet>();
+        // 游戏真值（反编译 GBulletMgr / Com_BulletText，2026-11-08）：
+        const int BulletLineNum = 10;          // GBulletMgr.LINE_NUM
+        const float BulletYTop = 1244f;        // GBulletMgr.mYTop（InitMgr；画布中心系，上带首行）
+        const float BulletYBottom = -544f;     // GBulletMgr.mYBottom（下带首行）
+        const float BulletYGap = 100f;         // GBulletMgr.mYGap
+        const float BulletMoveSpace = 1004f;   // Com_BulletText.MOVE_SPACE（ctor 常量）
+        const float BulletShowSecs = 2f;       // GBulletMgr.DEFAULT_SHOW_SECS（hide = show + 2）
+        static readonly float[] BulletMoveSpeed = { 1f, 1.5f, 2f };   // GBulletMgr.MOVE_SPEED[EAvgBulletSpeed]
+        class Bullet
+        {
+            public RectTransform rt;           // 延迟到点才生成
+            public double bornT;
+            public int dir;                    // args[3]：0=RtoL 1=LtoR 2=Top 3=Bottom（决定车道带）
+            public double showT, hideT;        // 车道时间窗（真值 hide = show + DEFAULT_SHOW_SECS）
+            public float laneY;                // 车道 y（顶锚定系）
+            public float speed;                // 播放器单位/秒（恒速，与文本宽无关——同车道不追尾的前提）
+            public float width;
+        }
+        readonly List<Bullet> bullets = new List<Bullet>();   // 已生成、在场上的
+        readonly List<Bullet>[] bulletTimeLists =             // 游戏四个 TimeList（Add 即入表，CountBullet 全表重排）
+        {
+            new List<Bullet>(), new List<Bullet>(), new List<Bullet>(), new List<Bullet>(),
+        };
+        int bulletEpoch;                                      // ClearBullets 代数（作废已排队的延迟生成）
 
         public CgEffects(CgStage stage, CgCameraFx camFx, Font font)
         {
@@ -471,7 +493,12 @@ namespace TkfmPlayer
                 var p = b.rt.anchoredPosition;
                 p.x -= b.speed * dt;
                 b.rt.anchoredPosition = p;
-                if (p.x < -(stage.ViewW + b.width)) { UnityEngine.Object.DestroyImmediate(b.rt.gameObject); bullets.RemoveAt(i); }
+                if (p.x < -(stage.ViewW + b.width))
+                {
+                    UnityEngine.Object.DestroyImmediate(b.rt.gameObject);
+                    bullets.RemoveAt(i);
+                    bulletTimeLists[b.dir].Remove(b);   // 真值：UpdateMgr/Recycle 出表；车道在下次 CountBullet 才回收
+                }
             }
         }
 
@@ -597,14 +624,62 @@ namespace TkfmPlayer
             double delayMs = bulletDelay * 1000;
             var color = FromBgrHex(args.Length > 4 ? args[4] : 0xffffff);
             if (string.IsNullOrEmpty(text)) { LogFn($"[bullet] 缺文本 {args[0]}"); return; }
-            int size = Mathf.Clamp(args.Length > 1 ? args[1] : 0, 0, 2);   // args[1]=EAvgBulletSize
-            _ = SpawnBulletLater(delayMs, text, color, size);   // 原始 setTimeout 语义：不受快进压缩
-            LogFn($"[bullet] {args[0]} \"{Trunc(text, 16)}\" delay={delayMs}ms {ColorHex(color)} size={size}");
+            int size = Mathf.Clamp(args.Length > 1 ? args[1] : 0, 0, 2);       // args[1]=EAvgBulletSize
+            int speedIdx = Mathf.Clamp(args.Length > 2 ? args[2] : 0, 0, BulletMoveSpeed.Length - 1);  // args[2]=EAvgBulletSpeed
+            int dir = Mathf.Clamp(args.Length > 3 ? args[3] : 0, 0, 3);        // args[3]=EAvgBulletDir
+            /* 真值：AddBullet 先把弹幕压入 dir 对应的 TimeList（show=累加后的延迟，
+             * hide=show+DEFAULT_SHOW_SECS），DoAvgEvt 随后调 CountBullet→GetStaticPos 全表重排车道。 */
+            var b = new Bullet
+            {
+                dir = dir,
+                showT = bulletDelay,
+                hideT = bulletDelay + BulletShowSecs,
+                speed = BulletMoveSpeed[speedIdx] * BulletMoveSpace * stage.ViewH / BulletUiHeight,
+            };
+            bulletTimeLists[dir].Add(b);
+            RecountLanes(dir);
+            _ = SpawnBulletLater(delayMs, text, color, size, b);   // 原始 setTimeout 语义：不受快进压缩
+            LogFn($"[bullet] {args[0]} \"{Trunc(text, 16)}\" delay={delayMs}ms {ColorHex(color)} size={size} speed={speedIdx} dir={dir} laneY={b.laneY:F1}");
         }
 
-        async Task SpawnBulletLater(double delayMs, string text, Color color, int size)
+        /* GBulletMgr.GetStaticPos（@0x27917AC）逐条移植：列表按入表顺序走，
+         * 与前一条时间窗重叠（show < prev.hide）就换下一道（%LINE_NUM 回绕）；
+         * show 追平 lastHide（此前所有同带弹幕都已收场）则回 0 道。
+         * 车道 y = yBase + lane*yGap，RtoL/Top 用上带(1244,-100)，LtoR/Bottom 用下带(-544,+100)。 */
+        void RecountLanes(int dir)
         {
+            var list = bulletTimeLists[dir];
+            if (list.Count == 0) return;
+            bool topBand = dir == 0 || dir == 2;
+            float yBase = topBand ? BulletYTop : BulletYBottom;
+            float yGap = topBand ? -BulletYGap : BulletYGap;
+            float lastHide = 0f;
+            int lane = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                var b = list[i];
+                if (i == 0) { b.laneY = GameYToTop(yBase); lastHide = b.hideT; continue; }
+                if (b.showT < list[i - 1].hideT) lane = (lane + 1) % BulletLineNum;
+                if (b.showT >= lastHide) { lastHide = b.hideT; lane = 0; }
+                b.laneY = GameYToTop(yBase + lane * yGap);
+            }
+            // SetPosY 对整表生效（含未生成的：生成时用 laneY）
+            foreach (var b in list)
+            {
+                if (b.rt == null) continue;
+                var p = b.rt.anchoredPosition;
+                p.y = b.laneY;
+                b.rt.anchoredPosition = p;
+            }
+        }
+
+        float GameYToTop(float gameY) => stage.ViewH / 2f - gameY * (stage.ViewH / BulletUiHeight);
+
+        async Task SpawnBulletLater(double delayMs, string text, Color color, int size, Bullet b)
+        {
+            int epoch = bulletEpoch;
             if (delayMs > 0) await SleepRawMs(delayMs);
+            if (epoch != bulletEpoch) return;   // 期间 ClearBullets：作废（web 版同款 isConnected 检查）
             var go = new GameObject("bullet", typeof(RectTransform));
             go.layer = CgStage.LayerUi;
             go.transform.SetParent(stage.UiRoot, false);
@@ -623,20 +698,24 @@ namespace TkfmPlayer
             outline.effectDistance = new Vector2(1, -1);         // 同上
             Canvas.ForceUpdateCanvases();
             float w = rt.rect.width;
-            float top = 8 + UnityEngine.Random.Range(0f, 62f);
             rt.anchorMin = new Vector2(0, 1); rt.anchorMax = new Vector2(0, 1);
             rt.pivot = new Vector2(0, 0.5f);
-            rt.anchoredPosition = new Vector2(stage.ViewW, -top);
-            bullets.Add(new Bullet { rt = rt, width = w, speed = (stage.ViewW + w) / 7f, bornT = Now });
-            // web: translateX 0 → -(100vw + 100%)，7s 线性
+            // 真值起点 x = HALF+1（HALF=UI_WIDTH/2），换算到播放器画布 ≈ ViewW+k；y = 车道
+            rt.anchoredPosition = new Vector2(stage.ViewW + stage.ViewH / BulletUiHeight, b.laneY);
+            b.rt = rt;
+            b.bornT = Now;
+            b.width = w;
+            bullets.Add(b);
         }
 
         public void ClearBullets()
         {
             bulletDelay = 0;
+            bulletEpoch++;
             foreach (var b in bullets)
                 if (b.rt != null) UnityEngine.Object.DestroyImmediate(b.rt.gameObject);   // 同上：无头泵帧不会落盘延迟销毁
             bullets.Clear();
+            for (int i = 0; i < bulletTimeLists.Length; i++) bulletTimeLists[i].Clear();
         }
 
         static string Trunc(string s, int n) => string.IsNullOrEmpty(s) ? "" : (s.Length <= n ? s : s.Substring(0, n));
