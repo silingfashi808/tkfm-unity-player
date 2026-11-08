@@ -32,6 +32,10 @@
 //      同日追补（用户截图对齐）：入口按钮改白底深字（游戏"稀有度"按钮配色，UIbtn_005）；
 //      CG 卡行距 12→20；剧本标题字号 24→26；角色条面板底色去除，卡与名字直接浮在
 //      背景上（名字带去灰框、透明背景）。
+//      同日布局均衡（用户指出"视觉中心空、疏密不均"）：删除独立筛选按钮带（112 空
+//      行）——按钮浮到角色条右上角（主区底缘预留 76，同游戏回想界面按钮位置）；
+//      网格内容不足一屏时垂直居中（CenterGridIfNeeded，3 卡角色的卡群推向视口中央）；
+//      总数计数文本移到头部右侧，头部左右均衡。
 //
 // 打开图鉴时暂停剧本（Runner.Paused + AudioListener.pause），关闭恢复。
 
@@ -93,10 +97,8 @@ namespace TkfmPlayer
 
         // 角色条面板总高 = 卡 400 + 顶 padding 8 + viewport 偏移 6 + 名字带 90 ≈ 504
         const float StripHeight = 504f;
-        // 底部露背景边距：角色条 + 筛选按钮带整体从屏幕底边上移这么多（2026-11-08 布局均衡）
+        // 底部露背景边距：角色条从屏幕底边上移这么多（2026-11-08 布局均衡）
         const float BottomGap = 48f;
-        // 筛选按钮带高度（原三行筛选 138 → 单按钮一行）
-        const float FilterBarHeight = 112f;
 
         readonly List<CharEntry> chars = new List<CharEntry>();
         readonly Dictionary<int, CharEntry> byId = new Dictionary<int, CharEntry>();
@@ -121,8 +123,9 @@ namespace TkfmPlayer
         RawImage bgImage;
         RectTransform bgRect;
         RectTransform mainRect, gridContent, stripContent;
-        RectTransform headRect, titleRect, filterBarRect, stripPanelRect;
+        RectTransform headRect, titleRect, filterBtnRect, stripPanelRect;
         RectTransform popupPanel, popupSearchRect;
+        RectTransform gridViewportRt;
         GameObject popupRoot;
         InputField popupSearch;
         ScrollRect gridScroll, stripScroll;
@@ -309,52 +312,20 @@ namespace TkfmPlayer
             trt.anchorMin = new Vector2(0, 0.5f); trt.anchorMax = new Vector2(0, 0.5f);
             trt.pivot = new Vector2(0, 0.5f); trt.sizeDelta = new Vector2(200, 36); trt.anchoredPosition = new Vector2(24, 10);
             title.text = "CG 图鉴";
-            countText = NewText("Count", hrt, font, 14, new Color(0.55f, 0.56f, 0.60f, 1f), TextAnchor.MiddleLeft);
+            countText = NewText("Count", hrt, font, 14, new Color(0.55f, 0.56f, 0.60f, 1f), TextAnchor.MiddleRight);
             var crt = (RectTransform)countText.transform;
-            crt.anchorMin = new Vector2(0, 0.5f); crt.anchorMax = new Vector2(0, 0.5f);
-            crt.pivot = new Vector2(0, 0.5f); crt.sizeDelta = new Vector2(320, 22); crt.anchoredPosition = new Vector2(24, -22);
+            crt.anchorMin = new Vector2(1, 0.5f); crt.anchorMax = new Vector2(1, 0.5f);
+            crt.pivot = new Vector2(1, 0.5f); crt.sizeDelta = new Vector2(320, 22);
+            crt.anchoredPosition = new Vector2(-24, 10);   // 头部右侧（2026-11-08 布局均衡：填头部右空）
             countText.text = $"{chars.Count} 角色 · {TotalSlots} CG";
-
-            // ---- 筛选按钮带（原三行筛选 chips 的位置）：只留右侧"筛选与搜索"按钮，
-            //      点开弹窗（搜索 + 职业/属性/稀有度，对齐游戏 UI_FilterSort 弹窗样式）
-            var filterBar = new GameObject("FilterBar", typeof(RectTransform));
-            filterBar.transform.SetParent(root.transform, false);
-            filterBarRect = (RectTransform)filterBar.transform;
-            filterBarRect.anchorMin = new Vector2(0, 0); filterBarRect.anchorMax = new Vector2(1, 0);
-            filterBarRect.pivot = new Vector2(0.5f, 0);
-            filterBarRect.sizeDelta = new Vector2(0, FilterBarHeight);
-            filterBarRect.anchoredPosition = new Vector2(0, StripHeight + BottomGap);
-
-            var filterBtn = Panel("FilterOpenBtn", filterBar.transform, Color.white);
-            var fbrt = (RectTransform)filterBtn.transform;
-            fbrt.anchorMin = new Vector2(1, 0.5f); fbrt.anchorMax = new Vector2(1, 0.5f);
-            fbrt.pivot = new Vector2(1, 0.5f);
-            fbrt.sizeDelta = new Vector2(240, 76);
-            fbrt.anchoredPosition = new Vector2(-24, 0);
-            var fimg = filterBtn.GetComponent<Image>();
-            var fsp = LoadedSprite("dlg_btn_cancel");
-            if (fsp != null)
-            {
-                fimg.sprite = fsp;
-                fimg.type = Image.Type.Sliced;
-            }
-            // 对齐游戏回想界面"稀有度"入口按钮：白底深字（2026-11-08 截图采样 底#E5E4E5/字#13101F）
-            fimg.color = new Color(1f, 1f, 1f, 1f);
-            var filterBtn2 = filterBtn.AddComponent<Button>();
-            filterBtn2.targetGraphic = fimg;
-            filterBtn2.onClick.AddListener(OpenFilterPopup);
-            filterBtnLabel = NewText("Label", fbrt, LoadHeavyFont(), 30,
-                new Color32(0x13, 0x10, 0x1F, 0xFF), TextAnchor.MiddleCenter);
-            Stretch((RectTransform)filterBtnLabel.transform);
-            filterBtnLabel.text = "筛选与搜索";
 
             // ---- 主区
             var main = Panel("Main", root.transform, new Color(0, 0, 0, 0.15f));
             mainRect = (RectTransform)main.transform;
             Stretch(mainRect);
-            // 角色条 = 卡 400 + 顶 padding 8 + viewport 偏移 6 + 名字带 ~90 = 504
-            // 主区底 = 角色条 504 + 筛选按钮带 112 + 底部露背景边距 48 = 664
-            mainRect.offsetMin = new Vector2(0, StripHeight + FilterBarHeight + BottomGap);
+            // 角色条顶 = 48 + 504 = 552；其上留 76 给筛选入口按钮（浮在主区底缘，同游戏
+            // 回想界面把"稀有度"按钮放在卡列表正上方），主区底 = 552 + 76 = 628
+            mainRect.offsetMin = new Vector2(0, StripHeight + BottomGap + 76);
             mainRect.offsetMax = new Vector2(0, -76);
             main.AddComponent<RectMask2D>();
 
@@ -364,6 +335,7 @@ namespace TkfmPlayer
             gridScroll = gridGo.GetComponent<ScrollRect>();
             var gridViewport = Panel("Viewport", gridGo.transform, new Color(0, 0, 0, 0));
             var gvrt = (RectTransform)gridViewport.transform;
+            gridViewportRt = gvrt;
             Stretch(gvrt);
             gridViewport.AddComponent<RectMask2D>();
             gridContent = new GameObject("Content", typeof(RectTransform), typeof(GridLayoutGroup), typeof(ContentSizeFitter)).GetComponent<RectTransform>();
@@ -442,6 +414,31 @@ namespace TkfmPlayer
             stripScroll.horizontal = true; stripScroll.vertical = false;
             stripScroll.movementType = ScrollRect.MovementType.Elastic;
             stripScroll.scrollSensitivity = 40; stripScroll.inertia = true;
+
+            // ---- 筛选与搜索入口按钮：浮在角色条右上角（主区底缘之下、条带之上），
+            //      同游戏回想界面"稀有度"按钮的位置；白底深字（UIbtn_005）
+            var filterBtn = Panel("FilterOpenBtn", root.transform, Color.white);
+            var fbrt = (RectTransform)filterBtn.transform;
+            filterBtnRect = fbrt;
+            fbrt.anchorMin = new Vector2(1, 0); fbrt.anchorMax = new Vector2(1, 0);
+            fbrt.pivot = new Vector2(1, 0);
+            fbrt.sizeDelta = new Vector2(240, 64);
+            fbrt.anchoredPosition = new Vector2(-24, StripHeight + BottomGap + 6);
+            var fimg = filterBtn.GetComponent<Image>();
+            var fsp = LoadedSprite("dlg_btn_cancel");
+            if (fsp != null)
+            {
+                fimg.sprite = fsp;
+                fimg.type = Image.Type.Sliced;
+            }
+            fimg.color = new Color(1f, 1f, 1f, 1f);
+            var filterBtn2 = filterBtn.AddComponent<Button>();
+            filterBtn2.targetGraphic = fimg;
+            filterBtn2.onClick.AddListener(OpenFilterPopup);
+            filterBtnLabel = NewText("Label", fbrt, LoadHeavyFont(), 28,
+                new Color32(0x13, 0x10, 0x1F, 0xFF), TextAnchor.MiddleCenter);
+            Stretch((RectTransform)filterBtnLabel.transform);
+            filterBtnLabel.text = "筛选与搜索";
 
             if (chars.Count > 0) selectedId = chars[0].id;
             BuildPopup();
@@ -1066,6 +1063,7 @@ namespace TkfmPlayer
         void BuildGrid()
         {
             if (gridContent == null) return;
+            grid.padding.top = 12;   // 视觉居中会在尾部改写，先复位（见 CenterGridIfNeeded）
             for (int i = gridContent.childCount - 1; i >= 0; i--)
             {
                 var go = gridContent.GetChild(i).gameObject;
@@ -1180,7 +1178,25 @@ namespace TkfmPlayer
                 btn.onClick.AddListener(() => Play(sid));
             }
             LayoutRebuilder.ForceRebuildLayoutImmediate(gridContent);
+            CenterGridIfNeeded();
             gridScroll.verticalNormalizedPosition = 1f;
+        }
+
+        // 网格内容不足一屏时上下均分留白（2026-11-08：修复"视觉中心空"——
+        // 常见角色只有 3 个槽，卡片原先顶在一头，主区下半是大片空背景）。
+        // 做法 = 加大 GridLayoutGroup 顶 padding 把内容推向视口垂直中央；
+        // 内容超屏时不动（padding.top 已在 BuildGrid 开头复位为 12）。
+        void CenterGridIfNeeded()
+        {
+            if (gridViewportRt == null || gridContent == null) return;
+            float vh = gridViewportRt.rect.height;
+            float contentH = gridContent.rect.height;
+            if (vh <= 1f || contentH <= 0f) return;
+            float childrenH = contentH - grid.padding.top - grid.padding.bottom;
+            float free = vh - childrenH - grid.padding.bottom;
+            if (free <= 48f) return;   // 内容基本占满（或超出），保持顶对齐可滚动
+            grid.padding.top = Mathf.Max(12, (int)(free / 2f));
+            LayoutRebuilder.ForceRebuildLayoutImmediate(gridContent);
         }
 
         void BuildGridEmptyCell(int slot, float cellW, float cellH)
@@ -1334,7 +1350,7 @@ namespace TkfmPlayer
             }
             Add("head", headRect);
             Add("title", titleRect);
-            Add("filterBar", filterBarRect);
+            Add("filterBtn", filterBtnRect);
             Add("main", mainRect);
             Add("strip", stripPanelRect);
             if (IsFilterPopupOpen)

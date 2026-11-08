@@ -67,12 +67,15 @@ public static class CgGallerySmoke
             if (rects.TryGetValue("head", out var rHead) && rects.TryGetValue("title", out var rTitle))
                 Check("layout-title-in-head", rTitle.yMin >= rHead.yMin - 1 && rTitle.yMax <= rHead.yMax + 1,
                     $"{rTitle.yMin:F0}..{rTitle.yMax:F0} in {rHead.yMin:F0}..{rHead.yMax:F0}");
-            if (rects.TryGetValue("head", out var rHead2) && rects.TryGetValue("filterBar", out var rBar)
+            if (rects.TryGetValue("head", out var rHead2) && rects.TryGetValue("filterBtn", out var rBtn)
                 && rects.TryGetValue("main", out var rMain) && rects.TryGetValue("strip", out var rStrip))
             {
                 Check("layout-main-under-head", rMain.yMax <= rHead2.yMin + 1f, $"{rMain.yMax:F0}<={rHead2.yMin:F0}");
-                Check("layout-bar-under-main", rBar.yMax <= rMain.yMin + 1f, $"{rBar.yMax:F0}<={rMain.yMin:F0}");
-                Check("layout-strip-under-bar", rStrip.yMax <= rBar.yMin + 1f, $"{rStrip.yMax:F0}<={rBar.yMin:F0}");
+                // 2026-11-08：筛选带删除；主区底 = 条带顶 + 76 的按钮预留行，按钮浮在条带右上角
+                Check("layout-main-meets-strip", rStrip.yMax <= rMain.yMin + 1f,
+                    $"strip.yMax={rStrip.yMax:F0} <= main.yMin={rMain.yMin:F0}");
+                Check("layout-btn-above-strip", rBtn.yMin >= rStrip.yMax - 1f && rBtn.yMax <= rMain.yMin + 1f,
+                    $"btn {rBtn.yMin:F0}..{rBtn.yMax:F0} strip.yMax={rStrip.yMax:F0} main.yMin={rMain.yMin:F0}");
                 if (rects.TryGetValue("gridCard0", out var rCard))
                     Check("layout-card-in-main", rCard.xMin >= rMain.xMin - 1 && rCard.xMax <= rMain.xMax + 1
                         && rCard.yMin >= rMain.yMin - 1 && rCard.yMax <= rMain.yMax + 1,
