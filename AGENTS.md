@@ -34,14 +34,14 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 |---|---|---|
 | `CgRunner.cs` | execute() 主循环 + 全部 op 分派 + 打字机/推进/自动/快进 + **StartScript 开场应用（D21：PlayMusic(initBgm) + initBg≠0 时 SetAvgBg）** + **说话人 `ResolveSpeaker` / 已播放台词 / `AbortScript` 跳过卸载 / `Modal` 模态冻结 / `VoiceKindOf` 人声路由** | op 语义必须与 web 播放器 `work/player/src/main.js` 逐行对应；阻塞/非阻塞规则在注释里有机器码出处；开场时序出处 d__321.MoveNext @0x21afadc–0x21afc14；说话人分支出处 DoTalk @0x2164f5c（docs §9.1）；**人声只认 `soundID` ∈ {1, ≥100001}，且 `≥100001` 与 CG 内的 `1` 走 3D 槽（`1` 的 3D 还要求 CG 已创建，`≥100001` 门只查 CG 模式）**（`VoiceKindOf`，docs §9.2；语料 0:115818 / 1:27134 / 2..100000:10 不出声 / ≥100001:2969），起播句语音与 op16 切 CG 前都要 `audio.StopVoiceBox()`（真值 `DoTalk @0x21652b0`/`@0x21652fc`、`ShowCGPic @0x216e474`）；**快进 = `Time.timeScale=10` + 强制 auto（真值 set_GoSpeedMode @0x21622EC），不是压 sleep**——旧口径只压缩等待、相机补间照旧 1× 走，实测快进下 83%~93% 镜头指令到不了目标值（docs §10.1 D29）；快进时推进门 `max(1400, 语音+300)` 再单独 ÷3（`FfAdvanceDivisor`，只缩门不动时钟，整段模拟 305.4→183.7s）；**对白 UI 走 `EnsureDialog` 懒建**——`Headless` 是调用方在构造之后用对象初始化器置的，构造期建 UI 会把原版贴图/画布拖进批跑 |
 | `CgCameraFx.cs` | 相机 rig + 四条独立补间 + 32 种 Ease + mode5 运动视差 + 震动 | op26/20/21/22/27/28 的 mode 边界（0..5 / 0..4）；**越界 = 冻结该通道**（Kill 在 cmp 之前，docs §10.1 D15） |
-| `CgPage.cs` | 单页：prefab 实例化、Slot_nn 编号表+装载期硬关、op23/24/25/64/65 | **`FixAllMaterialsInPlace()` 是就地替换**——不要改回"克隆赋回 renderer"（会被 mesh 重建覆盖成品红） |
-| `CgStage.cs` | 三相机分层、背景/遮罩精灵、bundle 加载（剥前缀）、抓帧 | op33 遮罩要 `FitMask()` 铺满；`Background`/`Censors` 节点禁用逻辑 |
+| `CgPage.cs` | 单页：prefab 实例化、Slot_nn 编号表+装载期硬关、op23/24/25/64/65 | **`FixAllMaterialsInPlace()` 是就地替换**——不要改回"克隆赋回 renderer"（会被 mesh 重建覆盖成品红）；**`RemoveCensorSlotMaterials()`（D24 二次修）是幂等静态方法**，op16 复用路径/角色显示激活后必须重跑（`SkeletonRendererCustomMaterials.OnEnable` 每次激活都会把马赛克槽位材质灌回来）；**初始动画回退 `initial_animation || animations[0]`（2026-11-08 对齐 web main.js:788，unity-cg-player.md §14.1）**——152 页 initial_animation=""（如 cg10401），删了回退就停 setup pose"退化成图片" |
+| `CgStage.cs` | 三相机分层、背景/遮罩精灵、bundle 加载（剥前缀）、抓帧 | op33 遮罩要 `FitMask()` 铺满；`Background`/`Censors` 节点禁用逻辑；页背景成功加载打 `[bg] page <名>`（2026-11-08 背景真值审计依赖该日志，缺失侧 `[bg] 缺失`） |
 | `CgEffects.cs` | op12 全 mode、op33 补间、op61 弹幕 | 2/3→13/15 归一化；Out 组阻塞、In 组不阻塞 |
 | `CgAudioSys.cs` | op10 BGM / op1 语音 / op11/29/30/31 + **人声两个单槽 `voiceSource`/`voice3DSource`（真值 `mVoiceBox 0x180` / `m3DVoiceBox 0x188`）+ `StopVoiceBox()` + 快进静音 `SpeedMode`** + **`StopEverything()`（换剧本/跳过：BGM+循环轨+单发+人声全停，并递增 `gen` 作废在途的异步加载）** | headless 只记账（Enabled=false）；语音时长用 manifest 实测值；**任何"协程加载完再起播"的回调都必须带 `g != gen` 守卫**，否则跳过剧本后还能听见刚跳掉那句的语音；人声两槽**另有槽级请求号 `voiceReq2D`/`voiceReq3D`**（`StopVoiceBox` 一并前进）——异步加载乱序落地时按过期**丢弃**，回调里不能掐槽 occupant（旧句未缓存、新句缓存命中同步起播时，旧句完成回调会把新句杀掉让旧句复活，2026-11-07 审查修）；**同时只允许一段人声**：`PlayVoice`/`PlayVoice3D` 起播前先掐自己槽里的上一条（真值 `DoTalk @0x21652b0`/`@0x21652fc` 先调 `StopVoiceBox @0x216d2c0`，docs §9.2）——旧实现每句新建音源不管旧的，正常播放会叠音，那条结论是错的；**快进不出声**：`SpeedMode` 下直接返回时长不建音源（真值 `PlayVoice @0x216d654` 的 `mGoSpeedMode` 早退），语音时长仍要返回，否则推进门会塌；**已知同类隐患（未修，2026-11-07 审查记录）**：`PlayBgm` 与 `PlayLoopInternal` 的 LoadClip 回调存在同款"乱序落地杀掉新槽"竞态——旧 BGM/循环轨未缓存（异步下载）而新的一条缓存命中同步起播时，旧请求的完成回调会破坏新槽（BGM：`bgmSource = NewSource(...)` 直接覆盖引用，旧音源泄漏且照播 = 双 BGM；循环轨：`StopLoopInternal(key)` 把新槽掐掉），触发条件苛刻（同剧本两条不同 BGM/循环轨背靠背且前者未缓存），修法同人声两槽的槽级请求号 |
 | `CgData.cs` | manifest/剧本/文本/音频索引 + **`charnames_<lang>.json` 角色名表（`GetCharName`，50000/10000 双号段互查）** | 剧本 JSON 是 `[i, op, [args...]]`；数据目录定位顺序 env → 文件 → 默认路径；名字表随 `LoadText(lang)` 换语言重载 |
 | `CgEase.cs` | DOTween Ease 0..31 + 循环类型 | 数值照官方实现，别"优化" |
 | `CgParticles.cs` | op51-55/62 粒子：TParticle 等价、三挂载点、组播 Random/Loop/PingPong、EffectItem 自动停止 | 无头必须 ManualSim（Simulate 会把系统置 paused，守卫用自维护 playing）；PC shader 兜底 Legacy Shaders/Particles/Additive |
-| `CgActors.cs` | 角色层：op2 ShowActor（9 kind + DelayedCall 推进）、op17/63/66、GSpineCharObj 等价、cb 两层解析+cb00000 兜底、SetColor 非说话者×0.5 | actorRoot 桥接缩放 1600/2688，op 内保持剧本原值；GColor 解色 r=低字节（D18）；mActorPosAy/滑入起点/showScale [未取到]→校准（PosPresets/ActorShowHeightGamePx）；**只装载本剧本 actorAy 命中的 cb bundle**（名字索引用 `GetAllAssetNames`，prefab 用 `LoadAsset` 单取）——全量 287 个 cb 一律 `LoadAllAssets` 会因 2048² 贴图瞬间 OOM（2026-11-06） |
+| `CgActors.cs` | 角色层：op2 ShowActor（9 kind + DelayedCall 推进）、op17/63/66、GSpineCharObj 等价、cb 两层解析+cb00000 兜底、SetColor 非说话者×0.5 | actorRoot 桥接缩放 1600/2688，op 内保持剧本原值；GColor 解色 r=低字节（D18）；mActorPosAy/滑入起点/showScale [未取到]→校准（PosPresets/ActorShowHeightGamePx）；**只装载本剧本 actorAy 命中的 cb bundle**（名字索引用 `GetAllAssetNames`，prefab 用 `LoadAsset` 单取）——全量 287 个 cb 一律 `LoadAllAssets` 会因 2048² 贴图瞬间 OOM（2026-11-06）；**cb 的马赛克槽位材质覆盖在装载+三处显示激活点兜底移除**（D24 二次修，cb prefab 预配置 `Mosaic_Vagina→M_SpineChar_Mosaic`，Lv3 皮肤会装马赛克网格） |
 | `CgHeadlessSession.cs` | 自泵帧无头会话：时钟/spine Update/抓帧/逐 pc 快照/dump/视频 | `Frame()` 的推进顺序 = web 的 requestAnimationFrame 顺序；**逐 pc 快照在 `Runner.Tick` 之前取**（D22：上一帧状态变化先过本帧 `SAnim.Update`，否则记到 setup 姿态）；spine 速度只走 `animDt`（dt×Speed），`SAnim.timeScale` 只放快进因子（D22 修 Speed² 双乘） |
 | `CgPlayerBootstrap.cs` | 交互入口（Play 模式）+ 键位；装配 CgGallery（`G` 开关图鉴、`Esc` 关闭；Play 指定剧本时 `OpenGalleryOnStart=false`）。`N` 顺序翻、**`B` 随机跳**——走 `CgData.AllScriptIds()`（scripts/savg*.json 全量 2262，图鉴的 page_scripts 只有 419），目视抽检用。**`J` 已播放剧本、`X` 跳过剧本、`SkipScript()`**（对白框三键的同款落点）；`LoadDialogueFont()` 取原版 Noto | 与无头会话共享 Runner/Stage；**点击落在 UI 上（`EventSystem.IsPointerOverGameObject`）时不得推进剧本**，否则点 ▶/SKIP/≡ 会顺带跳过一句；面板打开时输入整体不透传 |
 | `CgDialogUi.cs` | **对白框 + 已播放剧本（2026-11-06）**：原版 `UI_Avg/CanvasTextBack`（`UIbak_002` 竖向黑渐变底、`TextName` #E5A9D3/54、`TextTalk` 白/48+黑描边）与右下三键 `BtnAuto(▶)/BtnSkip(SKIP)/BtnLog(≡)`，外加 `CanvasLog` 复刻的已播放台词面板（说话人+正文+语音重播+滚动+关闭）；素材读 `webPublic/ui`（APK 读 `dataRoot/ui`）的 `ui_avg_*.png` + `dialogue_skin.json` | **一切按 1242 设计宽换算 `scale = 画布宽/1242`**（`CanvasTextBack` 本体是 1844×800，两侧 overscan）：旧实现写死 640px 宽 + 34px 字号，在 1080/1920 屏上就是"没到最右就提前换行 + 字号偏小"；字体是工程内 `Resources/Fonts/NotoSansCJKtc-Medium.otf`（原版正文同款）；无头只建隐藏 Text，不建画布 |
@@ -199,8 +199,20 @@ python work/player/tools/compare_unity_baseline.py   # 30 项全 PASS 为干净
    PlayerLoop，延迟销毁永不落盘，被"销毁"的色带层/旧页面会一直渲染（CgEffects/CgPage 已改）。
 5. 剧本 JSON 顶层是对象（cmds 在 `cmds` 键下）；manifest `prefab` 字段不带 `.prefab` 扩展名。
 6. Censors 节点 = 运行时贴图（马赛克），按游戏默认禁用；无贴图 renderer 兜底禁用。
+   **【D24 二次修，2026-11-08】** prefab 里 `SkeletonRendererCustomMaterials` 的马赛克
+   槽位覆盖（`Mosaic_* → M_CG_Mosaic` / cb 的 `Mosaic_Vagina → M_SpineChar_Mosaic`）
+   **每次 GameObject 激活都会被 `OnEnable` 重新灌回 `CustomSlotMaterials`**——只在
+   Create 时摘除一次不够：op16 复用页面重新显示（D23 路径）后马赛克材质回归，
+   回退 shader + 不透明纯黑 Mosaic 贴图 = 阴部/阴茎黑色实心块（savg11853 实锤）。
+   修法：`CgPage.RemoveCensorSlotMaterials()`（静态幂等）在 op16 两条复用路径
+   （CgRunner）+ cb 装载/三处显示激活点（CgActors）重跑。详见
+   `work/out/unity-cg-player.md` §十三。
 7. spine-csharp 3.8 的 `Atlas.pages` 是私有字段（反射取）；`Skeleton` 没有 `SetSkinByName`（用 `SetSkin(string)`）。
 8. 视频抓帧配速：Frame 每帧推进 dt×Speed 模拟秒，每 `round(2/Speed)` 帧取 1 帧 = 恒 30fps。
+11. **export_unity.py 大 bundle × 多进程会 MemoryError**（jobs=10 实锤）：`f.read()+data[1:]`
+    的整段复制翻倍内存 —— 已改 `seek(1)` 跳前缀零复制；worker 对 MemoryError 单包兜底，
+    完成标记（`alpha_png/_done/`）+ 版本标记（`_exporter_version.txt`）支持断点续跑与
+    算法升版自动全量重导（2026-11-08，§十三/13.7）。
 
 ## 五、外部引用（不在本仓库）
 

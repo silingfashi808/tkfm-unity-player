@@ -85,12 +85,18 @@ namespace TkfmPlayer
          * 只移除 renderer 的 CustomSlotMaterials 里 censor/mosaic 条目：
          * - 保留 CustomMaterialOverride（dmm 页面替换，如 02→02_dmm）不动；
          * - 不禁用组件/不清 atlas 覆盖，避免误伤 dmm 变体；
-         * - LateUpdate 重建 mesh，submesh 重新取默认页材质。 */
-        void DisableCensorSlotMaterials()
+         * - LateUpdate 重建 mesh，submesh 重新取默认页材质。
+         * 【2026-11-08 二次修】摘除只做一次不够：op16 复用页面重新显示时 GameObject
+         * 重新激活 → SkeletonRendererCustomMaterials.OnEnable 会把 M_CG_Mosaic 重新灌回
+         * CustomSlotMaterials（此时 FixAllMaterialsInPlace 早已跑完，马赛克材质保持
+         * 回退 shader + 不透明纯黑 Mosaic 贴图 → 阴部/阴茎位置渲染成黑色实心块，
+         * savg11853 实锤）。所以每次页面重新显示/角色显示后都要重跑本方法；
+         * 方法本身幂等（只删匹配条目），静态化供 CgActors 复用。 */
+        public static void RemoveCensorSlotMaterials(SkeletonAnimation sa, Action<string> log)
         {
-            if (SAnim == null) return;
+            if (sa == null) return;
             var remove = new List<Spine.Slot>();
-            foreach (var kv in SAnim.CustomSlotMaterials)
+            foreach (var kv in sa.CustomSlotMaterials)
             {
                 var m = kv.Value;
                 if (m == null) continue;
@@ -102,12 +108,18 @@ namespace TkfmPlayer
             }
             foreach (var slot in remove)
             {
-                SAnim.CustomSlotMaterials.Remove(slot);
-                LogFn($"[mat] 移除 censor/mosaic 槽位材质 {slot.Data.Name}");
+                sa.CustomSlotMaterials.Remove(slot);
+                log($"[mat] 移除 censor/mosaic 槽位材质 {slot.Data.Name}");
             }
-            SAnim.LateUpdate();
-            LogFn($"[mat] censor/mosaic 槽位材质已移除（slot={SAnim.CustomSlotMaterials.Count}, "
-                + $"atlas={SAnim.CustomMaterialOverride.Count}）");
+            if (remove.Count > 0) sa.LateUpdate();
+            log($"[mat] censor/mosaic 槽位材质已移除（slot={sa.CustomSlotMaterials.Count}, "
+                + $"atlas={sa.CustomMaterialOverride.Count}）");
+        }
+
+        public void DisableCensorSlotMaterials()
+        {
+            if (SAnim == null) return;
+            RemoveCensorSlotMaterials(SAnim, LogFn);
         }
 
         // 【关键】mesh 重建（SkeletonRenderer.LateUpdate）会把材质从"源头"重新赋回 renderer：
@@ -236,8 +248,11 @@ namespace TkfmPlayer
             Skeleton.UpdateWorldTransform();
 
             var anim = Meta.initialAnimation;
+            if (string.IsNullOrEmpty(anim) && Meta.animations.Count > 0)
+                anim = Meta.animations[0];   // web showPage 同款回退（main.js:788）；152 页 initial_animation=""（如 cg10401）
             if (!string.IsNullOrEmpty(anim) && Skeleton.Data.FindAnimation(anim) != null)
                 State.SetAnimation(0, anim, true);
+            LogFn($"[anim] init={anim ?? "(none)"} initialAnimation=\"{Meta.initialAnimation}\" track0={(State.GetCurrent(0) != null ? State.GetCurrent(0).Animation.Name : "-")}");
 
             BuildSlotIdxList();
         }

@@ -889,6 +889,9 @@ namespace TkfmPlayer
                     cgModeOpen = true;
                     actors.HideAll();
                     ApplyCgLoadCamera(args, inDict: true);
+                    /* 【D24 二次修】重新激活会让 SkeletonRendererCustomMaterials.OnEnable 把
+                     * M_CG_Mosaic 重新灌回 CustomSlotMaterials（不重跑就是阴部/阴茎黑块） */
+                    stage.Page.DisableCensorSlotMaterials();
                     LogFn($"[cg] 重新显示 cg{id}（机位照跑）");
                 }
                 return;
@@ -912,6 +915,8 @@ namespace TkfmPlayer
                 stage.SetWorldVisible(true);
                 actors.HideAll();                 // OpenCGMode(true) → 固定动作 HideAllActor
                 ApplyCgLoadCamera(args, inDict: true);
+                /* 【D24 二次修】同上：复用页面重新激活后马赛克槽位材质会被 OnEnable 灌回 */
+                stage.Page.DisableCensorSlotMaterials();
                 LogFn($"[cg] 重新显示 {key}（复用现有页面，不重置 Slot_nn）");
                 return;
             }

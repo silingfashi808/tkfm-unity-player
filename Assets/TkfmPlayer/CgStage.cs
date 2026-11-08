@@ -269,6 +269,7 @@ namespace TkfmPlayer
             pageBgSprite.sprite = MakeSprite(tex);
             pageBgSprite.enabled = true;
             FitBackground();
+            LogFn($"[bg] page {page.background} tex={tex.name} {tex.width}x{tex.height}");
         }
 
         public void ClearPageBackground()
