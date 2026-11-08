@@ -46,6 +46,16 @@ public static class CgGallerySmoke
             Check("total-slots", gallery.TotalSlots == 621, gallery.TotalSlots);             // 槽位真值 = Femdom_C 调教房间表：642 房 - 16 空（doneAvgID=0）- 2 非图鉴角色
             gallery.Open();
             Check("visible", gallery.Visible);
+            // 背景 = 魔王寝室 bg0009（op9 同源，1024×2048；gallery/bg/bg0009.png → avgbg 兜底）
+            Check("gallery-bg", gallery.BackgroundTexture != null
+                    && gallery.BackgroundTexture.width == 1024 && gallery.BackgroundTexture.height == 2048,
+                gallery.BackgroundTexture != null
+                    ? $"{gallery.BackgroundTexture.width}x{gallery.BackgroundTexture.height}" : "null");
+            // 名字带字体 = 思源黑体 Heavy（SourceHanSansCN-Heavy.otf）
+            Check("sel-name-heavy-font",
+                System.Text.RegularExpressions.Regex.IsMatch(gallery.SelNameFontName ?? "", "heavy",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase),
+                gallery.SelNameFontName);
             Check("strip-cards", gallery.StripCardCount == 212, gallery.StripCardCount);
             Check("textures-loaded", gallery.LoadedTextureCount >= 210, gallery.LoadedTextureCount);
             Check("grid-nonempty", gallery.GridCardCount == 3, gallery.GridCardCount);
@@ -72,6 +82,11 @@ public static class CgGallerySmoke
                 if (rects.TryGetValue("stripCard0", out var rSc))
                     Check("layout-stripcard-in-strip", rSc.yMin >= rStrip.yMin - 1 && rSc.yMax <= rStrip.yMax + 1
                         && rSc.height <= rStrip.height, $"{rSc.height:F0}<={rStrip.height:F0}");
+                // 2026-11-08：角色条/筛选整体上移 BottomGap，屏幕底边要露出一条背景
+                Check("layout-strip-lifted", rStrip.yMin > 0.5f, rStrip.yMin);
+                Check("layout-gap-under-strip", rFilters.yMin - rStrip.yMax >= -1f
+                    && rStrip.yMin >= 0.5f && rFilters.yMax <= rMain.yMin + 1f,
+                    $"strip.yMin={rStrip.yMin:F0} filters={rFilters.yMin:F0}..{rFilters.yMax:F0} main.yMin={rMain.yMin:F0}");
             }
 
             // 角色卡属性控件（2026-11-07）：属性竖线 + 稀有度字样 + 职业图标（游戏解包图形）

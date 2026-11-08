@@ -15,6 +15,12 @@
 // 星级不做（用户裁决）。卡内无文字，名字带只显示当前选中角色（游戏唯一 CJK 字体
 // NotoSansCJKtc-Medium 48 号白字）。
 //
+// 2026-11-08 三处改版：① 加魔王寝室背景（op9 ChangeBgPic bg0009 = 凯萨的寝室，
+// gallery/bg/bg0009.png，cover 等比盖满 + 45% 压暗层，缺失时退回原近黑底）；
+// ② 名字带字体换思源黑体 Heavy（SourceHanSansCN-Heavy.otf，工程内 Resources——
+// 游戏自带的 CJK 动态字体只有 Medium 一档）；③ 底部角色条/筛选整体上移
+// BottomGap，屏幕底边露出一条背景，布局更均衡。
+//
 // 打开图鉴时暂停剧本（Runner.Paused + AudioListener.pause），关闭恢复。
 
 using System;
@@ -69,10 +75,13 @@ namespace TkfmPlayer
         CgRunner runner;
         Font font;
         Font gameFont;
+        Font heavyFont;
         string galleryRoot;
 
         // 角色条面板总高 = 卡 400 + 顶 padding 8 + viewport 偏移 6 + 名字带 90 ≈ 504
         const float StripHeight = 504f;
+        // 底部露背景边距：角色条 + 筛选整体从屏幕底边上移这么多（2026-11-08 布局均衡）
+        const float BottomGap = 48f;
 
         readonly List<CharEntry> chars = new List<CharEntry>();
         readonly Dictionary<int, CharEntry> byId = new Dictionary<int, CharEntry>();
@@ -89,6 +98,8 @@ namespace TkfmPlayer
 
         // UI
         GameObject canvasGo, root;
+        RawImage bgImage;
+        RectTransform bgRect;
         RectTransform mainRect, gridContent, stripContent;
         RectTransform headRect, titleRect, searchRect, filtersRect, stripPanelRect;
         ScrollRect gridScroll, stripScroll;
@@ -204,8 +215,24 @@ namespace TkfmPlayer
             if (UnityEngine.Object.FindObjectOfType<EventSystem>() == null)
                 new GameObject("EventSystem", typeof(EventSystem), typeof(StandaloneInputModule));
 
-            root = Panel("GalleryRoot", canvasGo.transform, new Color(0.035f, 0.035f, 0.05f, 1f));
+            root = new GameObject("GalleryRoot", typeof(RectTransform));
+            root.transform.SetParent(canvasGo.transform, false);
             Stretch((RectTransform)root.transform);
+
+            // 背景：魔王寝室（bg0009，op9 ChangeBgPic 同源贴图，avgbg 解包 PNG）。
+            // 竖图 1024×2048，窗口横竖不定 → cover 等比盖满、居中裁边（见 UpdateBgSize）。
+            var bgGo = new GameObject("Bg", typeof(RectTransform), typeof(RawImage));
+            bgGo.transform.SetParent(root.transform, false);
+            bgRect = (RectTransform)bgGo.transform;
+            bgImage = bgGo.GetComponent<RawImage>();
+            bgImage.raycastTarget = true;   // 与原 root Image 同职责：挡住对底层的点击
+            var bgTex = LoadBgTexture();
+            bgImage.texture = bgTex;
+
+            // 压暗层：替代原 root 的近黑底色，保证标题/筛选/网格文字可读；背景缺失时全量兜底
+            var scrim = Panel("Scrim", root.transform,
+                bgTex != null ? new Color(0.02f, 0.02f, 0.035f, 0.45f) : new Color(0.035f, 0.035f, 0.05f, 1f));
+            Stretch((RectTransform)scrim.transform);
 
             // ---- 顶部：标题 / 计数 / 搜索 / 关闭
             var head = Panel("Head", root.transform, new Color(0.09f, 0.08f, 0.11f, 0.98f));
@@ -257,7 +284,7 @@ namespace TkfmPlayer
             filtersRect = (RectTransform)filtersGo.transform;
             filtersRect.anchorMin = new Vector2(0, 0); filtersRect.anchorMax = new Vector2(1, 0);
             filtersRect.pivot = new Vector2(0.5f, 0); filtersRect.sizeDelta = new Vector2(0, 138);
-            filtersRect.anchoredPosition = new Vector2(0, StripHeight);
+            filtersRect.anchoredPosition = new Vector2(0, StripHeight + BottomGap);
             BuildFilterRows(filtersRect);
 
             // ---- 主区
@@ -265,8 +292,8 @@ namespace TkfmPlayer
             mainRect = (RectTransform)main.transform;
             Stretch(mainRect);
             // 角色条 = 卡 400 + 顶 padding 8 + viewport 偏移 6 + 名字带 ~90 = 504
-            // 主区底 = 角色条 504 + 筛选面板 138 = 642
-            mainRect.offsetMin = new Vector2(0, StripHeight + 138);
+            // 主区底 = 角色条 504 + 筛选面板 138 + 底部露背景边距 48 = 690
+            mainRect.offsetMin = new Vector2(0, StripHeight + 138 + BottomGap);
             mainRect.offsetMax = new Vector2(0, -76);
             main.AddComponent<RectMask2D>();
 
@@ -315,10 +342,11 @@ namespace TkfmPlayer
             var sprt = (RectTransform)stripPanel.transform;
             stripPanelRect = sprt;
             sprt.anchorMin = new Vector2(0, 0); sprt.anchorMax = new Vector2(1, 0);
-            sprt.pivot = new Vector2(0.5f, 0); sprt.sizeDelta = new Vector2(0, StripHeight); sprt.anchoredPosition = Vector2.zero;
+            sprt.pivot = new Vector2(0.5f, 0); sprt.sizeDelta = new Vector2(0, StripHeight);
+            sprt.anchoredPosition = new Vector2(0, BottomGap);   // 底边上移，露出一条背景
 
-            // 名字带：只显示当前选中角色（游戏为 NotoSansCJKtc-Medium 48 白字，左对齐）
-            var selName = NewText("SelName", sprt, LoadGameFont(), 48, Color.white, TextAnchor.LowerLeft);
+            // 名字带：只显示当前选中角色（思源黑体 Heavy 48 白字，左对齐；原为游戏 Medium）
+            var selName = NewText("SelName", sprt, LoadHeavyFont(), 48, Color.white, TextAnchor.LowerLeft);
             var snrt = (RectTransform)selName.transform;
             snrt.anchorMin = new Vector2(0, 0); snrt.anchorMax = new Vector2(1, 0);
             snrt.pivot = new Vector2(0, 0); snrt.sizeDelta = new Vector2(-52, 84); snrt.anchoredPosition = new Vector2(26, 12);
@@ -493,6 +521,7 @@ namespace TkfmPlayer
             if (selectedId < 0 || !vis.Any(c => c.id == selectedId))
                 selectedId = vis.Count > 0 ? vis[0].id : -1;
             if (rebuildStrip) BuildStrip(vis);
+            UpdateBgSize();
             BuildGrid();
         }
 
@@ -600,6 +629,37 @@ namespace TkfmPlayer
             // 游戏唯一 CJK 动态字体（font_assets_all bundle 解包，工程内 Resources）
             if (gameFont == null) gameFont = CgPlayerBootstrap.LoadDialogueFont();
             return gameFont != null ? gameFont : font;
+        }
+
+        // 名字带：思源黑体 Heavy（Source Han Sans CN Heavy，工程内 Resources/Fonts）。
+        // 游戏自带只有 NotoSansCJKtc-Medium 一档，Heavy 是外加资源；缺失退回游戏字体。
+        Font LoadHeavyFont()
+        {
+            if (heavyFont == null) heavyFont = Resources.Load<Font>("Fonts/SourceHanSansCN-Heavy");
+            return heavyFont != null ? heavyFont : LoadGameFont();
+        }
+
+        // 背景：魔王寝室（bg0009）。gallery/bg/ 是图鉴随包资产（webPublic / playerdata 各一份），
+        // 兜底 avgbg/bg0009.png（playerdata 的 op9 背景全集，export_unity.py 产物）。
+        Texture2D LoadBgTexture()
+            => LoadTex("gallery/bg/bg0009.png") ?? LoadTex("avgbg/bg0009.png");
+
+        // 背景 cover 缩放：等比放大盖满根画布、居中裁边（RawImage 无 preserveAspect，自己算）。
+        // 画布 match-height，设计空间里只有宽度会变 → 跟着主区宽度 watcher 重算即可。
+        void UpdateBgSize()
+        {
+            if (bgImage == null || bgRect == null || bgImage.texture == null) return;
+            var prt = bgRect.parent as RectTransform;
+            if (prt == null) return;
+            float w = prt.rect.width, h = prt.rect.height;
+            if (w <= 1f || h <= 1f) return;
+            float tw = bgImage.texture.width, th = bgImage.texture.height;
+            float s = Mathf.Max(w / tw, h / th);
+            bgRect.anchorMin = new Vector2(0.5f, 0.5f);
+            bgRect.anchorMax = new Vector2(0.5f, 0.5f);
+            bgRect.pivot = new Vector2(0.5f, 0.5f);
+            bgRect.sizeDelta = new Vector2(tw * s, th * s);
+            bgRect.anchoredPosition = Vector2.zero;
         }
 
         static Color RarityColor(int rarity)
@@ -868,6 +928,7 @@ namespace TkfmPlayer
             if (mainRect != null && Mathf.Abs(mainRect.rect.width - lastMainWidth) > 2f)
             {
                 lastMainWidth = mainRect.rect.width;
+                UpdateBgSize();
                 if (gridContent != null && gridContent.childCount > 0) BuildGrid();
             }
         }
@@ -893,6 +954,8 @@ namespace TkfmPlayer
         public int GridCardCount => gridContent != null ? gridContent.childCount : 0;
         public int SelectedCharacter => selectedId;
         public string SelectedCharacterName => selNameText != null ? selNameText.text : "";
+        public Texture2D BackgroundTexture => bgImage != null ? bgImage.texture as Texture2D : null;
+        public string SelNameFontName => selNameText != null && selNameText.font != null ? selNameText.font.name : "";
         public int LoadedTextureCount => texCache.Count(t => t.Value != null);
         public int ActiveElement => activeElement;
         public int ActiveRarity => activeRarity;
