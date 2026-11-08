@@ -582,6 +582,12 @@ namespace TkfmPlayer
 
         // ================================================================ op61 弹幕
 
+        // 游戏真值（反编译）：GBulletMgr.FONT_SIZE[EAvgBulletSize] = { Default 80, Big 100, Small 60 }。
+        // 数组初值经 Roslyn 隐藏字段 SHA256 命名验证；UI_Avg.prefab 弹幕模板 BulletText 的
+        // Text.fontSize=80（=Default 档）双重确认。画布逻辑高 GConst.UI_HEIGHT = 2688。
+        static readonly int[] BulletFontSize = { 80, 100, 60 };
+        const float BulletUiHeight = 2688f;
+
         public void AddBullet(int[] args, string text, CgData data)
         {
             if (args.Length < 6) { LogFn($"[bullet] argc={args.Length} < 6，游戏里不执行"); return; }
@@ -591,11 +597,12 @@ namespace TkfmPlayer
             double delayMs = bulletDelay * 1000;
             var color = FromBgrHex(args.Length > 4 ? args[4] : 0xffffff);
             if (string.IsNullOrEmpty(text)) { LogFn($"[bullet] 缺文本 {args[0]}"); return; }
-            _ = SpawnBulletLater(delayMs, text, color);   // 原始 setTimeout 语义：不受快进压缩
-            LogFn($"[bullet] {args[0]} \"{Trunc(text, 16)}\" delay={delayMs}ms {ColorHex(color)}");
+            int size = Mathf.Clamp(args.Length > 1 ? args[1] : 0, 0, 2);   // args[1]=EAvgBulletSize
+            _ = SpawnBulletLater(delayMs, text, color, size);   // 原始 setTimeout 语义：不受快进压缩
+            LogFn($"[bullet] {args[0]} \"{Trunc(text, 16)}\" delay={delayMs}ms {ColorHex(color)} size={size}");
         }
 
-        async Task SpawnBulletLater(double delayMs, string text, Color color)
+        async Task SpawnBulletLater(double delayMs, string text, Color color, int size)
         {
             if (delayMs > 0) await SleepRawMs(delayMs);
             var go = new GameObject("bullet", typeof(RectTransform));
@@ -604,16 +611,16 @@ namespace TkfmPlayer
             var rt = (RectTransform)go.transform;
             var txt = go.AddComponent<Text>();
             txt.font = uiFont;
-            txt.fontSize = 22;
-            txt.fontStyle = FontStyle.Bold;
+            txt.fontSize = Mathf.RoundToInt(BulletFontSize[size] * stage.ViewH / BulletUiHeight);
+            txt.fontStyle = FontStyle.Normal;   // BulletText 模板无加粗
             txt.color = color;
             txt.horizontalOverflow = HorizontalWrapMode.Overflow;
             txt.verticalOverflow = VerticalWrapMode.Overflow;
             txt.raycastTarget = false;
             txt.text = text;
             var outline = go.AddComponent<Outline>();
-            outline.effectColor = Color.black;
-            outline.effectDistance = new Vector2(2, -2);
+            outline.effectColor = new Color(0f, 0f, 0f, 0.5f);   // BulletText 模板 Outline
+            outline.effectDistance = new Vector2(1, -1);         // 同上
             Canvas.ForceUpdateCanvases();
             float w = rt.rect.width;
             float top = 8 + UnityEngine.Random.Range(0f, 62f);
