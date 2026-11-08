@@ -44,24 +44,58 @@ namespace TkfmPlayer
             page.InitSkeleton();
             page.DisableCensorSlotMaterials();
             page.FixAllMaterialsInPlace();
+            page.SetupPageBackgrounds();
             page.DisableTexturelessRenderers();
             return page;
         }
 
-        // prefab 自带的 Background 节点（cgbg 四边形）由 Stage 用精灵另画（cover 铺满、不随镜头），
-        // 这里禁用原节点，避免游戏 shader 回退后的材质参与取景/统计。
-        // Censors（马赛克遮罩）同理：贴图由游戏运行时按 CgMosaicFlag 指派、包内没有，
+        // Censors（马赛克遮罩）：贴图由游戏运行时按 CgMosaicFlag 指派、包内没有，
         // 游戏默认关马赛克 → 与游戏语义一致地禁用（开着会渲染成品红块）。
+        // Background 节点【不再在此禁用】：2026-11-07 第一次修把节点禁掉、Stage 用正交
+        // 精灵 cover 铺满——黑块没了，但 op22/28 相机 roll 时背景不再跟着转（游戏里
+        // 一个相机渲染 spine+背景四边形，一起转；小萤 h3 savg10413 实测）。现在由
+        // SetupPageBackgrounds() 把节点接回 CG 相机世界（见该处注释）。
         // 【2026-11-07】prefab 里的同名背景节点会被 Unity 重命名成 "Background (1)" 等
         // （cg10301/cg10312 有第二个 cgbg 四边形，贴 cgbg10301b_rgb，不在 manifest.background 里）。
-        // 旧实现精确匹配 "Background" 只禁掉第一个：漏掉的重名节点带着无 alpha 的 ETC_RGB4
-        // 贴图 + 回退成黑的游戏材质渲染成不透明黑矩形，相机 roll 一转就是"斜着的黑块
-        // 挡住人物半边身体"（savg10301）。这里按前缀 + 序号后缀一并禁用，与 Background/
-        // Censors 同款处理，且不误伤 BackgroundEffect 之类以 Background 开头的合法节点。
+        // 名字匹配保持"精确 Background + Background (N)"，不误伤 BackgroundEffect 之类。
         void DisableNonContentNodes()
         {
-            // Background：由 Stage 用精灵另画；Censors：马赛克贴图由游戏运行时指派、包内没有，
-            // 游戏默认关马赛克。censor 渲染器可能挂在子节点上，所以按名字模式扫整个层级。
+            // Censors：马赛克贴图由游戏运行时指派、包内没有，游戏默认关马赛克。
+            // censor 渲染器可能挂在子节点上，所以按名字模式扫整个层级。
+            foreach (var t in Root.GetComponentsInChildren<Transform>(true))
+            {
+                if (t == null) continue;
+                var n = t.gameObject.name;
+                bool isCensor = n.ToLowerInvariant().Contains("censor") || n.ToLowerInvariant().Contains("mosaic");
+                if (isCensor)
+                {
+                    t.gameObject.SetActive(false);
+                    LogFn($"[prefab] 禁用节点 {n}");
+                }
+            }
+        }
+
+        // 页背景四边形（SetupPageBackgrounds 启用的），供显隐切换/探针统计
+        public readonly List<Renderer> PageBgRenderers = new List<Renderer>();
+
+        /* 页背景真值（2026-11-08 第二次修）：prefab 自带的 Background 节点回到 CG 相机世界。
+         * 游戏结构 = 一个透视相机渲染 spine + 背景四边形（prefab 子节点，几何各页不同：
+         * cg10412 z=15/scale600、cg10301 主背景 z=200/scale1050、cg10301 Background (1)
+         * z=-20/scale320×700 是前景遮挡层），op22/28 roll、op20 pan、op21 push（写
+         * transCG 即 worldRoot，四边形随动）、op27 fov 全部同时作用于两者——这就是
+         * "人物转背景也转"的机制（UI_Avg.DoCgSetRotate 机器码 6 处全部写 mCgCameraTrans）。
+         *
+         * 材质：节点原材质是包内游戏 cgbg shader（FixAllMaterialsInPlace 已回退，但那是
+         * PMA 语义）+ ETC1 无 alpha 贴图。这里换成 Sprites/Default（straight alpha、Unlit）
+         * + alpha_png 直通 PNG；贴图名取自节点原材质 _MainTex（含 Background (1) 的
+         * cgbg10301b_rgb 这类 manifest 外的层）。PNG 缺失 → 节点保持禁用（沿用缺失口径）。
+         *
+         * 队列：z>0 的四边形 renderQueue=2000——先于 spine（queue 3000）画。原因：contain
+         * 取景（首个 op26 前的整页适配）把相机拉得很远，透视距离排序会把远景四边形排到
+         * spine 之后盖住人物；队列顺序不依赖距离，contain/rig 两种取景都稳。z<=0 的
+         * 前景层（Background (1) z=-20）保留默认队列按距离排序，正确地盖在人物前面。 */
+        void SetupPageBackgrounds()
+        {
             foreach (var t in Root.GetComponentsInChildren<Transform>(true))
             {
                 if (t == null) continue;
@@ -69,13 +103,38 @@ namespace TkfmPlayer
                 bool isBg = n == "Background"
                     || (n.StartsWith("Background (", StringComparison.Ordinal)
                         && n.EndsWith(")", StringComparison.Ordinal));
-                bool isCensor = n.ToLowerInvariant().Contains("censor") || n.ToLowerInvariant().Contains("mosaic");
-                if (isBg || isCensor)
+                if (!isBg) continue;
+                if (!t.gameObject.activeSelf)
                 {
-                    t.gameObject.SetActive(false);
-                    LogFn($"[prefab] 禁用节点 {n}");
+                    LogFn($"[bg] 节点 {n} prefab 原始即禁用（游戏侧不渲染），保持不动");
+                    continue;
                 }
+                var r = t.GetComponent<Renderer>() ?? t.GetComponentInChildren<Renderer>(true);
+                var texName = r != null && r.sharedMaterial != null && r.sharedMaterial.mainTexture != null
+                    ? r.sharedMaterial.mainTexture.name : null;
+                var tex = texName == null ? null : Stage.LoadPng(Stage.Data.AlphaPngPath(texName));
+                if (r == null || tex == null)
+                {
+                    t.gameObject.SetActive(false);      // 无材质/无直通 PNG：沿用"不渲染"口径
+                    LogFn($"[bg] 节点 {n} 无直通 PNG（{(texName ?? "无材质")}），保持禁用");
+                    continue;
+                }
+                r.gameObject.SetActive(true);
+                var mat = new Material(Shader.Find("Sprites/Default"))
+                {
+                    mainTexture = tex,
+                    name = "TkfmPageBg_" + texName,
+                };
+                if (t.localPosition.z > 0f) mat.renderQueue = 2000;
+                r.sharedMaterial = mat;
+                PageBgRenderers.Add(r);
+                LogFn($"[bg] quad {n} tex={texName} {tex.width}x{tex.height} z={t.localPosition.z:F0} queue={mat.renderQueue}");
             }
+        }
+
+        public void SetPageBackgroundsVisible(bool v)
+        {
+            foreach (var r in PageBgRenderers) if (r != null) r.enabled = v;
         }
 
         /* 【D24】prefab 的 SkeletonRendererCustomMaterials 会把 censor/mosaic 材质

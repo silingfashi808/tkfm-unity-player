@@ -1,8 +1,10 @@
 // 舞台：三相机分层渲染 + 背景层/遮罩层 + 材质回退 + 帧抓取。
 //
 // 层级（对齐 web 播放器 [avgBgLayer, bgLayer, maskSprite, worldLayer] + 顶上的 FX/对白）：
-//   BgCamera (ortho, depth -10, 清屏黑)  : Layer20 —— avgBg(op9) / 页面背景(cgbg) / op33 BgMask
-//   CgCamera (persp, depth -9, 清深度)   : Layer21 —— CG 骨架（真相机，op20/21/22/26/27 驱动）
+//   BgCamera (ortho, depth -10, 清屏黑)  : Layer20 —— avgBg(op9) / op33 BgMask
+//   CgCamera (persp, depth -9, 清深度)   : Layer21 —— CG 骨架 + 页面背景四边形（prefab
+//       Background 节点，CgPage.SetupPageBackgrounds 启用；op22/28 roll、op20 pan、
+//       op21 push、op27 fov 全部同时作用于 spine 与背景——游戏同构，背景随镜头转）
 //   UiCanvas (ScreenSpaceCamera, depth -8): Layer22 —— fade/flash/百叶窗/弹幕/对白/HUD
 // 逻辑分辨率 720×H：ortho 相机 orthographicSize=H/2 → 1 world unit = 1 逻辑像素。
 using System;
@@ -256,20 +258,15 @@ namespace TkfmPlayer
             AvgBgLoaded = null;
         }
 
-        // 页面背景：cgbg<pageid>（manifest.background，已导出 straight PNG）
+        // 页背景：2026-11-08 起由 prefab 的 Background 节点直出（CgPage.SetupPageBackgrounds，
+        // 世界空间四边形挂在 Page.Root 下，随 CG 相机 roll/pan/push/fov 一起动——游戏同构）。
+        // 本方法只负责清掉旧的正交精灵路径（页背景不再走 bgCamera，避免与四边形叠画）。
         public void SetPageBackground(PageMeta page)
         {
             if (pageBgSprite != null)
             {
                 pageBgSprite.enabled = false;
             }
-            if (string.IsNullOrEmpty(page.background)) return;
-            var tex = LoadPng(data.AlphaPngPath(Path.GetFileNameWithoutExtension(page.background)));
-            if (tex == null) { LogFn($"[bg] 缺失 {page.background}"); return; }
-            pageBgSprite.sprite = MakeSprite(tex);
-            pageBgSprite.enabled = true;
-            FitBackground();
-            LogFn($"[bg] page {page.background} tex={tex.name} {tex.width}x{tex.height}");
         }
 
         public void ClearPageBackground()

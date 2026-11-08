@@ -1004,15 +1004,16 @@ public static class CgPlayerProbe
                   $"cleared2={cleared2} gen={cAudio.Generation}");
         }
 
-        // ---------------- 非内容节点禁用（savg10301 / cg10301 黑块回归）
-        // prefab 里同名背景节点被 Unity 重命名成 "Background (1)"；旧实现精确匹配 "Background"
-        // 只禁掉第一个，第二个带着无 alpha 的 ETC_RGB4 材质渲染成不透明黑矩形 —— 相机 roll
-        // 一转就是"斜着的黑块挡住半边身体"。三条断言互为守卫：确实存在重名节点（样本有效）、
-        // 非内容节点全禁用、主 spine 仍在（防止"整页禁掉"式假阳性）。
+        // ---------------- 背景节点接回相机世界（savg10301 / cg10301 黑块回归，2026-11-08 二次修）
+        // 历史：第一次修（11-07）把 Background/Background (1) 全禁掉、Stage 用正交精灵另画——
+        // 黑块没了，但 op22/28 相机 roll 时背景不再跟着转（游戏=一个相机渲染 spine+四边形）。
+        // 二次修：节点接回 CG 相机世界，Sprites/Default + alpha_png 直通 PNG 消灭黑块的真病因
+        // （无 alpha ETC1 + 回退黑材质）。四条断言互为守卫：确实存在重名节点（样本有效）、
+        // censor/mosaic 仍禁用、双背景四边形启用且带直通 PNG 材质、前景/背景按 z 分队列。
         var bgMeta = s2.Data.GetPage("cg10301");
         if (bgMeta == null)
         {
-            Check("cg10301 非内容节点全禁用", false, "页面元数据缺失");
+            Check("cg10301 背景节点接回相机世界", false, "页面元数据缺失");
         }
         else
         {
@@ -1020,26 +1021,61 @@ public static class CgPlayerProbe
             try { bgPage = CgPage.Create(s2.Stage, bgMeta); }
             catch (Exception e)
             {
-                Check("cg10301 非内容节点全禁用", false, $"装载失败 {e.GetType().Name}: {e.Message}");
+                Check("cg10301 背景节点接回相机世界", false, $"装载失败 {e.GetType().Name}: {e.Message}");
             }
             if (bgPage != null)
             {
                 var rs = bgPage.Root.GetComponentsInChildren<Renderer>(true);
-                var live = rs.Where(r => r != null && r.gameObject.activeInHierarchy && r.enabled
-                                && (r.gameObject.name == "Background"
-                                    || (r.gameObject.name.StartsWith("Background (", StringComparison.Ordinal)
-                                        && r.gameObject.name.EndsWith(")", StringComparison.Ordinal))
-                                    || r.gameObject.name.IndexOf("censor", StringComparison.OrdinalIgnoreCase) >= 0
+                var censorLive = rs.Where(r => r != null && r.gameObject.activeInHierarchy && r.enabled
+                                && (r.gameObject.name.IndexOf("censor", StringComparison.OrdinalIgnoreCase) >= 0
                                     || r.gameObject.name.IndexOf("mosaic", StringComparison.OrdinalIgnoreCase) >= 0))
                             .Select(r => r.gameObject.name).Distinct().ToArray();
-                Check("cg10301 非内容节点全禁用（含 Background (1)）", live.Length == 0,
-                      $"仍启用=[{string.Join(",", live)}]");
+                Check("cg10301 censor/mosaic 节点全禁用", censorLive.Length == 0,
+                      $"仍启用=[{string.Join(",", censorLive)}]");
                 bool hasRenamed = rs.Any(r => r != null
                     && r.gameObject.name.StartsWith("Background (", StringComparison.Ordinal));
                 Check("cg10301 存在重名背景节点（回归样本有效）", hasRenamed, $"found={hasRenamed}");
+                var bgRends = bgPage.PageBgRenderers.Where(r => r != null).ToArray();
+                var bgDesc = string.Join(",", System.Linq.Enumerable.Select(bgRends,
+                    r => r.gameObject.name + ":" + r.sharedMaterial.mainTexture.name
+                       + ":q" + r.sharedMaterial.renderQueue
+                       + ":z" + (int)r.transform.localPosition.z));
+                Check("cg10301 双背景四边形启用且带直通 PNG（相机世界）",
+                    bgRends.Length == 2
+                    && bgRends.All(r => r.sharedMaterial.shader.name == "Sprites/Default"
+                        && r.sharedMaterial.mainTexture != null),
+                    $"count={bgRends.Length} [{bgDesc}]");
+                var zBg = bgRends.FirstOrDefault(r => r.transform.localPosition.z > 0);
+                var zFg = bgRends.FirstOrDefault(r => r.transform.localPosition.z <= 0);
+                Check("cg10301 背景/前景分层队列（z>0=2000 先于 spine，z<=0 默认按距离盖人物）",
+                    zBg != null && zFg != null
+                    && zBg.sharedMaterial.renderQueue == 2000
+                    && zFg.sharedMaterial.renderQueue >= 3000,
+                    $"bg={zBg?.sharedMaterial.renderQueue} fg={zFg?.sharedMaterial.renderQueue}");
                 bool spineAlive = rs.Any(r => r != null && r.gameObject.activeInHierarchy
                     && r.enabled && r.gameObject.name == "CG");
                 Check("cg10301 主 spine 渲染器保留（守卫全禁假阳性）", spineAlive, $"CG active={spineAlive}");
+
+                // —— op22 roll 带动页背景（二次修的核心行为）——
+                // 同机位只转 rot、遮住 spine 只留背景四边形，背景像素必须变化。
+                // 旧实现背景在正交 bgCamera 精灵上，roll 不影响它 = "角色转背景不转"（小萤 h3）。
+                {
+                    var cgT = bgPage.Root.transform.Find("CG");
+                    var spineRends = cgT != null
+                        ? cgT.GetComponentsInChildren<Renderer>(true).Where(r => r != null).ToArray()
+                        : Array.Empty<Renderer>();
+                    foreach (var r in spineRends) r.enabled = false;      // 只留背景四边形
+                    var camfx2 = s2.Stage.camFx;
+                    camfx2.CamApplyNow(0, 0, 1, 0, 60);                    // 进 rig 模式（rot=0）
+                    var sumA = s2.Stage.Capture();
+                    camfx2.CamSetRot(40);                                  // 只改 roll
+                    var sumB = s2.Stage.Capture();
+                    long dA = sumA.rSum + sumA.gSum + sumA.bSum, dB = sumB.rSum + sumB.gSum + sumB.bSum;
+                    Check("op22 相机 roll 带动页背景（同机位只转 rot，背景像素必须变化）",
+                        Math.Abs(dB - dA) > 1000,
+                        $"RGB 和 {dA} -> {dB}（Δ{dB - dA}，spine 已隐藏，变化只能来自背景四边形）");
+                    foreach (var r in spineRends) r.enabled = true;
+                }
                 bgPage.Destroy();
             }
         }
