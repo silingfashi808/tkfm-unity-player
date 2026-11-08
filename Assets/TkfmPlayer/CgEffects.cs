@@ -653,7 +653,7 @@ namespace TkfmPlayer
             bool topBand = dir == 0 || dir == 2;
             float yBase = topBand ? BulletYTop : BulletYBottom;
             float yGap = topBand ? -BulletYGap : BulletYGap;
-            float lastHide = 0f;
+            double lastHide = 0;
             int lane = 0;
             for (int i = 0; i < list.Count; i++)
             {
