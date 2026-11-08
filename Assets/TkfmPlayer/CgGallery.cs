@@ -29,6 +29,9 @@
 //      面板下方 UIbtn_029 菱形 X 关闭。节标题横条 = UIbak_032 × 游戏 tint
 //      rgba(0.302,0.278,0.522,0.118)（prefab 序列化真值）；面板文字全用思源宋体 Heavy。
 //      交互 = 实时生效（点选即筛选，确定仅关闭；恢复默认清空全部）。
+//      同日追补（用户截图对齐）：入口按钮改白底深字（游戏"稀有度"按钮配色，UIbtn_005）；
+//      CG 卡行距 12→20；剧本标题字号 24→26；角色条面板底色去除，卡与名字直接浮在
+//      背景上（名字带去灰框、透明背景）。
 //
 // 打开图鉴时暂停剧本（Runner.Paused + AudioListener.pause），关闭恢复。
 
@@ -329,18 +332,19 @@ namespace TkfmPlayer
             fbrt.sizeDelta = new Vector2(240, 76);
             fbrt.anchoredPosition = new Vector2(-24, 0);
             var fimg = filterBtn.GetComponent<Image>();
-            var fsp = LoadedSprite("dlg_btn_dark");
+            var fsp = LoadedSprite("dlg_btn_cancel");
             if (fsp != null)
             {
                 fimg.sprite = fsp;
                 fimg.type = Image.Type.Sliced;
             }
-            // 暗色 = 游戏 Sort 按钮 tint（截图采样 #3D4243；UIbtn_007 原图是白底，游戏里代码调色）
-            fimg.color = new Color(0.239f, 0.259f, 0.263f, 1f);
+            // 对齐游戏回想界面"稀有度"入口按钮：白底深字（2026-11-08 截图采样 底#E5E4E5/字#13101F）
+            fimg.color = new Color(1f, 1f, 1f, 1f);
             var filterBtn2 = filterBtn.AddComponent<Button>();
             filterBtn2.targetGraphic = fimg;
             filterBtn2.onClick.AddListener(OpenFilterPopup);
-            filterBtnLabel = NewText("Label", fbrt, LoadHeavyFont(), 30, Color.white, TextAnchor.MiddleCenter);
+            filterBtnLabel = NewText("Label", fbrt, LoadHeavyFont(), 30,
+                new Color32(0x13, 0x10, 0x1F, 0xFF), TextAnchor.MiddleCenter);
             Stretch((RectTransform)filterBtnLabel.transform);
             filterBtnLabel.text = "筛选与搜索";
 
@@ -367,7 +371,7 @@ namespace TkfmPlayer
             gridContent.anchorMin = new Vector2(0, 1); gridContent.anchorMax = new Vector2(1, 1);
             gridContent.pivot = new Vector2(0.5f, 1); gridContent.sizeDelta = new Vector2(0, 0); gridContent.anchoredPosition = Vector2.zero;
             grid = gridContent.gameObject.GetComponent<GridLayoutGroup>();
-            grid.cellSize = new Vector2(672, 242); grid.spacing = new Vector2(0, 12);
+            grid.cellSize = new Vector2(672, 242); grid.spacing = new Vector2(0, 20);   // 2026-11-08 12→20（适当放大间距）
             grid.padding = new RectOffset(16, 16, 12, 12);
             grid.childAlignment = TextAnchor.UpperCenter;
             grid.constraint = GridLayoutGroup.Constraint.FixedColumnCount;
@@ -394,8 +398,11 @@ namespace TkfmPlayer
             ert.sizeDelta = new Vector2(0, 60); ert.anchoredPosition = Vector2.zero;
             emptyText.text = "没有匹配的角色";
 
-            // ---- 底部角色条（对齐游戏回想界面：上方卡列表 + 下方选中角色名字带）
-            var stripPanel = Panel("Strip", root.transform, new Color(0.075f, 0.07f, 0.09f, 0.99f));
+            // ---- 底部角色条（对齐游戏回想界面：上方卡列表 + 下方选中角色名字带）。
+            //      2026-11-08：面板底色去除（用户要求名字带去灰框、透明背景）——
+            //      卡与名字直接浮在魔王寝室背景上，同游戏截图。
+            var stripPanel = new GameObject("Strip", typeof(RectTransform));
+            stripPanel.transform.SetParent(root.transform, false);
             var sprt = (RectTransform)stripPanel.transform;
             stripPanelRect = sprt;
             sprt.anchorMin = new Vector2(0, 0); sprt.anchorMax = new Vector2(1, 0);
@@ -1142,9 +1149,9 @@ namespace TkfmPlayer
                     else raw.color = new Color(0.13f, 0.12f, 0.15f);
                 }
 
-                // 标题：右下角、字号 24、一半压住预览图一半露在外（对齐游戏回想列表样式），
+                // 标题：右下角、字号 26（2026-11-08 用户要求 +2）、一半压住预览图一半露在外（对齐游戏回想列表样式），
                 // 黑描边保证图上可读；剧本编号/句数/共演说明已去除（2026-11-07 用户要求）
-                var tt = NewText("Title", rt, LoadGameFont(), 24, new Color(0.95f, 0.93f, 0.88f), TextAnchor.MiddleRight);
+                var tt = NewText("Title", rt, LoadGameFont(), 26, new Color(0.95f, 0.93f, 0.88f), TextAnchor.MiddleRight);
                 var trt = (RectTransform)tt.transform;
                 trt.anchorMin = new Vector2(0, 0); trt.anchorMax = new Vector2(1, 0);
                 trt.pivot = new Vector2(0.5f, 0.5f);
@@ -1162,7 +1169,7 @@ namespace TkfmPlayer
                 var brt = (RectTransform)tbg.transform;
                 brt.anchorMin = new Vector2(1, 0); brt.anchorMax = new Vector2(1, 0);
                 brt.pivot = new Vector2(1, 0.5f);
-                brt.sizeDelta = new Vector2(tt.preferredWidth + 28f, 34f);
+                brt.sizeDelta = new Vector2(tt.preferredWidth + 28f, 36f);   // 高随字号 26 调 36
                 brt.anchoredPosition = new Vector2(-13, cg.previewNative ? cellH - 1f - imgH : 22f);
                 var bimg = tbg.GetComponent<Image>();
                 bimg.color = new Color(0.32f, 0.30f, 0.31f, 0.6f);
