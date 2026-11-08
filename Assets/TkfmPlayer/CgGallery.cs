@@ -15,11 +15,20 @@
 // 星级不做（用户裁决）。卡内无文字，名字带只显示当前选中角色（游戏唯一 CJK 字体
 // NotoSansCJKtc-Medium 48 号白字）。
 //
-// 2026-11-08 三处改版：① 加魔王寝室背景（op9 ChangeBgPic bg0009 = 凯萨的寝室，
-// gallery/bg/bg0009.png，cover 等比盖满 + 45% 压暗层，缺失时退回原近黑底）；
-// ② 名字带字体换思源黑体 Heavy（SourceHanSansCN-Heavy.otf，工程内 Resources——
-// 游戏自带的 CJK 动态字体只有 Medium 一档）；③ 底部角色条/筛选整体上移
-// BottomGap，屏幕底边露出一条背景，布局更均衡。
+// 2026-11-08 第 12 轮（大改版）：
+//   ① 魔王寝室背景（op9 ChangeBgPic bg0009 = 凯萨的寝室，gallery/bg/bg0009.png，
+//      cover 等比盖满 + 45% 压暗层，缺失时退回原近黑底）；
+//   ② 名字带字体 = 思源宋体 CN Heavy（SourceHanSerifCN-Heavy.otf，工程内 Resources——
+//      第 11 轮误用思源黑体，按用户指正换成宋体；游戏自带 CJK 动态字体只有 Medium）；
+//   ③ 底部角色条/筛选整体上移 BottomGap，屏幕底边露出一条背景；
+//   ④ 筛选+搜索合并弹窗（对齐游戏 UI_FilterSort"筛选排序"弹窗）：
+//      原顶部搜索框、底部三行筛选 chips 全部删除，原筛选位置只留右侧"筛选与搜索"
+//      按钮（UIbtn_007 暗色 9-slice）；点击弹窗 = 背板 + UIbak_045 面板 + 顶部搜索
+//      + 职业/属性/稀有度三节（UIicon_008..012 菱形职业、UIicon_013..017 属性、
+//      UIicon_055 家族稀有度字样，N 灰显不可点），底部 恢复默认/确定（UIbtn_005/006）、
+//      面板下方 UIbtn_029 菱形 X 关闭。节标题横条 = UIbak_032 × 游戏 tint
+//      rgba(0.302,0.278,0.522,0.118)（prefab 序列化真值）；面板文字全用思源宋体 Heavy。
+//      交互 = 实时生效（点选即筛选，确定仅关闭；恢复默认清空全部）。
 //
 // 打开图鉴时暂停剧本（Runner.Paused + AudioListener.pause），关闭恢复。
 
@@ -61,13 +70,14 @@ namespace TkfmPlayer
             public string note;
         }
 
-        class Chip
+        // 弹窗里的一枚筛选按钮（职业/属性 = 菱形图标，稀有度 = 字样按钮）
+        class DlgToggle
         {
-            public string group;
             public int value;
-            public Button button;
-            public Text text;
-            public Image bg;
+            public RectTransform rt;
+            public RawImage icon;       // 字样/图标
+            public Image bg;            // 稀有度按钮底板（图标类为 null）
+            public bool disabled;
         }
 
         CgPlayerBootstrap boot;
@@ -80,14 +90,20 @@ namespace TkfmPlayer
 
         // 角色条面板总高 = 卡 400 + 顶 padding 8 + viewport 偏移 6 + 名字带 90 ≈ 504
         const float StripHeight = 504f;
-        // 底部露背景边距：角色条 + 筛选整体从屏幕底边上移这么多（2026-11-08 布局均衡）
+        // 底部露背景边距：角色条 + 筛选按钮带整体从屏幕底边上移这么多（2026-11-08 布局均衡）
         const float BottomGap = 48f;
+        // 筛选按钮带高度（原三行筛选 138 → 单按钮一行）
+        const float FilterBarHeight = 112f;
 
         readonly List<CharEntry> chars = new List<CharEntry>();
         readonly Dictionary<int, CharEntry> byId = new Dictionary<int, CharEntry>();
         readonly Dictionary<string, List<FilterOption>> filters = new Dictionary<string, List<FilterOption>>();
         readonly Dictionary<string, Texture2D> texCache = new Dictionary<string, Texture2D>();
-        readonly List<Chip> chips = new List<Chip>();
+        readonly Dictionary<string, Sprite> spriteCache = new Dictionary<string, Sprite>();
+        readonly Dictionary<string, Vector4> dlgBorders = new Dictionary<string, Vector4>();
+        readonly List<DlgToggle> dlgKind = new List<DlgToggle>();
+        readonly List<DlgToggle> dlgProp = new List<DlgToggle>();
+        readonly List<DlgToggle> dlgRare = new List<DlgToggle>();
 
         int selectedId = -1;
         int activeElement, activeRarity, activeKind;
@@ -95,21 +111,25 @@ namespace TkfmPlayer
         bool dirty;
         float rebuildAt;
         float lastMainWidth = -1f;
+        bool suppressSearchEvent;
 
         // UI
         GameObject canvasGo, root;
         RawImage bgImage;
         RectTransform bgRect;
         RectTransform mainRect, gridContent, stripContent;
-        RectTransform headRect, titleRect, searchRect, filtersRect, stripPanelRect;
+        RectTransform headRect, titleRect, filterBarRect, stripPanelRect;
+        RectTransform popupPanel, popupSearchRect;
+        GameObject popupRoot;
+        InputField popupSearch;
         ScrollRect gridScroll, stripScroll;
         GridLayoutGroup grid;
         Text charNameText, charMetaText, countText, emptyText;
-        Text selNameText;
-        InputField searchInput;
+        Text selNameText, filterBtnLabel;
         readonly Dictionary<int, Image> stripCards = new Dictionary<int, Image>();
 
         public bool Visible { get; private set; }
+        public bool IsFilterPopupOpen => popupRoot != null && popupRoot.activeSelf;
 
         // ================================================================ 初始化
 
@@ -195,6 +215,45 @@ namespace TkfmPlayer
                 byId[ch.id] = ch;
             }
             Debug.Log($"[TKFM] [gallery] {chars.Count} 角色 / {TotalSlots} CG · root={galleryRoot}");
+            LoadDlgBorders();
+        }
+
+        // 弹窗 9-slice 边距（export_gallery_ui.py 写入 gallery/ui/ui.json 的 borders，
+        // Unity border 语义 = (l, b, r, t)；缺文件时用 panel/bar 的手工定值兜底）
+        void LoadDlgBorders()
+        {
+            Vector4 Fallback(string key) => key switch
+            {
+                "dlg_panel" => new Vector4(24, 24, 24, 24),
+                "dlg_bar" => new Vector4(20, 20, 20, 20),
+                "dlg_soft" => new Vector4(16, 16, 16, 16),
+                "dlg_rarebg" => new Vector4(8, 8, 8, 8),
+                "dlg_btn_dark" => new Vector4(30, 30, 30, 30),
+                "dlg_btn_ok" => new Vector4(24, 12, 24, 12),
+                "dlg_btn_cancel" => new Vector4(24, 12, 24, 12),
+                _ => new Vector4(0, 0, 0, 0),
+            };
+            foreach (var k in new[] { "dlg_panel", "dlg_bar", "dlg_soft", "dlg_rarebg",
+                     "dlg_btn_dark", "dlg_btn_ok", "dlg_btn_cancel" })
+                dlgBorders[k] = Fallback(k);
+            if (galleryRoot == null) return;
+            var p = Path.Combine(galleryRoot, "gallery/ui/ui.json");
+            if (!File.Exists(p)) return;
+            try
+            {
+                var jo = JObject.Parse(File.ReadAllText(p));
+                if (jo["borders"] is JObject bs)
+                    foreach (var kv in bs)
+                    {
+                        var a = kv.Value as JArray;
+                        if (a != null && a.Count == 4)
+                            dlgBorders[kv.Key] = new Vector4((float)a[0], (float)a[1], (float)a[2], (float)a[3]);
+                    }
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[TKFM] [gallery] ui.json 解析失败，弹窗 9-slice 用默认边距: " + e.Message);
+            }
         }
 
         // ================================================================ UI 构建
@@ -234,7 +293,7 @@ namespace TkfmPlayer
                 bgTex != null ? new Color(0.02f, 0.02f, 0.035f, 0.45f) : new Color(0.035f, 0.035f, 0.05f, 1f));
             Stretch((RectTransform)scrim.transform);
 
-            // ---- 顶部：标题 / 计数 / 搜索 / 关闭
+            // ---- 顶部：标题 / 计数（搜索已并入弹窗，2026-11-08）
             var head = Panel("Head", root.transform, new Color(0.09f, 0.08f, 0.11f, 0.98f));
             var hrt = (RectTransform)head.transform;
             headRect = hrt;
@@ -253,47 +312,45 @@ namespace TkfmPlayer
             crt.pivot = new Vector2(0, 0.5f); crt.sizeDelta = new Vector2(320, 22); crt.anchoredPosition = new Vector2(24, -22);
             countText.text = $"{chars.Count} 角色 · {TotalSlots} CG";
 
-            var searchBg = Panel("Search", hrt, new Color(1, 1, 1, 0.07f));
-            var srt = (RectTransform)searchBg.transform;
-            searchRect = srt;
-            srt.anchorMin = new Vector2(0, 0.5f); srt.anchorMax = new Vector2(1, 0.5f);
-            srt.offsetMin = new Vector2(240, -24); srt.offsetMax = new Vector2(-24, 24);
-            searchInput = searchBg.AddComponent<InputField>();
-            searchInput.targetGraphic = searchBg.GetComponent<Image>();
-            var stext = NewText("Text", srt, font, 22, new Color(0.92f, 0.92f, 0.94f), TextAnchor.MiddleLeft);
-            var strt = (RectTransform)stext.transform;
-            strt.offsetMin = new Vector2(18, 4); strt.offsetMax = new Vector2(-12, -4);
-            stext.supportRichText = false;
-            var ph = NewText("Placeholder", srt, font, 20, new Color(0.45f, 0.46f, 0.50f), TextAnchor.MiddleLeft);
-            var phrt = (RectTransform)ph.transform;
-            phrt.offsetMin = new Vector2(18, 4); phrt.offsetMax = new Vector2(-12, -4);
-            ph.text = "搜索角色 / CG 标题 / 编号";
-            searchInput.textComponent = stext;
-            searchInput.placeholder = ph;
-            searchInput.lineType = InputField.LineType.SingleLine;
-            searchInput.onValueChanged.AddListener((v) =>
-            {
-                query = v ?? "";
-                dirty = true;
-                rebuildAt = Time.unscaledTime + 0.18f;
-            });
+            // ---- 筛选按钮带（原三行筛选 chips 的位置）：只留右侧"筛选与搜索"按钮，
+            //      点开弹窗（搜索 + 职业/属性/稀有度，对齐游戏 UI_FilterSort 弹窗样式）
+            var filterBar = new GameObject("FilterBar", typeof(RectTransform));
+            filterBar.transform.SetParent(root.transform, false);
+            filterBarRect = (RectTransform)filterBar.transform;
+            filterBarRect.anchorMin = new Vector2(0, 0); filterBarRect.anchorMax = new Vector2(1, 0);
+            filterBarRect.pivot = new Vector2(0.5f, 0);
+            filterBarRect.sizeDelta = new Vector2(0, FilterBarHeight);
+            filterBarRect.anchoredPosition = new Vector2(0, StripHeight + BottomGap);
 
-            // ---- 三组筛选（属性 / 稀有度 / 职业）—— 放在底部角色条（角色缩略图）上方
-            var filtersGo = new GameObject("Filters", typeof(RectTransform));
-            filtersGo.transform.SetParent(root.transform, false);
-            filtersRect = (RectTransform)filtersGo.transform;
-            filtersRect.anchorMin = new Vector2(0, 0); filtersRect.anchorMax = new Vector2(1, 0);
-            filtersRect.pivot = new Vector2(0.5f, 0); filtersRect.sizeDelta = new Vector2(0, 138);
-            filtersRect.anchoredPosition = new Vector2(0, StripHeight + BottomGap);
-            BuildFilterRows(filtersRect);
+            var filterBtn = Panel("FilterOpenBtn", filterBar.transform, Color.white);
+            var fbrt = (RectTransform)filterBtn.transform;
+            fbrt.anchorMin = new Vector2(1, 0.5f); fbrt.anchorMax = new Vector2(1, 0.5f);
+            fbrt.pivot = new Vector2(1, 0.5f);
+            fbrt.sizeDelta = new Vector2(240, 76);
+            fbrt.anchoredPosition = new Vector2(-24, 0);
+            var fimg = filterBtn.GetComponent<Image>();
+            var fsp = LoadedSprite("dlg_btn_dark");
+            if (fsp != null)
+            {
+                fimg.sprite = fsp;
+                fimg.type = Image.Type.Sliced;
+            }
+            // 暗色 = 游戏 Sort 按钮 tint（截图采样 #3D4243；UIbtn_007 原图是白底，游戏里代码调色）
+            fimg.color = new Color(0.239f, 0.259f, 0.263f, 1f);
+            var filterBtn2 = filterBtn.AddComponent<Button>();
+            filterBtn2.targetGraphic = fimg;
+            filterBtn2.onClick.AddListener(OpenFilterPopup);
+            filterBtnLabel = NewText("Label", fbrt, LoadHeavyFont(), 30, Color.white, TextAnchor.MiddleCenter);
+            Stretch((RectTransform)filterBtnLabel.transform);
+            filterBtnLabel.text = "筛选与搜索";
 
             // ---- 主区
             var main = Panel("Main", root.transform, new Color(0, 0, 0, 0.15f));
             mainRect = (RectTransform)main.transform;
             Stretch(mainRect);
             // 角色条 = 卡 400 + 顶 padding 8 + viewport 偏移 6 + 名字带 ~90 = 504
-            // 主区底 = 角色条 504 + 筛选面板 138 + 底部露背景边距 48 = 690
-            mainRect.offsetMin = new Vector2(0, StripHeight + 138 + BottomGap);
+            // 主区底 = 角色条 504 + 筛选按钮带 112 + 底部露背景边距 48 = 664
+            mainRect.offsetMin = new Vector2(0, StripHeight + FilterBarHeight + BottomGap);
             mainRect.offsetMax = new Vector2(0, -76);
             main.AddComponent<RectMask2D>();
 
@@ -345,7 +402,7 @@ namespace TkfmPlayer
             sprt.pivot = new Vector2(0.5f, 0); sprt.sizeDelta = new Vector2(0, StripHeight);
             sprt.anchoredPosition = new Vector2(0, BottomGap);   // 底边上移，露出一条背景
 
-            // 名字带：只显示当前选中角色（思源黑体 Heavy 48 白字，左对齐；原为游戏 Medium）
+            // 名字带：只显示当前选中角色（思源宋体 Heavy 48 白字，左对齐；原为游戏 Medium）
             var selName = NewText("SelName", sprt, LoadHeavyFont(), 48, Color.white, TextAnchor.LowerLeft);
             var snrt = (RectTransform)selName.transform;
             snrt.anchorMin = new Vector2(0, 0); snrt.anchorMax = new Vector2(1, 0);
@@ -380,91 +437,354 @@ namespace TkfmPlayer
             stripScroll.scrollSensitivity = 40; stripScroll.inertia = true;
 
             if (chars.Count > 0) selectedId = chars[0].id;
-            RefreshChips();
+            BuildPopup();
+            UpdateFilterBtnLabel();
         }
 
-        void BuildFilterRows(RectTransform parent)
+        // ================================================================ 筛选与搜索弹窗
+        // 对齐游戏 UI_FilterSort"筛选排序"弹窗（uifiltersort_dump.json 序列化真值）：
+        // UIbak_045 面板、UIbak_032 节标题横条（×紫 tint 0.302/0.278/0.522/0.118）、
+        // UIicon_008..012 职业 / UIicon_013..017 属性菱形按钮、UIicon_055 家族稀有度字样
+        // （N 灰显不可点）、UIbtn_005/006 底部 恢复默认/确定、UIbtn_029 菱形 X 关闭。
+        // 交互 = 实时生效：点选即筛选（再点取消），确定只关弹窗；恢复默认清空全部。
+        // 面板文字全用思源宋体 Heavy（游戏该弹窗为宋体版式，2026-11-08 用户指正）。
+
+        // 游戏真值 tint：TitleBack/ScrollView = 紫 rgba(0.302,0.278,0.522,0.118)
+        static readonly Color DlgWash = new Color(0.302f, 0.278f, 0.522f, 0.118f);
+        static readonly Color DlgTitleColor = new Color32(0x4B, 0x44, 0x6F, 0xFF);   // 截图标题字色
+        static readonly Color DlgLabelColor = new Color32(0x53, 0x4B, 0x5E, 0xFF);   // 节标题字色
+        static readonly Color DlgTextColor = new Color32(0x3A, 0x34, 0x48, 0xFF);    // 正文/输入字色
+        static readonly Color DlgPlaceholderColor = new Color32(0x9A, 0x93, 0xA8, 0xFF);
+
+        void BuildPopup()
         {
-            var groups = new[] {
-                ("element", "属性"), ("rarity", "稀有度"), ("kind", "职业")
+            popupRoot = new GameObject("FilterPopup", typeof(RectTransform));
+            popupRoot.transform.SetParent(canvasGo.transform, false);   // 独立画布子级，盖过图鉴
+            Stretch((RectTransform)popupRoot.transform);
+
+            // 背板：点空白关弹窗
+            var backdrop = Panel("Backdrop", popupRoot.transform, new Color(0, 0, 0, 0.55f));
+            Stretch((RectTransform)backdrop.transform);
+            var backdropBtn = backdrop.AddComponent<Button>();
+            backdropBtn.targetGraphic = backdrop.GetComponent<Image>();
+            backdropBtn.onClick.AddListener(CloseFilterPopup);
+
+            // 面板：UIbak_039（dlg_soft）9-slice 白面板 × 米白色。
+            // 不用 UIbak_045——它中央带装饰图案，9-slice 会把图案横拉成"屋顶"（2026-11-08 抓帧实测）。
+            var panel = Panel("Panel", popupRoot.transform, Color.white);
+            popupPanel = (RectTransform)panel.transform;
+            popupPanel.anchorMin = new Vector2(0.5f, 0.5f); popupPanel.anchorMax = new Vector2(0.5f, 0.5f);
+            popupPanel.pivot = new Vector2(0.5f, 0.5f);
+            popupPanel.sizeDelta = new Vector2(660, 880);
+            popupPanel.anchoredPosition = new Vector2(0, 10);
+            var pimg = panel.GetComponent<Image>();
+            var psp = LoadedSprite("dlg_soft");
+            if (psp != null) { pimg.sprite = psp; pimg.type = Image.Type.Sliced; }
+            pimg.color = new Color(0.955f, 0.952f, 0.962f, 1f);   // ≈游戏面板 #F3F3F5
+
+            // 标题（游戏该弹窗标题 = 深紫宋体居中）；左右拉伸锚点 + 负 sizeDelta = 内缩 24
+            var ttl = NewText("Title", popupPanel, LoadHeavyFont(), 40, DlgTitleColor, TextAnchor.MiddleCenter);
+            var trt2 = (RectTransform)ttl.transform;
+            trt2.anchorMin = new Vector2(0, 1); trt2.anchorMax = new Vector2(1, 1);
+            trt2.pivot = new Vector2(0.5f, 1); trt2.sizeDelta = new Vector2(-48, 52);
+            trt2.anchoredPosition = new Vector2(0, -18);
+            ttl.text = "筛选与搜索";
+
+            // 搜索（弹窗顶部；UIbak_039 软面板 × 游戏 ScrollView 紫 wash）
+            var searchBg = Panel("Search", popupPanel, Color.white);
+            popupSearchRect = (RectTransform)searchBg.transform;
+            popupSearchRect.anchorMin = new Vector2(0, 1); popupSearchRect.anchorMax = new Vector2(1, 1);
+            popupSearchRect.pivot = new Vector2(0.5f, 1);
+            popupSearchRect.sizeDelta = new Vector2(-48, 88);
+            popupSearchRect.anchoredPosition = new Vector2(0, -84);
+            var simg = searchBg.GetComponent<Image>();
+            var ssp = LoadedSprite("dlg_soft");
+            if (ssp != null) { simg.sprite = ssp; simg.type = Image.Type.Sliced; }
+            simg.color = DlgWash;
+            popupSearch = searchBg.AddComponent<InputField>();
+            popupSearch.targetGraphic = simg;
+            var stext = NewText("Text", popupSearchRect, LoadHeavyFont(), 28, DlgTextColor, TextAnchor.MiddleLeft);
+            var strt2 = (RectTransform)stext.transform;
+            strt2.anchorMin = Vector2.zero; strt2.anchorMax = Vector2.one;
+            strt2.offsetMin = new Vector2(24, 6); strt2.offsetMax = new Vector2(-16, -6);
+            stext.supportRichText = false;
+            var ph = NewText("Placeholder", popupSearchRect, LoadHeavyFont(), 26, DlgPlaceholderColor, TextAnchor.MiddleLeft);
+            var phrt2 = (RectTransform)ph.transform;
+            phrt2.anchorMin = Vector2.zero; phrt2.anchorMax = Vector2.one;
+            phrt2.offsetMin = new Vector2(24, 6); phrt2.offsetMax = new Vector2(-16, -6);
+            ph.text = "搜索角色 / CG 标题 / 编号";
+            popupSearch.textComponent = stext;
+            popupSearch.placeholder = ph;
+            popupSearch.lineType = InputField.LineType.SingleLine;
+            popupSearch.onValueChanged.AddListener((v) =>
+            {
+                if (suppressSearchEvent) return;
+                query = v ?? "";
+                dirty = true;
+                rebuildAt = Time.unscaledTime + 0.18f;
+                UpdateFilterBtnLabel();
+            });
+
+            // ---- 三节：职业 / 属性 / 稀有度（游戏弹窗节序 = Class → Type → Rare）
+            BuildIconSection("Kind", "职业", -196, dlgKind, 96f,
+                i => new[] { "kind_1", "kind_2", "kind_3", "kind_4", "kind_5" }[i],
+                i => i + 1, v =>
+                {
+                    activeKind = activeKind == v ? 0 : v;
+                    AfterPopupToggle();
+                });
+            BuildIconSection("Prop", "属性", -382, dlgProp, 88f,
+                i => new[] { "prop_1", "prop_2", "prop_3", "prop_4", "prop_5" }[i],
+                i => i + 1, v =>
+                {
+                    activeElement = activeElement == v ? 0 : v;
+                    AfterPopupToggle();
+                });
+
+            // 稀有度：字样按钮（SSR/SR/R 可点，N 灰显）
+            var rareBar = SectionBar("Rare", "稀有度", -568);
+            var rareRow = new GameObject("RareRow", typeof(RectTransform));
+            rareRow.transform.SetParent(popupPanel, false);
+            var rrrt = (RectTransform)rareRow.transform;
+            rrrt.anchorMin = new Vector2(0, 1); rrrt.anchorMax = new Vector2(1, 1);
+            rrrt.pivot = new Vector2(0.5f, 1);
+            rrrt.sizeDelta = new Vector2(-48, 72);
+            rrrt.anchoredPosition = new Vector2(0, -640);
+            var rareDefs = new[] {
+                ("rare_ssr", 3, false), ("rare_sr", 2, false), ("rare_r", 1, false), ("rare_n", 0, true)
             };
-            for (int i = 0; i < groups.Length; i++)
+            float rstep = rrrt.rect.width > 0 ? 612f : 612f;   // 4 枚等距
+            for (int i = 0; i < rareDefs.Length; i++)
             {
-                var (gname, glabel) = groups[i];
-                var row = new GameObject("Row_" + gname, typeof(RectTransform));
-                row.transform.SetParent(parent, false);
-                var rrt = (RectTransform)row.transform;
-                rrt.anchorMin = new Vector2(0, 1); rrt.anchorMax = new Vector2(1, 1);
-                rrt.pivot = new Vector2(0.5f, 1); rrt.sizeDelta = new Vector2(0, 42);
-                rrt.anchoredPosition = new Vector2(0, -4 - i * 42);
+                var (texKey, value, disabled) = rareDefs[i];
+                float cx = -306f + 612f * ((i + 0.5f) / rareDefs.Length);
+                var btn = Panel("Rare_" + value, rrrt, Color.white);
+                var brt = (RectTransform)btn.transform;
+                brt.anchorMin = new Vector2(0.5f, 0.5f); brt.anchorMax = new Vector2(0.5f, 0.5f);
+                brt.pivot = new Vector2(0.5f, 0.5f);
+                brt.sizeDelta = new Vector2(138, 64);
+                brt.anchoredPosition = new Vector2(cx, 0);
+                var bimg2 = btn.GetComponent<Image>();
+                var bsp2 = LoadedSprite("dlg_rarebg");
+                if (bsp2 != null) { bimg2.sprite = bsp2; bimg2.type = Image.Type.Sliced; }
+                bimg2.color = new Color(1, 1, 1, 0.5f);
+                var wgo = new GameObject("Word", typeof(RectTransform), typeof(RawImage));
+                wgo.transform.SetParent(brt, false);
+                var wrt = (RectTransform)wgo.transform;
+                wrt.anchorMin = new Vector2(0.5f, 0.5f); wrt.anchorMax = new Vector2(0.5f, 0.5f);
+                wrt.pivot = new Vector2(0.5f, 0.5f);
+                var wtex = LoadTex("gallery/ui/" + texKey + ".png");
+                if (wtex != null) wrt.sizeDelta = FitSize(wtex, 40f);
+                var wraw = wgo.GetComponent<RawImage>();
+                if (wtex != null) wraw.texture = wtex;
+                wraw.raycastTarget = false;
+                var t2 = new DlgToggle { value = value, rt = brt, icon = wraw, bg = bimg2, disabled = disabled };
+                if (!disabled)
+                {
+                    var b2 = btn.AddComponent<Button>();
+                    b2.targetGraphic = bimg2;
+                    var vv = value;
+                    b2.onClick.AddListener(() =>
+                    {
+                        activeRarity = activeRarity == vv ? 0 : vv;
+                        AfterPopupToggle();
+                    });
+                }
+                dlgRare.Add(t2);
+            }
+            _ = rareBar;
 
-                var lab = NewText("Label", rrt, font, 16, new Color(0.55f, 0.56f, 0.60f), TextAnchor.MiddleLeft);
-                var lrt = (RectTransform)lab.transform;
-                lrt.anchorMin = new Vector2(0, 0); lrt.anchorMax = new Vector2(0, 1);
-                lrt.pivot = new Vector2(0, 0.5f); lrt.sizeDelta = new Vector2(54, 0); lrt.anchoredPosition = new Vector2(24, 0);
-                lab.text = glabel;
+            // 底部：恢复默认 / 确定（游戏 UIbtn_005 / UIbtn_006）
+            var cancel = Panel("BtnReset", popupPanel, Color.white);
+            var crt2 = (RectTransform)cancel.transform;
+            crt2.anchorMin = new Vector2(0.5f, 0); crt2.anchorMax = new Vector2(0.5f, 0);
+            crt2.pivot = new Vector2(0.5f, 0.5f);
+            crt2.sizeDelta = new Vector2(300, 86);
+            crt2.anchoredPosition = new Vector2(-166, 52);
+            var cimg = cancel.GetComponent<Image>();
+            var csp = LoadedSprite("dlg_btn_cancel");
+            if (csp != null) { cimg.sprite = csp; cimg.type = Image.Type.Sliced; }
+            var cbtn = cancel.AddComponent<Button>();
+            cbtn.targetGraphic = cimg;
+            cbtn.onClick.AddListener(ResetFilters);
+            var ctxt = NewText("Text", crt2, LoadHeavyFont(), 32, new Color32(0x2F, 0x2D, 0x2C, 0xFF), TextAnchor.MiddleCenter);
+            Stretch((RectTransform)ctxt.transform);
+            ctxt.text = "恢复默认";
 
-                var content = new GameObject("Chips", typeof(RectTransform), typeof(HorizontalLayoutGroup));
-                content.transform.SetParent(rrt, false);
-                var crt = (RectTransform)content.transform;
-                crt.anchorMin = new Vector2(0, 0); crt.anchorMax = new Vector2(1, 1);
-                crt.offsetMin = new Vector2(80, 2); crt.offsetMax = new Vector2(-20, -2);
-                var hlg = content.GetComponent<HorizontalLayoutGroup>();
-                hlg.childAlignment = TextAnchor.MiddleLeft; hlg.spacing = 6;
-                hlg.childControlWidth = false; hlg.childControlHeight = false;
-                hlg.childForceExpandWidth = false; hlg.childForceExpandHeight = false;
+            var ok = Panel("BtnOk", popupPanel, Color.white);
+            var ort = (RectTransform)ok.transform;
+            ort.anchorMin = new Vector2(0.5f, 0); ort.anchorMax = new Vector2(0.5f, 0);
+            ort.pivot = new Vector2(0.5f, 0.5f);
+            ort.sizeDelta = new Vector2(300, 86);
+            ort.anchoredPosition = new Vector2(166, 52);
+            var oimg = ok.GetComponent<Image>();
+            var osp = LoadedSprite("dlg_btn_ok");
+            if (osp != null) { oimg.sprite = osp; oimg.type = Image.Type.Sliced; }
+            var obtn = ok.AddComponent<Button>();
+            obtn.targetGraphic = oimg;
+            obtn.onClick.AddListener(CloseFilterPopup);
+            var otxt = NewText("Text", ort, LoadHeavyFont(), 32, Color.white, TextAnchor.MiddleCenter);
+            Stretch((RectTransform)otxt.transform);
+            otxt.text = "确定";
 
-                AddChip(crt, gname, 0, "全部", false, "");
-                var opts = filters.TryGetValue(gname, out var list) ? list : new List<FilterOption>();
-                foreach (var o in opts)
-                    AddChip(crt, gname, o.value, o.label, o.disabled, o.note);
+            // 关闭 X（UIbtn_029 菱形，面板下方居中，同游戏）
+            var close = Panel("BtnClose", popupPanel, Color.white);
+            var xrt = (RectTransform)close.transform;
+            xrt.anchorMin = new Vector2(0.5f, 0); xrt.anchorMax = new Vector2(0.5f, 0);
+            xrt.pivot = new Vector2(0.5f, 1);
+            xrt.sizeDelta = new Vector2(104, 104);
+            xrt.anchoredPosition = new Vector2(0, -18);
+            var ximg = close.GetComponent<Image>();
+            var xsp = LoadedSprite("dlg_btn_close");
+            if (xsp != null) ximg.sprite = xsp;
+            var xbtn = close.AddComponent<Button>();
+            xbtn.targetGraphic = ximg;
+            xbtn.onClick.AddListener(CloseFilterPopup);
+
+            popupRoot.SetActive(false);
+            UpdateDlgStates();
+        }
+
+        // 节标题横条（UIbak_032 × 游戏 wash tint + 深紫宋体标签），返回横条 RectTransform
+        RectTransform SectionBar(string name, string label, float yTop)
+        {
+            var bar = Panel("Bar_" + name, popupPanel, Color.white);
+            var brt = (RectTransform)bar.transform;
+            brt.anchorMin = new Vector2(0, 1); brt.anchorMax = new Vector2(1, 1);
+            brt.pivot = new Vector2(0.5f, 1);
+            brt.sizeDelta = new Vector2(-48, 54);
+            brt.anchoredPosition = new Vector2(0, yTop);
+            var bimg = bar.GetComponent<Image>();
+            var bsp = LoadedSprite("dlg_bar");
+            if (bsp != null) { bimg.sprite = bsp; bimg.type = Image.Type.Sliced; }
+            bimg.color = DlgWash;
+            var lab = NewText("Label", brt, LoadHeavyFont(), 30, DlgLabelColor, TextAnchor.MiddleCenter);
+            Stretch((RectTransform)lab.transform);
+            lab.text = label;
+            return brt;
+        }
+
+        // 图标节（职业/属性）：横条 + 5 枚菱形图标按钮等距排布
+        void BuildIconSection(string name, string label, float yTop, List<DlgToggle> sink,
+            float iconSize, Func<int, string> texKey, Func<int, int> valueOf, Action<int> onPick)
+        {
+            SectionBar(name, label, yTop);
+            var row = new GameObject("Row_" + name, typeof(RectTransform));
+            row.transform.SetParent(popupPanel, false);
+            var rrt = (RectTransform)row.transform;
+            rrt.anchorMin = new Vector2(0, 1); rrt.anchorMax = new Vector2(1, 1);
+            rrt.pivot = new Vector2(0.5f, 1);
+            rrt.sizeDelta = new Vector2(-48, iconSize + 8);
+            rrt.anchoredPosition = new Vector2(0, yTop - 62);
+            for (int i = 0; i < 5; i++)
+            {
+                float cx = -306f + 612f * ((i + 0.5f) / 5f);
+                var go = new GameObject(name + "_" + (i + 1), typeof(RectTransform), typeof(RawImage), typeof(Button));
+                go.transform.SetParent(rrt, false);
+                var irt = (RectTransform)go.transform;
+                irt.anchorMin = new Vector2(0.5f, 0.5f); irt.anchorMax = new Vector2(0.5f, 0.5f);
+                irt.pivot = new Vector2(0.5f, 0.5f);
+                irt.sizeDelta = new Vector2(iconSize, iconSize);
+                irt.anchoredPosition = new Vector2(cx, 0);
+                var raw = go.GetComponent<RawImage>();
+                var tex = LoadTex("gallery/ui/" + texKey(i) + ".png");
+                if (tex != null) raw.texture = tex;
+                raw.raycastTarget = true;
+                var v = valueOf(i);
+                go.GetComponent<Button>().onClick.AddListener(() => onPick(v));
+                sink.Add(new DlgToggle { value = v, rt = irt, icon = raw });
             }
         }
 
-        void AddChip(RectTransform parent, string group, int value, string label, bool disabled, string note)
+        void AfterPopupToggle()
         {
-            var go = Panel("Chip_" + group + "_" + value, parent, new Color(1, 1, 1, 0.06f));
-            var rt = (RectTransform)go.transform;
-            rt.sizeDelta = new Vector2(Mathf.Max(58, 20 + label.Length * 17), 32);
-            var btn = go.AddComponent<Button>();
-            btn.targetGraphic = go.GetComponent<Image>();
-            btn.interactable = !disabled;
-            var txt = NewText("T", rt, font, 17, new Color(0.78f, 0.79f, 0.82f), TextAnchor.MiddleCenter);
-            Stretch((RectTransform)txt.transform);
-            txt.text = label;
-            if (disabled)
-            {
-                txt.color = new Color(0.45f, 0.45f, 0.48f);
-                go.GetComponent<Image>().color = new Color(1, 1, 1, 0.025f);
-            }
-            btn.onClick.AddListener(() =>
-            {
-                if (group == "element") activeElement = value;
-                else if (group == "rarity") activeRarity = value;
-                else activeKind = value;
-                RefreshChips();
-                Refresh(true);
-            });
-            chips.Add(new Chip
-            {
-                group = group, value = value, button = btn, text = txt,
-                bg = go.GetComponent<Image>(),
-            });
+            UpdateDlgStates();
+            UpdateFilterBtnLabel();
+            Refresh(true);
         }
 
-        void RefreshChips()
+        void ResetFilters()
         {
-            foreach (var c in chips)
+            activeElement = activeRarity = activeKind = 0;
+            suppressSearchEvent = true;
+            if (popupSearch != null) popupSearch.text = "";
+            suppressSearchEvent = false;
+            query = "";
+            dirty = false;
+            AfterPopupToggle();
+        }
+
+        public void OpenFilterPopup()
+        {
+            if (popupRoot == null || !Visible) return;
+            suppressSearchEvent = true;
+            if (popupSearch != null) popupSearch.text = query;
+            suppressSearchEvent = false;
+            UpdateDlgStates();
+            popupRoot.SetActive(true);
+            UpdateFilterBtnLabel();
+        }
+
+        public void CloseFilterPopup()
+        {
+            if (popupRoot == null) return;
+            popupRoot.SetActive(false);
+            UpdateFilterBtnLabel();
+        }
+
+        // 选中态：图标 全色+放大1.12 vs 灰暗缩小；稀有度按钮再加底板深浅（N 恒灰、不可点）
+        void UpdateDlgStates()
+        {
+            UpdateGroup(dlgKind, activeKind);
+            UpdateGroup(dlgProp, activeElement);
+            foreach (var t in dlgRare)
             {
-                int active = c.group == "element" ? activeElement
-                    : c.group == "rarity" ? activeRarity : activeKind;
-                bool sel = c.value == active;
-                if (c.bg != null)
-                    c.bg.color = sel ? new Color(0.95f, 0.72f, 0.36f, 0.20f) : new Color(1, 1, 1, c.button.interactable ? 0.06f : 0.025f);
-                if (c.text != null)
-                    c.text.color = !c.button.interactable ? new Color(0.45f, 0.45f, 0.48f)
-                        : sel ? new Color(1f, 0.88f, 0.66f) : new Color(0.78f, 0.79f, 0.82f);
+                bool sel = !t.disabled && t.value == activeRarity;
+                if (t.icon != null)
+                    t.icon.color = t.disabled ? new Color(0.62f, 0.60f, 0.66f, 0.55f)
+                        : sel ? Color.white : new Color(0.72f, 0.70f, 0.76f, 0.85f);
+                if (t.bg != null)
+                    t.bg.color = sel ? new Color(1f, 0.92f, 0.62f, 0.95f) : new Color(1, 1, 1, t.disabled ? 0.25f : 0.5f);
+                if (t.rt != null)
+                    t.rt.localScale = sel ? new Vector3(1.08f, 1.08f, 1f) : Vector3.one;
             }
+        }
+
+        void UpdateGroup(List<DlgToggle> group, int active)
+        {
+            foreach (var t in group)
+            {
+                bool sel = t.value == active;
+                if (t.icon != null)
+                    t.icon.color = sel ? Color.white : new Color(0.55f, 0.55f, 0.58f, 0.8f);
+                if (t.rt != null)
+                    t.rt.localScale = sel ? new Vector3(1.12f, 1.12f, 1f) : Vector3.one;
+            }
+        }
+
+        // 入口按钮显示当前生效的筛选数（搜索有词 + 三组各计 1）
+        void UpdateFilterBtnLabel()
+        {
+            if (filterBtnLabel == null) return;
+            int n = 0;
+            if (activeElement != 0) n++;
+            if (activeRarity != 0) n++;
+            if (activeKind != 0) n++;
+            if (!string.IsNullOrEmpty(query)) n++;
+            filterBtnLabel.text = n > 0 ? $"筛选与搜索（{n}）" : "筛选与搜索";
+        }
+
+        // gallery/ui/<key>.png → 带边距 Sprite（9-slice；ui.json 的 borders，LoadDlgBorders 已载入）
+        Sprite LoadedSprite(string key)
+        {
+            if (spriteCache.TryGetValue(key, out var s) && s != null) return s;
+            var tex = LoadTex("gallery/ui/" + key + ".png");
+            if (tex == null) return null;
+            dlgBorders.TryGetValue(key, out var border);
+            var sp = Sprite.Create(tex, new Rect(0, 0, tex.width, tex.height),
+                new Vector2(0.5f, 0.5f), 100f, 0, SpriteMeshType.FullRect, border);
+            spriteCache[key] = sp;
+            return sp;
         }
 
         // ================================================================ 数据筛选
@@ -631,11 +951,12 @@ namespace TkfmPlayer
             return gameFont != null ? gameFont : font;
         }
 
-        // 名字带：思源黑体 Heavy（Source Han Sans CN Heavy，工程内 Resources/Fonts）。
+        // 名字带/弹窗：思源宋体 CN Heavy（Source Han Serif CN Heavy，工程内 Resources/Fonts）。
         // 游戏自带只有 NotoSansCJKtc-Medium 一档，Heavy 是外加资源；缺失退回游戏字体。
+        // （2026-11-08 用户指正：是宋体不是黑体——游戏 UI_FilterSort 弹窗即宋体版式）
         Font LoadHeavyFont()
         {
-            if (heavyFont == null) heavyFont = Resources.Load<Font>("Fonts/SourceHanSansCN-Heavy");
+            if (heavyFont == null) heavyFont = Resources.Load<Font>("Fonts/SourceHanSerifCN-Heavy");
             return heavyFont != null ? heavyFont : LoadGameFont();
         }
 
@@ -897,13 +1218,14 @@ namespace TkfmPlayer
             Visible = true;
             lastMainWidth = -1f;
             Refresh(true);
-            RefreshChips();
+            UpdateFilterBtnLabel();
             Debug.Log("[TKFM] [gallery] open");
         }
 
         public void Close()
         {
             if (!Visible) return;
+            CloseFilterPopup();   // 弹窗挂canvas不挂root，关图鉴必须连带关（否则盖住播放画面）
             root.SetActive(false);
             Visible = false;
             if (runner != null) runner.Paused = false;
@@ -919,7 +1241,12 @@ namespace TkfmPlayer
         void Update()
         {
             if (!Visible) return;
-            if (Input.GetKeyDown(KeyCode.Escape)) { Close(); return; }
+            if (Input.GetKeyDown(KeyCode.Escape))
+            {
+                if (IsFilterPopupOpen) { CloseFilterPopup(); return; }
+                Close();
+                return;
+            }
             if (dirty && Time.unscaledTime >= rebuildAt)
             {
                 dirty = false;
@@ -937,6 +1264,8 @@ namespace TkfmPlayer
         {
             foreach (var t in texCache.Values) if (t != null) Destroy(t);
             texCache.Clear();
+            foreach (var s in spriteCache.Values) if (s != null) Destroy(s);
+            spriteCache.Clear();
             if (canvasGo != null) Destroy(canvasGo);
         }
 
@@ -956,6 +1285,10 @@ namespace TkfmPlayer
         public string SelectedCharacterName => selNameText != null ? selNameText.text : "";
         public Texture2D BackgroundTexture => bgImage != null ? bgImage.texture as Texture2D : null;
         public string SelNameFontName => selNameText != null && selNameText.font != null ? selNameText.font.name : "";
+        public int PopupKindCount => dlgKind.Count;
+        public int PopupPropCount => dlgProp.Count;
+        public int PopupRareCount => dlgRare.Count;
+        public string PopupSearchText => popupSearch != null ? popupSearch.text : null;
         public int LoadedTextureCount => texCache.Count(t => t.Value != null);
         public int ActiveElement => activeElement;
         public int ActiveRarity => activeRarity;
@@ -969,7 +1302,11 @@ namespace TkfmPlayer
             activeElement = element; activeRarity = rarity; activeKind = kind;
             query = q ?? "";
             dirty = false;
-            RefreshChips();
+            suppressSearchEvent = true;
+            if (popupSearch != null) popupSearch.text = query;
+            suppressSearchEvent = false;
+            UpdateDlgStates();
+            UpdateFilterBtnLabel();
             Refresh(true);
         }
 
@@ -990,10 +1327,14 @@ namespace TkfmPlayer
             }
             Add("head", headRect);
             Add("title", titleRect);
-            Add("search", searchRect);
-            Add("filters", filtersRect);
+            Add("filterBar", filterBarRect);
             Add("main", mainRect);
             Add("strip", stripPanelRect);
+            if (IsFilterPopupOpen)
+            {
+                Add("popup", popupPanel);
+                Add("popupSearch", popupSearchRect);
+            }
             if (gridContent != null && gridContent.childCount > 0)
                 Add("gridCard0", (RectTransform)gridContent.GetChild(0));
             if (stripContent != null && stripContent.childCount > 0)

@@ -60,21 +60,19 @@ public static class CgGallerySmoke
             Check("textures-loaded", gallery.LoadedTextureCount >= 210, gallery.LoadedTextureCount);
             Check("grid-nonempty", gallery.GridCardCount == 3, gallery.GridCardCount);
 
-            // 布局：标题/搜索框在顶部（2026-11-07 删除返回按钮）；主区→筛选→角色条自上而下不重叠
+            // 布局：标题在顶部；主区→筛选按钮带→角色条自上而下不重叠（搜索/筛选已并入弹窗）
             var rects = gallery.LayoutRects();
             foreach (var kv in rects)
                 Debug.Log($"[gallery-smoke] rect {kv.Key} {kv.Value.xMin:F0},{kv.Value.yMin:F0} {kv.Value.width:F0}x{kv.Value.height:F0}");
-            if (rects.TryGetValue("search", out var rSearch) && rects.TryGetValue("title", out var rTitle))
-            {
-                Check("layout-title-search", rTitle.xMax <= rSearch.xMin + 0.5f, $"{rTitle.xMax:F0}<={rSearch.xMin:F0}");
-                Check("layout-search-width", rSearch.width > 120, rSearch.width);
-            }
-            if (rects.TryGetValue("head", out var rHead) && rects.TryGetValue("filters", out var rFilters)
+            if (rects.TryGetValue("head", out var rHead) && rects.TryGetValue("title", out var rTitle))
+                Check("layout-title-in-head", rTitle.yMin >= rHead.yMin - 1 && rTitle.yMax <= rHead.yMax + 1,
+                    $"{rTitle.yMin:F0}..{rTitle.yMax:F0} in {rHead.yMin:F0}..{rHead.yMax:F0}");
+            if (rects.TryGetValue("head", out var rHead2) && rects.TryGetValue("filterBar", out var rBar)
                 && rects.TryGetValue("main", out var rMain) && rects.TryGetValue("strip", out var rStrip))
             {
-                Check("layout-main-under-head", rMain.yMax <= rHead.yMin + 1f, $"{rMain.yMax:F0}<={rHead.yMin:F0}");
-                Check("layout-filters-under-main", rFilters.yMax <= rMain.yMin + 1f, $"{rFilters.yMax:F0}<={rMain.yMin:F0}");
-                Check("layout-strip-under-filters", rStrip.yMax <= rFilters.yMin + 1f, $"{rStrip.yMax:F0}<={rFilters.yMin:F0}");
+                Check("layout-main-under-head", rMain.yMax <= rHead2.yMin + 1f, $"{rMain.yMax:F0}<={rHead2.yMin:F0}");
+                Check("layout-bar-under-main", rBar.yMax <= rMain.yMin + 1f, $"{rBar.yMax:F0}<={rMain.yMin:F0}");
+                Check("layout-strip-under-bar", rStrip.yMax <= rBar.yMin + 1f, $"{rStrip.yMax:F0}<={rBar.yMin:F0}");
                 if (rects.TryGetValue("gridCard0", out var rCard))
                     Check("layout-card-in-main", rCard.xMin >= rMain.xMin - 1 && rCard.xMax <= rMain.xMax + 1
                         && rCard.yMin >= rMain.yMin - 1 && rCard.yMax <= rMain.yMax + 1,
@@ -82,12 +80,26 @@ public static class CgGallerySmoke
                 if (rects.TryGetValue("stripCard0", out var rSc))
                     Check("layout-stripcard-in-strip", rSc.yMin >= rStrip.yMin - 1 && rSc.yMax <= rStrip.yMax + 1
                         && rSc.height <= rStrip.height, $"{rSc.height:F0}<={rStrip.height:F0}");
-                // 2026-11-08：角色条/筛选整体上移 BottomGap，屏幕底边要露出一条背景
+                // 2026-11-08：角色条/筛选带整体上移 BottomGap，屏幕底边要露出一条背景
                 Check("layout-strip-lifted", rStrip.yMin > 0.5f, rStrip.yMin);
-                Check("layout-gap-under-strip", rFilters.yMin - rStrip.yMax >= -1f
-                    && rStrip.yMin >= 0.5f && rFilters.yMax <= rMain.yMin + 1f,
-                    $"strip.yMin={rStrip.yMin:F0} filters={rFilters.yMin:F0}..{rFilters.yMax:F0} main.yMin={rMain.yMin:F0}");
             }
+
+            // 筛选入口按钮 + 弹窗（2026-11-08 合并搜索+筛选）
+            Check("popup-default-closed", !gallery.IsFilterPopupOpen);
+            Check("filter-btn-exists", GameObject.Find("FilterOpenBtn") != null);
+            gallery.OpenFilterPopup();
+            Check("popup-opens", gallery.IsFilterPopupOpen);
+            Check("popup-toggles",
+                gallery.PopupKindCount == 5 && gallery.PopupPropCount == 5 && gallery.PopupRareCount == 4,
+                $"{gallery.PopupKindCount}/{gallery.PopupPropCount}/{gallery.PopupRareCount}");
+            var rects2 = gallery.LayoutRects();
+            if (rects2.TryGetValue("popup", out var rPop) && rects2.TryGetValue("popupSearch", out var rPSearch))
+                Check("popup-search-in-panel",
+                    rPop.xMin - 1 <= rPSearch.xMin && rPSearch.xMax <= rPop.xMax + 1
+                    && rPSearch.yMax <= rPop.yMax + 1,
+                    $"popup {rPop.xMin:F0},{rPop.yMin:F0} {rPop.width:F0}x{rPop.height:F0} search {rPSearch.width:F0}x{rPSearch.height:F0}");
+            gallery.CloseFilterPopup();
+            Check("popup-closes", !gallery.IsFilterPopupOpen);
 
             // 角色卡属性控件（2026-11-07）：属性竖线 + 稀有度字样 + 职业图标（游戏解包图形）
             Check("strip-attr-widgets",
@@ -131,6 +143,10 @@ public static class CgGallerySmoke
             // 搜索：角色名
             gallery.ApplyFilter(0, 0, 0, "艾可");
             Check("search-name", gallery.StripCardCount > 0, gallery.StripCardCount);
+            // ApplyFilter 的词要同步进弹窗搜索框
+            gallery.OpenFilterPopup();
+            Check("popup-search-sync", gallery.PopupSearchText == "艾可", gallery.PopupSearchText);
+            gallery.CloseFilterPopup();
 
             // 搜索：剧本号 → 选中艾可；点真实 uGUI Button 播放 10091
             gallery.ApplyFilter(0, 0, 0, "10091");

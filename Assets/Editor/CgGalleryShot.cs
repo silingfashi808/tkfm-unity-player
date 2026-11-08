@@ -14,6 +14,7 @@ public static class CgGalleryShot
 {
     const int W = 720, H = 1600;
     const string OutPath = "D:/Unity/exp/out/gallery_shot.png";
+    const string PopupOutPath = "D:/Unity/exp/out/gallery_shot_popup.png";
 
     public static void Run()
     {
@@ -77,6 +78,18 @@ public static class CgGalleryShot
             tex.Apply();
             File.WriteAllBytes(OutPath, tex.EncodeToPNG());
             Debug.Log($"[gallery-shot] captured {OutPath} {W}x{H}");
+
+            // ---- 第二帧：筛选与搜索弹窗（2026-11-08 合并搜索+筛选后的游戏风格弹窗）
+            gallery.OpenFilterPopup();
+            Canvas.ForceUpdateCanvases();
+            cam.Render();
+            RenderTexture.active = rt;
+            var tex2 = new Texture2D(W, H, TextureFormat.RGB24, false);
+            tex2.ReadPixels(new Rect(0, 0, W, H), 0, 0);
+            tex2.Apply();
+            File.WriteAllBytes(PopupOutPath, tex2.EncodeToPNG());
+            Debug.Log($"[gallery-shot] captured {PopupOutPath} {W}x{H}");
+            gallery.CloseFilterPopup();
         }
         catch (System.Exception e)
         {

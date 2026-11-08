@@ -1,5 +1,5 @@
 fileFormatVersion: 2
-guid: 8f4c2b9a1d7e46c3b0a5821e3d6f9c07
+guid: 6a9d3e5c8b2f47d19c04a7e35b8d2164
 TrueTypeFontImporter:
   externalObjects: {}
   serializedVersion: 4
@@ -9,7 +9,7 @@ TrueTypeFontImporter:
   characterPadding: 1
   includeFontData: 1
   fontNames:
-  - Source Han Sans CN Heavy
+  - Source Han Serif CN Heavy
   fallbackFontReferences: []
   customCharacters:
   fontRenderingMode: 0
