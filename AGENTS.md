@@ -15,6 +15,9 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 | `Assets/Editor/CgPlayerCli.cs` | 工具 | 批处理入口：无头跑剧本 / 抓帧 / **showcase 视频录制**（ffmpeg stdin 管道） |
 | `Assets/Editor/CgPlayerProbe.cs` | 工具 | per-op 单测（web 端 probe_cg_ops 的 53 项断言移植），退出码 0 = 全过 |
 | `Assets/Editor/CgGallerySmoke.cs` | 工具 | **CG 图鉴 edit-mode 冒烟**：215 角色/621 槽、属性/稀有度/职业筛选、原生预览、真实按钮点击 + 布局矩形断言 |
+| `Assets/TkfmPlayer/CgUpdateUnpacker.cs` | 增量更新 **L1**（2026-11-09） | APK 内「选 zip 直接解包」的解包合并层，**纯数据、禁止引用 UnityEditor/UnityEngine**：zip 流式读 → 以 `bundles/` 实际文件为基线差集 → 落地保留 1 字节随机前缀 → 删旧 hash → 修 `manifest.pages[].bundle_file/.bundle` 与 `bundle_index.json` 键 → 写 `filelistdata.txt`/`update_report.json`；缺项（人工挑包漏文件）记 `missing` 不阻塞。方案与事实依据见 `D:/手游文件夹/tkfm/work/out/incremental_1104/APK增量解包方案_2026-11-09.md` |
+| `Assets/Editor/CgUpdateUnpackerSmoke.cs` | 工具 | **L1 冒烟**：真实更新包 PlanOnly 差集 + mini zip 落地/索引修复/缺项容错/幂等，30 项全过 |
+| `Assets/TkfmPlayer/CgUpdateRuntimeProbe.cs` | 工具 | **L1 真机验证探针**（`#if DEVELOPMENT_BUILD`，release 不编译）：启动后扫描 `<persistentDataPath>/update_probe/*.zip`，自动跑 Plan/Apply 并写 `result.json`；用于在 MuMu/真机验证 IL2CPP 下 `System.IO.Compression` 可用性与数据目录可写性，无 zip 时静默返回 |
 | `Assets/Editor/CgSettingsSmoke.cs` | 工具 | **设置弹窗 edit-mode 冒烟**：皮肤/面板 80% 高/5 轨 Slider/音量传播/静音/取消回滚/确定持久化/回到图鉴/9-slice 比例/按钮文字单行，并渲染 `out/settings_unity.png` 供人眼比对 |
 | `Assets/Editor/CgFfCameraAudit.cs` | 工具 | **快进一致性体检**：同一剧本分别按"正常自动播放"与"快进"跑完，逐指令记录状态并比对 —— 镜头不得新增"到不了目标"、结束时各子系统"还在动"的集合必须一致（相机补间/震动/运动视差、op12 色带·淡化·闪光、op33 遮罩、op61 弹幕、op23 倍速、角色补间、粒子补间）、opCounts 与指令序列与结构项（页面/动画/皮肤/op25 硬关/endKind）一致、最后一句正文不被截断、推进门确实被压缩、退出快进还原 auto。默认 8 个特征剧本 × 8 项 = 64 项 |
 | `Assets/Editor/CgDialogSmoke.cs` | 工具 | **对白框/已播放剧本/自动/跳过/下拉隐藏 edit-mode 冒烟（57 项）**：原版 sprite 与字体、1242 版式（正文宽/字号/换行行数/名字色）、说话人解析、三键行为、日志面板与模态冻结、SKIP 的资源卸载、**下拉隐藏状态机 14 项**（阈值 -200、0.2s 线性位移、auto/快进不强制显示、点击恢复不推进、剧本边界重置），并把画布钉成 720×1600 后渲染 `out/dialog_smoke/dialog_box.png`、`log_panel.png` 做像素断言 |
