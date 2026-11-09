@@ -553,6 +553,9 @@ namespace TkfmPlayer
             Dialog.SetScript(sid);
             // 真值 AVG 一进场对话框就在（ClearTalk 只清字、不藏框），原版三个按钮常驻可点
             Dialog.Show();
+            // 真值 OnShow(true) @0x2174FD8/0x2175078：清 mIsTalkClosed 并把对白框拉回原位。
+            // 手势隐藏态只在剧本边界重置；剧本内每句台词的 Show() 不会强制重新显示。
+            Dialog.ResetTalkHidden();
             audio.ClearAudioCache("换剧本");   // 剧本边界批量回收（docs §2.4-2）：停 BGM/循环轨/单发语音、作废在途异步加载，并销毁上一剧本驻留的 clipCache
             fx.ResetOverlays();
             lastSceneEff = 0;

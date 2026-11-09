@@ -7,6 +7,13 @@
 // 设计基准 1242 宽：CanvasTextBack 实际 1844x800（两侧 overscan），
 // 整个 designRoot 按「屏宽/1242」缩放 —— 修复旧实现 640px 固定宽度导致的提前换行，
 // 以及 34px 固定字号在 1080/1920 屏上偏小的问题（图鉴/设置的 CanvasScaler 口径同源）。
+//
+// 下拉隐藏对白框（2026-11-09）：真值来自 UI_Avg 反汇编
+//   OnGestureDragStart @0x2172C78 / OnGestureDragging @0x2172C9C /
+//   TweenCloseTalk @0x216DF54 / TweenCloseTalkEnd @0x216E07C /
+//   TweenOpenTalk @0x216E088 / TweenOpenTalkEnd @0x216E134 / NextStepClick @0x21714AC。
+// 隐藏只动 UI（对白框下移 + 按钮组隐藏），不碰 Runner 的推进/音频/spine/粒子；
+// 自动播放与快进走 DoAvgEvt，不经过 NextStepClick，因此不会强制重新显示。
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -31,6 +38,17 @@ namespace TkfmPlayer
         const float SkipIconW = 127f, SkipIconH = 58f;
         const float LogLeft = 89f, LogRight = 103f, LogTop = 200f, LogBottom = 140f;
         const float LogEntryGap = 64f, LogVoiceW = 96f;
+
+        /* UI_Avg 常量与 rodata 真值（反汇编）：
+         * AVG_TALK_CLOSE_VALUE  = -200  : OnGestureDragging @0x2172CA4 的 f32 -200，
+         *   累加的是 EventListener.onDragging 的屏幕像素增量（EventListener.OnDrag @0x25B7338），
+         *   低于 -200 才触发关闭；TALK_OBJ_HIDE_OFFSET = 100 是 @0x216E020 的 f32 -100。
+         * 时长 0.2s：TweenClose/OpenTalk 都读 rodata 0xBE1A38；
+         * DOTweentUtil.UILocalMoveY 的 easeType 默认 1 = Ease.Linear（methods.tsv 签名）。 */
+        public const float TalkCloseDragValue = -200f;
+        public const float TalkHideOffset = 100f;
+        public const float TalkTweenSecs = 0.2f;
+
         static readonly Color NameColor = new Color(0.8980392f, 0.6627451f, 0.8274510f, 1f); // #E5A9D3
         static readonly Color BodyColor = Color.white;
         static readonly Color OutlineColor = new Color(0f, 0f, 0f, 0.5f);
@@ -68,7 +86,16 @@ namespace TkfmPlayer
         readonly List<Texture2D> textures = new List<Texture2D>();
         readonly List<Sprite> sprites = new List<Sprite>();
 
-        class ChipButton { public Image icon; public Button button; public string key; }
+        class ChipButton { public GameObject root; public Image icon; public Button button; public string key; }
+
+        // ---- 下拉隐藏对白框状态（对应 UI_Avg 的 mDragDelta / Draggable / mIsTalkClosed / mIsTweening）
+        float dragDelta;            // 屏幕像素累计，OnGestureDragStart 清零
+        bool dragEnabled;           // EventListener.Draggable：触发关闭后关掉，下次起手再开
+        bool talkClosed;            // mIsTalkClosed
+        bool talkTweening;          // mIsTweening
+        float talkOriY;             // mTalkObjOriY（OnLoadComplete @0x21738E8 记 anchoredPosition.y）
+        float talkFromY, talkToY, talkTweenT;
+        bool talkTweenOpening;
 
         CgStage stage;
         CgData data;
@@ -274,6 +301,10 @@ namespace TkfmPlayer
             logIcon = MakeIconButton("BtnLog", BtnLogX, BtnY, BtnW, BtnH,
                                      spLog, IconW, IconH, IconScale, OpenLog);
             SetAuto(false);
+            // 真值 OnLoadComplete @0x21738E8：把对白框初始 anchoredPosition.y 存进 mTalkObjOriY，
+            // TweenOpenTalk 就是补间回这个值。
+            talkOriY = dialogRoot.anchoredPosition.y;
+            ResetTalkHidden();
         }
 
         void AddOutline(GameObject go)
@@ -311,7 +342,7 @@ namespace TkfmPlayer
             var btn = go.AddComponent<Button>();
             btn.targetGraphic = img;
             btn.onClick.AddListener(() => onClick());
-            buttons.Add(new ChipButton { icon = img, button = btn, key = name });
+            buttons.Add(new ChipButton { root = go, icon = img, button = btn, key = name });
             return img;
         }
 
@@ -585,6 +616,9 @@ namespace TkfmPlayer
         public void Show()
         {
             if (Headless || dialogRoot == null) return;
+            // 只管逻辑显隐。手势隐藏态是「对白框被移出屏幕」，由 talkClosed +
+            // anchoredPosition.y 单独承载 —— 自动播放/快进每句台词都会调 Show()，
+            // 但不会把框拉回来（真值 DoAvgEvt 不经过 NextStepClick）。
             dialogRoot.gameObject.SetActive(true);
         }
 
@@ -593,6 +627,123 @@ namespace TkfmPlayer
             if (Headless) return;
             CloseLog();
             if (dialogRoot != null) dialogRoot.gameObject.SetActive(false);
+        }
+
+        // ================================================================ 下拉隐藏对白框（UI_Avg 真值）
+
+        /// <summary>一次新的拖拽起手：OnGestureDragStart @0x2172C78（mDragDelta=0、Draggable=true）。</summary>
+        public void BeginGestureDrag()
+        {
+            if (Headless) return;
+            dragDelta = 0f;
+            dragEnabled = true;
+        }
+
+        /// <summary>逐帧 onDragging @0x2172C9C：累加屏幕像素 deltaY，越过 -200 触发关闭并关掉 Draggable。</summary>
+        public bool GestureDrag(float deltaYScreenPixels)
+        {
+            if (Headless || !dragEnabled) return false;
+            dragDelta += deltaYScreenPixels;
+            if (dragDelta >= TalkCloseDragValue) return false;    // b.pl：未达阈值
+            dragEnabled = false;
+            TweenCloseTalk();
+            return true;
+        }
+
+        /// <summary>NextStepClick @0x21714AC 的第一分支：隐藏态点击只补间展开，并且不推进剧情。</summary>
+        public bool RestoreTalkByClick()
+        {
+            if (Headless || !talkClosed) return false;
+            TweenOpenTalk();
+            return true;
+        }
+
+        /// <summary>剧本开场 OnShow(true) @0x2174FD8 / 0x2175078：清隐藏态 + 对白框位置复原。</summary>
+        public void ResetTalkHidden()
+        {
+            dragDelta = 0f;
+            dragEnabled = true;
+            talkClosed = false;
+            talkTweening = false;
+            talkTweenT = 0f;
+            talkFromY = talkToY = talkOriY;
+            SetButtonsActive(true);
+            if (!Headless && dialogRoot != null) SetTalkY(talkOriY);
+        }
+
+        /* TweenCloseTalk 的门 @0x216DF90：mTalkObj.activeSelf && CanNextClick &&
+         * !mIsTweening && !mIsTalkClosed。游戏的 CanNextClick = !mIsLock &&
+         * mActorMover==null && !CameraEff.IsEffing（get_CanNextClick @0x21620EC）；
+         * Unity 侧过场锁由 await 表达、没有单一状态字段，这里用「模态/日志/补间/已隐藏」
+         * 近似（更宽松，只影响过场期间能否下拉，不影响推进与音画）。 */
+        bool CanCloseTalk => dialogRoot != null && dialogRoot.gameObject.activeSelf
+                             && !talkTweening && !talkClosed && !LogVisible;
+
+        void TweenCloseTalk()
+        {
+            if (Headless || !CanCloseTalk) return;
+            talkTweening = true;                 // @0x216DFE0 strb [0xcb]
+            SetButtonsActive(false);             // @0x216DFD0 mBtnMenuObj.SetActive(false)
+            // @0x216E018 / 0x216E028：targetY = 当前 y - sizeDelta.y - 100
+            StartTalkTween(dialogRoot.anchoredPosition.y - dialogRoot.sizeDelta.y - TalkHideOffset, false);
+        }
+
+        void TweenOpenTalk()
+        {
+            if (Headless) return;
+            // @0x216E0D8 strh 0x0100 一次写两枚 bool：mIsTalkClosed=false, mIsTweening=true
+            talkClosed = false;
+            talkTweening = true;
+            StartTalkTween(talkOriY, true);
+        }
+
+        void StartTalkTween(float toY, bool opening)
+        {
+            talkFromY = dialogRoot != null ? dialogRoot.anchoredPosition.y : talkOriY;
+            talkToY = toY;
+            talkTweenT = 0f;
+            talkTweenOpening = opening;
+            if (Headless || dialogRoot == null) FinishTalkTween();   // 无头不做动画，直落终态
+        }
+
+        // Ease.Linear（UILocalMoveY 的 easeType 默认 1）+ 0.2s；用 scaled deltaTime，
+        // 与原版 DOTween 默认受 Time.timeScale 影响一致（快进时动画同步加速）。
+        void StepTalkTween(float dt)
+        {
+            if (!talkTweening || dialogRoot == null) return;
+            talkTweenT = Mathf.Min(1f, talkTweenT + dt / TalkTweenSecs);
+            SetTalkY(Mathf.Lerp(talkFromY, talkToY, talkTweenT));
+            if (talkTweenT >= 1f - 1e-5f) FinishTalkTween();
+        }
+
+        void FinishTalkTween()
+        {
+            if (talkTweenOpening)
+            {
+                // TweenOpenTalkEnd @0x216E134：mIsTweening=false + 按钮组重新显示
+                talkTweening = false;
+                SetButtonsActive(true);
+            }
+            else
+            {
+                // TweenCloseTalkEnd @0x216E07C：strh 1 → mIsTalkClosed=true, mIsTweening=false
+                talkClosed = true;
+                talkTweening = false;
+            }
+        }
+
+        void SetTalkY(float y)
+        {
+            if (dialogRoot == null) return;
+            var p = dialogRoot.anchoredPosition;
+            p.y = y;
+            dialogRoot.anchoredPosition = p;
+        }
+
+        void SetButtonsActive(bool on)
+        {
+            foreach (var b in buttons)
+                if (b.root != null && b.root.activeSelf != on) b.root.SetActive(on);
         }
 
         public void SetSpeaker(string s)
@@ -615,6 +766,7 @@ namespace TkfmPlayer
         {
             if (Headless) return;
             ApplyScale(false);
+            StepTalkTween(Time.deltaTime);
             if (LogVisible && Input.GetKeyDown(KeyCode.Escape)) CloseLog();
         }
 
@@ -707,6 +859,14 @@ namespace TkfmPlayer
             }
         }
         public bool DialogVisible => dialogRoot != null && dialogRoot.gameObject.activeSelf;
+        public bool TalkHiddenByGesture => talkClosed;
+        public bool TalkTweening => talkTweening;
+        public float DragDelta => dragDelta;
+        public bool DragEnabled => dragEnabled;
+        public float TalkOriY => talkOriY;
+        public float TalkPanelY => dialogRoot != null ? dialogRoot.anchoredPosition.y : talkOriY;
+        public bool ButtonsActive => buttons.Count > 0 && buttons.TrueForAll(b => b.root != null && b.root.activeSelf);
+        public void StepTalkTweenForTest(float dt) => StepTalkTween(dt);
         public void RefreshLayoutForTest() => ApplyScale(true);
         public void AutoClickForTest() { ToggleAuto(); }
         public void SkipClickForTest() { SkipScript(); }

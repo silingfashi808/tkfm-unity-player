@@ -1,6 +1,8 @@
 // 运行时入口：装配 数据/舞台/特效/音频/执行器，驱动全局时钟，处理交互输入。
 // 交互（编辑器 Play / PC player）：
 //   点击画面     推进一句 / 打字中先补全（点在对白框按钮等 UI 上时不推进）
+//   画面内下拉   超过 200px 隐藏剧本文本显示区域；隐藏态点击任意位置只重新显示、不推进
+//                （自动播放/快进不强制重新显示，音频/spine/粒子照常）
 //   长按 ≥1s     快进（松手退出）
 //   R 重播  A 自动  J 已播放剧本  X 跳过剧本  N 下一个剧本  B 随机剧本  L 切语言  V 切画幅  S 抓帧  H 收起 HUD
 //   G 图鉴  M 设置（右上角菱形键同效；弹窗内 Esc = 取消）
@@ -351,10 +353,38 @@ namespace TkfmPlayer
             }
 
             // 黑边不属于画面（web 端点击绑在 cv 上，留边区域不推进）
-            if (Input.GetMouseButtonDown(0) && (Stage == null || Stage.InsideView(Input.mousePosition)))
+            Vector2 pointer = Input.touchCount > 0
+                ? (Vector2)Input.GetTouch(0).position : (Vector2)Input.mousePosition;
+            if (Input.GetMouseButtonDown(0) && (Stage == null || Stage.InsideView(pointer)))
             {
                 pressAt = now;
                 pressOnUi = PointerOverUi();      // 按在对白框按钮/菜单键上 → 这次点击不算推进
+                gestureTracking = !pressOnUi;
+                gestureBegun = false;
+                gestureMoved = false;
+                gestureStartY = gestureLastY = pointer.y;
+            }
+            /* 下拉隐藏对白框：真值 EventListener.onDragStart/onDragging
+             * （UI_Avg @0x2172C78 / 0x2172C9C），事件挂在全屏 BtnNext 上，所以画面内
+             * 任意位置（含剧本文本显示区域）下拉都有效。累计的是屏幕像素 deltaY，
+             * 越过 -200 触发；10px 起手死区对应 EventSystem.pixelDragThreshold。 */
+            if (gestureTracking && Input.GetMouseButton(0))
+            {
+                float dy = pointer.y - gestureLastY;
+                gestureLastY = pointer.y;
+                if (!gestureBegun)
+                {
+                    if (Mathf.Abs(pointer.y - gestureStartY) >= DragStartThresholdPx)
+                    {
+                        gestureBegun = gestureMoved = true;
+                        Runner?.Dialog?.BeginGestureDrag();
+                        Runner?.Dialog?.GestureDrag(pointer.y - gestureStartY);
+                    }
+                }
+                else if (Mathf.Abs(dy) > 0.001f)
+                {
+                    Runner?.Dialog?.GestureDrag(dy);
+                }
             }
             if (Input.GetMouseButton(0) && pressAt >= 0 && !pressOnUi && now - pressAt >= CgRunner.FfHoldMs)
             {
@@ -365,11 +395,18 @@ namespace TkfmPlayer
             {
                 double held = pressAt >= 0 ? now - pressAt : double.MaxValue;
                 bool fromUi = pressOnUi;
+                bool dragged = gestureMoved;
                 pressAt = -1; pressOnUi = false;
+                gestureTracking = gestureBegun = gestureMoved = false;
                 if (Runner == null) return;
                 if (Runner.fastForward) { Runner.SetFastForward(false); return; }   // 松手只结束快进
-                if (fromUi) return;
-                if (held < CgRunner.FfHoldMs) Runner.Advance();                      // 短按 = 正常推进
+                if (fromUi || dragged) return;                                      // 拖动不误触点击
+                if (held < CgRunner.FfHoldMs)
+                {
+                    // NextStepClick @0x21714AC：隐藏态的第一次点击只把对白框补间展开，不推进剧情。
+                    if (Runner.Dialog != null && Runner.Dialog.RestoreTalkByClick()) return;
+                    Runner.Advance();                                                // 短按 = 正常推进
+                }
             }
 
             if (Input.GetKeyDown(KeyCode.R) && Runner != null && Runner.scriptId != null)
@@ -391,6 +428,11 @@ namespace TkfmPlayer
         }
 
         bool pressOnUi;
+
+        // 下拉隐藏对白框（UI_Avg OnGestureDragStart / OnGestureDragging）
+        const float DragStartThresholdPx = 10f;   // EventSystem 默认 pixelDragThreshold
+        float gestureStartY, gestureLastY;
+        bool gestureTracking, gestureBegun, gestureMoved;
 
         // uGUI 命中判定：GraphicRaycaster 只认 raycastTarget 的 Graphic，
         // 对白框底/文字/特效都是 false，所以只有三个按钮、菜单键、图鉴/设置会拦住推进。

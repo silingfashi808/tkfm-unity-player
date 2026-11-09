@@ -2,7 +2,9 @@
 //   Unity.exe -batchmode -projectPath D:/Unity/exp/p3895 \
 //     -executeMethod CgDialogSmoke.Run -logFile out/dialog_smoke.log
 // 覆盖：原版素材与字体、1242 设计基准（换行宽度 + 字号）、说话人解析、
-//       ▶ 自动、≡ 已播放剧本（开/关/模态/语音按钮）、SKIP 卸载回图鉴、渲染像素。
+//       ▶ 自动、≡ 已播放剧本（开/关/模态/语音按钮）、SKIP 卸载回图鉴、渲染像素、
+//       下拉隐藏（UI_Avg 真值：-200 阈值 / 0.2s 线性位移 / auto+快进不强制显示 /
+//       点击恢复不推进 / 剧本边界重置），共 57 项。
 // 退出码 0 = 全过；产物 out/dialog_smoke/dialog_box.png、log_panel.png。
 using System;
 using System.Collections.Generic;
@@ -154,6 +156,70 @@ public static class CgDialogSmoke
                                       (r, g, b) => r > 170 && g > 170 && b > 170);
             Check("button-icons-paint", btnWhite > 120, btnWhite);
 
+            /* ======================================================== 下拉隐藏对白框
+             * 真值：OnGestureDragStart @0x2172C78 / OnGestureDragging @0x2172C9C（阈值 -200 屏幕像素）、
+             * TweenCloseTalk @0x216DF54（targetY = oriY - sizeDelta.y - 100，0.2s Ease.Linear）、
+             * TweenCloseTalkEnd @0x216E07C、TweenOpenTalk @0x216E088、NextStepClick @0x21714AC。
+             * 自动/快进走 DoAvgEvt，不经过 NextStepClick ⇒ 隐藏态不被强制重新显示。 */
+            float oriY = dlg.TalkOriY;
+            float hiddenY = oriY - 800f - CgDialogUi.TalkHideOffset;   // CanvasTextBack 高 800
+            Check("talk-hide-initial", !dlg.TalkHiddenByGesture && !dlg.TalkTweening
+                  && dlg.ButtonsActive && Mathf.Abs(dlg.TalkPanelY - oriY) < 0.01f,
+                  $"closed={dlg.TalkHiddenByGesture} tween={dlg.TalkTweening} y={dlg.TalkPanelY:F1}");
+
+            dlg.BeginGestureDrag();
+            Check("gesture-start-resets", dlg.DragDelta == 0f && dlg.DragEnabled,
+                  $"delta={dlg.DragDelta} draggable={dlg.DragEnabled}");
+            bool fired199 = dlg.GestureDrag(-199f);
+            Check("drag-199-no-close", !fired199 && !dlg.TalkHiddenByGesture
+                  && Mathf.Abs(dlg.DragDelta + 199f) < 0.01f,
+                  $"fired={fired199} delta={dlg.DragDelta} y={dlg.TalkPanelY:F1}");
+            bool fired201 = dlg.GestureDrag(-2f);
+            Check("drag-201-closes", fired201 && dlg.TalkTweening && !dlg.TalkHiddenByGesture
+                  && !dlg.DragEnabled && !dlg.ButtonsActive,
+                  $"fired={fired201} tween={dlg.TalkTweening} draggable={dlg.DragEnabled}");
+
+            dlg.StepTalkTweenForTest(0.1f);
+            float midY = dlg.TalkPanelY;
+            Check("close-tween-linear-mid", Mathf.Abs(midY - Mathf.Lerp(oriY, hiddenY, 0.5f)) < 1f,
+                  $"mid={midY:F1} expect={Mathf.Lerp(oriY, hiddenY, 0.5f):F1}");
+            dlg.StepTalkTweenForTest(0.1f);
+            Check("close-tween-end", !dlg.TalkTweening && dlg.TalkHiddenByGesture
+                  && Mathf.Abs(dlg.TalkPanelY - hiddenY) < 0.01f && !dlg.ButtonsActive,
+                  $"closed={dlg.TalkHiddenByGesture} y={dlg.TalkPanelY:F1} expect={hiddenY:F1}");
+            Check("drag-locked-after-close", !dlg.GestureDrag(-500f)
+                  && Mathf.Abs(dlg.DragDelta + 201f) < 0.01f,
+                  $"delta={dlg.DragDelta} (应停在 -201)");
+
+            // 每句台词的 Show() / 自动播放 / 快进都不把对白框拉回来，文本与音画照常
+            dlg.Show();
+            dlg.SetBody("隐藏状态下仍然在更新的台词");
+            int genBeforeHide = audio.Generation;
+            runner.ToggleAuto();
+            runner.SetFastForward(true);
+            Check("auto-ff-keep-hidden", dlg.TalkHiddenByGesture && !dlg.TalkTweening
+                  && Mathf.Abs(dlg.TalkPanelY - hiddenY) < 0.01f
+                  && dlg.DialogVisible && !dlg.ButtonsActive,
+                  $"closed={dlg.TalkHiddenByGesture} y={dlg.TalkPanelY:F1} auto={runner.autoMode} ff={runner.fastForward}");
+            Check("hidden-text-still-updates", dlg.BodyText.text == "隐藏状态下仍然在更新的台词",
+                  dlg.BodyText.text);
+            Check("hidden-does-not-touch-audio", audio.Generation == genBeforeHide,
+                  $"{genBeforeHide} → {audio.Generation}");
+            runner.SetFastForward(false);
+            runner.ToggleAuto();   // 还原成关闭（FF 会还原它进入前的 auto 态）
+
+            // 点击：只补间展开，绝不推进剧情（Bootstrap 收到 true 后直接 return）
+            int pcBeforeRestore = runner.pc;
+            bool restored = dlg.RestoreTalkByClick();
+            Check("click-restores-not-advance", restored && !dlg.TalkHiddenByGesture
+                  && dlg.TalkTweening && runner.pc == pcBeforeRestore,
+                  $"restored={restored} tween={dlg.TalkTweening} pc {pcBeforeRestore}→{runner.pc}");
+            dlg.StepTalkTweenForTest(CgDialogUi.TalkTweenSecs);
+            Check("open-tween-end", !dlg.TalkTweening && dlg.ButtonsActive
+                  && Mathf.Abs(dlg.TalkPanelY - oriY) < 0.01f,
+                  $"y={dlg.TalkPanelY:F1} buttons={dlg.ButtonsActive}");
+            dlg.SetBody("“呜哇～这个地方真的不管怎么走都是冰天雪地耶。”");
+
             // ============================================================ ▶ 自动
             // 原版 AutoSwitchClick @0x2171378：开关态是同一个 UIbtn_002 三角的**颜色**
             // （开 = 白，关 = GColor.CLR_HALF_WHITE (1,1,1,0.5) 发灰），不换图
@@ -208,6 +274,19 @@ public static class CgDialogSmoke
             Check("skip-stops-audio", audio.Generation > genBefore, $"{genBefore} → {audio.Generation}");
             Check("skip-hides-dialog", !dlg.DialogVisible && !dlg.LogVisible, dlg.DialogVisible);
             Check("skip-clears-cmds", runner.cmds.Count == 0, runner.cmds.Count);
+
+            /* 剧本边界（OnShow(true) @0x2174FD8 / 0x2175078）：SKIP 会 Hide()，
+             * 再起一条剧本必须清掉隐藏态、按钮组恢复、对白框拉回原位。
+             * 放在最后测，避免重起播扰动前面的推进/日志/SKIP 断言。 */
+            dlg.Show();
+            dlg.BeginGestureDrag();
+            dlg.GestureDrag(CgDialogUi.TalkCloseDragValue - 1f);
+            dlg.StepTalkTweenForTest(CgDialogUi.TalkTweenSecs);
+            Check("reclose-before-restart", dlg.TalkHiddenByGesture, dlg.TalkHiddenByGesture);
+            runner.StartScript("10091", true);
+            Check("script-start-resets-hidden", !dlg.TalkHiddenByGesture && !dlg.TalkTweening
+                  && dlg.ButtonsActive && Mathf.Abs(dlg.TalkPanelY - oriY) < 0.01f,
+                  $"closed={dlg.TalkHiddenByGesture} y={dlg.TalkPanelY:F1} buttons={dlg.ButtonsActive}");
 
             // 恢复画布
             canvas.renderMode = prevMode;
