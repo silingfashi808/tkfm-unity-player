@@ -7,8 +7,10 @@
 //   → 自动跑 CgUpdateUnpacker.Plan/Apply → 日志 [update-probe] + result.json
 // 目录里没有 zip 时静默返回，正式包因 #if DEVELOPMENT_BUILD 完全不编译。
 //
-// 数据根与 CgData.ResolveDataRoot() 在 Android 上的落点一致：
-//   <Application.persistentDataPath>/playerdata
+// 数据根不自己猜，直接复用 CgData.ResolveDataRoot()——与播放器完全相同的一串候选。
+// MuMu 上实测：persistentDataPath 指向的 /storage/emulated/0/Android/data/<pkg>/files
+// 对应用是 Permission denied（adb 建的目录在 MuMu 上读不了），真实数据在
+// /data/user/0/<pkg>/files/playerdata；探针若硬编码 persistentDataPath 会在错误路径上失败。
 #if DEVELOPMENT_BUILD
 using System;
 using System.IO;
@@ -27,13 +29,12 @@ namespace TkfmPlayer
         {
             try
             {
-                var root = Application.persistentDataPath;
-                var probeDir = Path.Combine(root, "update_probe");
+                var dataRoot = CgData.ResolveDataRoot();
+                var probeDir = Path.Combine(dataRoot, "update_probe");
                 if (!Directory.Exists(probeDir)) return;
                 var zip = Directory.GetFiles(probeDir, "*.zip").OrderBy(x => x).FirstOrDefault();
                 if (zip == null) return;
 
-                var dataRoot = Path.Combine(root, "playerdata");
                 Debug.Log($"{TAG} start zip={zip} dataRoot={dataRoot} exists={Directory.Exists(dataRoot)}");
 
                 var plan = CgUpdateUnpacker.Plan(zip, dataRoot);

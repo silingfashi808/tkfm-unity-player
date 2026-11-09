@@ -150,15 +150,22 @@ python D:/手游文件夹/tkfm/work/tmp/check_apk_payload.py      # 上机前的
 
 # 3) 装机 + 投数据 + 拉起（手机连着才有效）
 python D:/手游文件夹/tkfm/work/tools/pack_apk_payload.py --install
-# MuMu（免真机回归）：adb connect 127.0.0.1:16384 后加 --serial 127.0.0.1:16384。
-# MuMu 的 persistentDataPath 在**内部** /data/user/0/<pkg>/files，且 adbd 拒绝 push 的
-# secure_mkdirs（只能 adb shell mkdir -p）→ 工具会先建好远端目录树再 push；
-# 内部副本用 root 灌：push /data/local/tmp → cp 到 /data/data/<pkg>/files/playerdata。
+# MuMu（免真机回归）：`-s emulator-5554` 或 `-s 127.0.0.1:16384` 都能用。adb daemon 在两次 shell
+# 调用之间会被回收，tcp 设备名随之丢失 → 每次先 `adb start-server` + `adb connect`，或直接用
+# emulator-5554（模拟器自动发现，不依赖 connect）。
+# **实测（2026-11-09）应用的真实数据根是内部 `/data/user/0/<pkg>/files/playerdata`**：
+# `Application.persistentDataPath` 给的外部 `/storage/emulated/0/Android/data/<pkg>/files` 对应用本身
+# 是 `Permission denied`（adb 建出来的目录属主 shell + SELinux `media_rw_data_file`，`run-as` 也 denied）。
+# 所以数据/探针路径一律走 `CgData.ResolveDataRoot()` 的候选链，**不要硬编码 persistentDataPath**。
+# 灌数据：`adb push` 到 `/data/local/tmp` → `run-as <pkg> cp` 到 `files/playerdata/`。
+# `adb push <大目录>` 一次性推万级文件会 `libc++abi: std::bad_alloc` 崩溃（已推部分还不完整）→ 分批 ≤120。
+# Git Bash 里传 `/storage/...` 会被 MSYS 改写成 `D:/workbuddy/...`，先 `export MSYS2_ARG_CONV_EXCL='*'`。
 ```
 
-包名 `com.tkfm.cgplayer`，数据落点 `/storage/emulated/0/Android/data/com.tkfm.cgplayer/files/playerdata`
-（失败则 `adb push /data/local/tmp` + `run-as com.tkfm.cgplayer cp` 走内部 files —— 这条路要求
-Development/debuggable 包，所以构建默认 Development）。日志 `adb logcat -s Unity`。
+包名 `com.tkfm.cgplayer`。**设备上实际数据根 = `/data/user/0/com.tkfm.cgplayer/files/playerdata`（内部）**，
+由 `CgData.ResolveDataRoot()` 解析得到（PC 侧数据源仍是 `D:/Unity/exp/playerdata`）。
+`pack_apk_payload.py --install` 若只 push 到外部 `Android/data/...`，MuMu 上应用读不到（见上）；
+真机（非 MuMu）走外部那条即可。日志 `adb logcat -s Unity`。
 
 **构建耗时**：大头原本是 `Detecting Android SDK`（实测 645 s / 全程 910 s）——Unity 的 CheckAndroidSDK
 无条件跑 `sdkmanager --list` 拉远端清单，`AndroidSdkRoot` 写全也跳不过，而 dl.google.com 不可达时它等的是
