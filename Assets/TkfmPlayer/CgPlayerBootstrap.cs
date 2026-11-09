@@ -464,7 +464,9 @@ namespace TkfmPlayer
             Log("[skip] 剧本已跳过并释放资源，回到图鉴");
         }
 
-        public bool ShowHud = true;
+        // 默认关闭：HUD 是开发期调试叠层（savg 进度 / 相机 / fps / err），正式使用时会挡住画面。
+        // 需要排查时按 H 可临时打开。
+        public bool ShowHud = false;
 
         public void StartNextScript()
         {
