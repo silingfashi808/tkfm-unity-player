@@ -40,6 +40,7 @@
 // 打开图鉴时暂停剧本（Runner.Paused + AudioListener.pause），关闭恢复。
 
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -1219,13 +1220,69 @@ namespace TkfmPlayer
             BuildGrid();
         }
 
+        Coroutine playRoutine;
+        public bool IsPreloading => playRoutine != null;
+
+        /* 点击 CG 预览图 → 关闭图鉴 → 底部显示原版 loading（旋转图标 + LOADING）
+         * → 分帧预载本剧本全部 op16 页 → 隐藏 loading → 才 StartScript 起播。
+         * 资源装载被严格限定在「点击预览图之后、进入 CG 之前」这个窗口里，
+         * 剧本播放期间 op16 只从 pageCache 取现成页面，不再有任何临时加载。
+         *
+         * edit-mode 冒烟（CgGallerySmoke）不走 PlayerLoop，协程永不推进 → 保留同步直通，
+         * 断言 play-closes-gallery / play-script-id 保持不变。Headless 同理。 */
         void Play(string sid)
         {
             if (string.IsNullOrEmpty(sid)) return;
             Debug.Log("[TKFM] [gallery] play savg" + sid);
+            if (!Application.isPlaying || boot == null || boot.Headless || boot.Loading == null)
+            {
+                Close();
+                if (boot != null) boot.ScriptId = sid;
+                runner?.StartScript(sid, true);
+                return;
+            }
+            if (playRoutine != null) StopCoroutine(playRoutine);   // 连点：只认最后一次
+            playRoutine = StartCoroutine(PlayRoutine(sid));
+        }
+
+        IEnumerator PlayRoutine(string sid)
+        {
             Close();
-            if (boot != null) boot.ScriptId = sid;
-            runner?.StartScript(sid, true);
+            boot.ScriptId = sid;
+            var loading = boot.Loading;
+            loading.Show();
+            /* 起手先让 Y 轴翻转展开一段再开始阻塞式装载：否则点击后第一帧几乎没动，
+             * 紧接着 bundle 反序列化会把画面冻住 0.5~2s，观感仍然像「没在转」。 */
+            const float SpinInSeconds = 0.18f;
+            while (loading.Visible && loading.ShownFor < SpinInSeconds) yield return null;
+
+            // 手动迭代 IEnumerator（不依赖 yield return IEnumerator 的调度语义）。
+            // PrepareScript 每页之间 yield 一帧，图标才有机会转。
+            var it = runner.PrepareScript(sid);
+            while (true)
+            {
+                bool more;
+                try { more = it.MoveNext(); }
+                catch (Exception e)
+                {
+                    Debug.LogWarning("[TKFM] [gallery] 预载异常: " + e);
+                    break;                           // 仍要隐藏 loading 并起播，由 StartScript 降级
+                }
+                if (!more) break;
+                yield return it.Current;
+            }
+
+            /* 资源全命中缓存时预载可能只花两三帧，loading 一闪而过、图标看不出在转。
+             * 补足最短显示 0.55s（纯逐帧等待，不做任何加载），保证至少转过 1/3 圈且流畅。 */
+            const float MinLoadingSeconds = 0.55f;
+            while (loading.Visible && loading.ShownFor < MinLoadingSeconds) yield return null;
+
+            // StartScript 自己的同步开场（读剧本、粒子/角色 bundle、initBg、initBgm）
+            // 也属于「进入 CG 之前」，loading 要一直盖到它返回；
+            // 之后剧本已起播，op16 只会命中预载缓存，播放全程不再加载资源。
+            runner.StartScript(sid, true);
+            loading.Hide();
+            playRoutine = null;
         }
 
         // ================================================================ 开关/暂停

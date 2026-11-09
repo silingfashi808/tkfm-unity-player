@@ -2,6 +2,7 @@
 // 一比一搬到 C#。所有 op 语义、阻塞规则、显隐规则、数值常量与 web 端一致
 // （出处见 work/player/docs/cg-playback-logic.md 与 main.js 注释）。
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -61,6 +62,20 @@ namespace TkfmPlayer
         /* mCgDic 的播放器等价物：本会话装载过的 CG id（真值字典随 UI_Avg 实例创建、
          * ChangeAvg 换剧本时重建）。ShowCGPic 的 push 写入（praAy[3]）只在 id 已在字典时执行。 */
         readonly HashSet<int> cgCreated = new HashSet<int>();
+
+        /* ---- 剧本级页面预载缓存（2026-11-09）------------------------------------------
+         * 真值里 CG 是「进入 AVG 前由 Addressables 装好、mCgDic 常驻」，op16 只做显示/隐藏。
+         * 旧实现把整页装载（AssetBundle.LoadFromMemory + LoadAllAssets + prefab Instantiate +
+         * SkeletonAnimation.Initialize + 全局材质回退 + 直通 PNG 解码）压在 op16 那一刻同步跑，
+         * 于是「剧本播到一半卡 2~5 秒」。现在点击图鉴预览图后、进入剧本前，由
+         * PrepareScript() 分帧把本剧本所有 op16 页 Create 好并隐藏在这里；ShowPage() 命中
+         * 缓存时只做 SetActive(true) + AttachPage，播放全程零磁盘 IO / 零贴图解码。
+         * 缓存随换剧本/跳过剧本整体释放（ClearCg / AbortScript），不跨剧本驻留以控内存。 */
+        readonly Dictionary<string, CgPage> pageCache = new Dictionary<string, CgPage>();
+        string preparedSid;                  // 已完成预载、等待 StartScript 接手的剧本
+        const int MaxPreloadPages = 8;       // 实测 2262 个剧本的 op16 唯一页数最多 3，留足余量
+        public int PreloadedPageCount => pageCache.Count;
+        public bool IsPrepared(string sid) => preparedSid == sid;
 
         // ---- 对白
         public string currentLineTextId, currentLineRaw;
@@ -378,12 +393,149 @@ namespace TkfmPlayer
 
         // ================================================================ 起播 / 清场
 
-        // 剧本里第一条 id != 0 的 op16 指向的 CG —— 仅用于预载（真语义里 op16 只看 args[0]）
-        string FirstCgPage()
+        /* 剧本里全部 id != 0 的 op16 指向的 CG 页（去重、保持首次出现顺序）。
+         * 只认 args[0] 是 ShowCGPic 的真语义（docs §4.3）；id=0 是卸载不是页面。
+         * 实测 2262 个剧本（按展平后的 args[0] 统计）：0 页 1580 / 1 页 652 /
+         * 2 页 28 / 3 页 2，最多 3 页。 */
+        public static List<string> AllCgPages(List<int[]> scriptCmds)
         {
-            foreach (var c in cmds)
-                if (c[1] == 16 && c.Length > 2 && c[2] != 0) return $"cg{c[2]}";
-            return null;
+            var seen = new HashSet<string>();
+            var keys = new List<string>();
+            if (scriptCmds == null) return keys;
+            foreach (var c in scriptCmds)
+            {
+                if (c == null || c.Length < 3 || c[1] != 16 || c[2] == 0) continue;
+                var key = "cg" + c[2];
+                if (seen.Add(key)) keys.Add(key);
+            }
+            return keys;
+        }
+
+        // ================================================================ 预载（进入剧本前）
+
+        /* 由 CgGallery 的「点击预览图 → 显示 loading → 分帧预载 → 起播」协程驱动。
+         * 每页之间 yield 一帧：AssetBundle.LoadFromMemory / LoadAllAssets / Instantiate /
+         * 材质回退 / PNG 解码都是主线程同步操作，不分帧的话 loading 图标一帧都转不起来。
+         * 预载失败不抛异常：页留给 ShowPage 优雅降级（真值装载失败也不崩 AVG）。 */
+        public IEnumerator PrepareScript(string sid)
+        {
+            preparedSid = null;
+            StopForPrepare();
+            ClearCg();                       // 完整清场：销毁上一剧本的页面实例并释放旧缓存
+
+            List<int[]> loaded = null;
+            try { loaded = data.LoadScript(sid); }
+            catch (Exception e) { LogFn($"[preload] 剧本读取失败 savg{sid}: {e.Message}"); }
+            if (loaded != null)
+            {
+                var keys = AllCgPages(loaded);
+                int n = Math.Min(keys.Count, MaxPreloadPages);
+                LogFn($"[preload] savg{sid} op16 页 {keys.Count} 张：[{string.Join(",", keys)}]");
+                /* 长同步帧（bundle 反序列化 / prefab 实例化 / 材质回退 / PNG 解码）之间
+                 * 插入若干「纯动画帧」：这些帧不做事，只让 CgLoadingUi.Update() 连续推进
+                 * 绕 Y 轴的翻转。实拍证明游戏图标是从一条竖线展开成完整花纹的 3D 翻转，
+                 * 若只让出 2~3 帧就只剩跳变。CgLoadingUi 侧再把单帧 dt 钳到 0.05s，
+                 * 长帧不会把角度整段跳过。 */
+                const int SpinFramesPerStep = 4;
+                for (int i = 0; i < n; i++)
+                {
+                    for (int f = 0; f < SpinFramesPerStep; f++) yield return null;
+                    stage.WarmPageBundle(data.GetPage(keys[i]));   // 长同步帧：读盘 + 反序列化
+                    for (int f = 0; f < SpinFramesPerStep; f++) yield return null;
+                    CreatePageIntoCache(keys[i]);                    // 长同步帧：实例化 + 材质 + PNG
+                }
+                if (keys.Count > n) LogFn($"[preload] 超过 {MaxPreloadPages} 页，余下 {keys.Count - n} 张留给 ShowPage 兜底");
+
+                // op9 / 开场 initBg 的背景 PNG 也读进 CgStage 的 pngCache，
+                // 播放中换背景只剩 Sprite 创建，不再有磁盘 IO 与 PNG 解码。
+                var bgs = BackgroundPaths(loaded, sid);
+                LogFn($"[preload] 背景 {bgs.Count} 张");
+                foreach (var p in bgs)
+                {
+                    yield return null;
+                    stage.LoadPng(p);
+                }
+            }
+            yield return null;      // 最后一项装载完也让 UI 再刷一帧
+            preparedSid = sid;
+            LogFn($"[preload] savg{sid} 完成，缓存 {pageCache.Count} 页（进入剧本前）");
+        }
+
+        /* 非图鉴入口（开场剧本 / R / N / B / op7 ChangeAvg）没有「点击预览图」这个窗口，
+         * 但同样不能等 op16 才加载：StartScript 在自己的开头同步把页准备好，
+         * 依然落在「进入 CG 之前」。Headless 批跑不走这条（见 StartScript 的 Headless 分支）。 */
+        void PrepareSynchronous(List<int[]> loaded, string sid)
+        {
+            var keys = AllCgPages(loaded);
+            int n = Math.Min(keys.Count, MaxPreloadPages);
+            for (int i = 0; i < n; i++) CreatePageIntoCache(keys[i]);
+            foreach (var p in BackgroundPaths(loaded, sid)) stage.LoadPng(p);
+            LogFn($"[preload] 同步预载 {pageCache.Count} 页（进入剧本前）");
+        }
+
+        // op9 ChangeBgPic 的 args[0] + avgdata 的 initBg → bgNNNN.png（真值 SetBGPic，CgStage.SetAvgBg）
+        List<string> BackgroundPaths(List<int[]> scriptCmds, string sid)
+        {
+            var ids = new HashSet<int>();
+            if (scriptCmds != null)
+                foreach (var c in scriptCmds)
+                    if (c != null && c.Length > 2 && c[1] == 9 && c[2] != 0) ids.Add(c[2]);
+            int initBg = data.GetScriptExtra(sid)?.initBg ?? 0;
+            if (initBg != 0) ids.Add(initBg);
+            var paths = new List<string>();
+            foreach (var id in ids) paths.Add(data.AvgBgPath($"bg{id:D4}"));
+            return paths;
+        }
+
+        bool CreatePageIntoCache(string key)
+        {
+            if (pageCache.ContainsKey(key)) return true;
+            var meta = data.GetPage(key);
+            if (meta == null) { LogFn($"[preload] 缺少页面 {key}"); return false; }
+            try
+            {
+                var page = CgPage.Create(stage, meta);
+                if (page.Root != null) page.Root.SetActive(false);
+                page.LogFn = LogFn;
+                page.SpineAudioEvent = (ename, audioPath, vol) =>
+                {
+                    audio.PlaySfx(audioPath, vol);
+                    LogFn($"[spine-event] {ename} -> {audioPath}");
+                };
+                pageCache[key] = page;
+                LogFn($"[preload] {key} ready（{pageCache.Count} 页常驻）");
+                return true;
+            }
+            catch (Exception e)
+            {
+                LogFn($"[preload] {key} 装载失败：{e.GetType().Name}: {e.Message}");
+                if (e is FileNotFoundException || e.InnerException is FileNotFoundException)
+                    LogFn($"[preload] 缺 bundle —— 补导：python work/tools/export_unity.py --cgs {key}");
+                return false;
+            }
+        }
+
+        // 预载期间旧的 async Execute 必须停下，否则 loading 转的那几秒里上一剧本还在自走。
+        void StopForPrepare()
+        {
+            runToken++;
+            running = false;
+            EndKind = null;
+            CancelAdvance();
+            CancelSleeps();
+            SetPaused(false);
+            try { audio.StopEverything(); } catch (Exception e) { LogFn("[preload] 停声异常: " + e.Message); }
+            fx.ResetOverlays();
+        }
+
+        void ReleasePageCache()
+        {
+            foreach (var kv in pageCache)
+            {
+                var p = kv.Value;
+                if (p != null && p.Root != null) p.Destroy();
+            }
+            pageCache.Clear();
         }
 
         public async void StartScript(string sid, bool resetPage = true)
@@ -425,9 +577,24 @@ namespace TkfmPlayer
             particles.Load(data.GetScriptExtra(sid)?.particles);
             actors.Load(data.GetScriptExtra(sid)?.actors);
 
-            if (resetPage) ClearCg();
-            var first = FirstCgPage();
-            if (first != null && !data.HasPage(first)) LogFn($"[preload] 缺少页面 {first}");
+            /* 预载交接：图鉴点击路径已由 PrepareScript() 在进入剧本前把本剧本所有 op16 页
+             * Create 好并隐藏在 pageCache 里，这里只重置状态、保留缓存；
+             * 其它入口（开场剧本 / R / N / B）没有那个窗口，就在自己的开头同步预载，
+             * 依然是「进入 CG 之前」而不是播放中途。Headless 批跑保持旧行为不动，
+             * 否则逐 pc 对账基线与 dump 日志会变。 */
+            bool prepared = preparedSid == sid;
+            if (resetPage)
+            {
+                if (prepared) ClearCg(keepPageCache: true);
+                else
+                {
+                    ClearCg();
+                    // edit-mode 冒烟（CgGallerySmoke 等）只断言剧本状态，不建真实 prefab；
+                    // 无头批跑同理，保持逐 pc 对账基线不变。
+                    if (!Headless && Application.isPlaying) PrepareSynchronous(cmds, sid);
+                }
+            }
+            preparedSid = null;
 
             // PlayAvg 装载完成态的固定开场（d__321.MoveNext @0x21afadc–0x21afc14，先于任何指令）：
             //   PlayMusic(initBgmID) 无条件（0x24f6a28）；initBgPicID != 0 → SetBGPic(initBg, fadeAlpha:true)
@@ -452,9 +619,19 @@ namespace TkfmPlayer
             catch (Exception e) { LogFn($"[error] {(e is OperationCanceledException ? "canceled" : e.ToString())}"); running = false; }
         }
 
-        public void ClearCg()
+        public void ClearCg(bool keepPageCache = false)
         {
-            stage.DetachPage();
+            if (keepPageCache)
+            {
+                // 预载交接：PrepareScript() 开头已完整清过场，stage.Page 应为 null；
+                // 这里用 destroy:false 兜底，绝不销毁 pageCache 里刚预载好的实例。
+                stage.DetachPage(destroy: false);
+            }
+            else
+            {
+                stage.DetachPage();      // 销毁当前显示的页
+                ReleasePageCache();      // 释放本剧本预载但还没上屏的页
+            }
             stage.ClearAvgBg();
             stage.SetWorldVisible(true);
             nowCgId = 0;
@@ -463,7 +640,7 @@ namespace TkfmPlayer
             cgCreated.Clear();       // 换剧本 = 重开 AVG，mCgDic 随实例重建
             camFx.cgCutOn = false;
             camFx.CamReset();
-            LogFn("[cg] clear");
+            LogFn($"[cg] clear{(keepPageCache ? "（保留预载页 " + pageCache.Count + " 张）" : "")}");
         }
 
         /* 跳过剧本（对白框 SKIP 键）：整段终止 + 释放本剧本装载的资源 + 回图鉴。
@@ -975,23 +1152,20 @@ namespace TkfmPlayer
         {
             var meta = data.GetPage(key);
             if (meta == null) { LogFn($"[page] 未知页面 {key}"); return false; }
-            stage.DetachPage();
+            // 换页只隐藏旧页、不销毁：实例留在 pageCache 里供 op16 回切复用（真值 mCgDic）。
+            // 命中预载缓存时这里只做 SetActive(true) + AttachPage —— 零磁盘 IO、零贴图解码。
+            stage.DetachPage(destroy: false);
             CgPage page;
-            try
+            if (!pageCache.TryGetValue(key, out page) || page == null || page.Root == null)
             {
-                page = CgPage.Create(stage, meta);
+                // 兜底：预载失败 / op7 ChangeAvg 切到没扫到的页 / 探针直接装页。
+                // 正常图鉴播放路径不会走到这里。
+                LogFn($"[page] {key} 未预载，播放中同步装载（降级路径）");
+                if (!CreatePageIntoCache(key)) return false;
+                page = pageCache[key];
             }
-            catch (Exception e)
-            {
-                LogFn($"[page] 装载失败 {key}：{e.GetType().Name}: {e.Message}");
-                if (e is FileNotFoundException || (e.InnerException is FileNotFoundException))
-                {
-                    LogFn($"[page] 缺 bundle —— 补导：python work/tools/export_unity.py --cgs {key}（Windows 需在 D:/手游文件夹/tkfm 下跑）");
-                }
-                return false;
-            }
-            page.SpineAudioEvent += (ename, audioPath, vol) => { audio.PlaySfx(audioPath, vol); LogFn($"[spine-event] {ename} -> {audioPath}"); };
-            page.LogFn = LogFn;
+            if (page.Root != null) page.Root.SetActive(true);
+            page.LogFn = LogFn;   // SpineAudioEvent 在 CreatePageIntoCache 里已挂一次，避免重复 +=
             stage.AttachPage(page);
             if (page.SAnim != null) page.SAnim.timeScale = 1;   // 速度走 animDt（dt×Speed），见 SetSpeedK 注释
             var b = stage.pageBounds;

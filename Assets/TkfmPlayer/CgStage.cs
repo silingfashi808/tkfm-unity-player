@@ -447,6 +447,17 @@ namespace TkfmPlayer
             return loaded;
         }
 
+        /* 预载用（2026-11-09）：把「读盘 + AssetBundle.LoadFromMemory + prefab 反序列化」
+         * 提前到单独一帧，CgPage.Create 那一帧只剩 Instantiate / 材质回退 / PNG 解码。
+         * 加载窗口因此多出一帧，Z 轴转圈在长同步操作之间能真正刷出来。
+         * AssetBundle 与已加载资产都走 Unity 内部缓存，InstantiatePagePrefab 里再取一次很快。 */
+        public void WarmPageBundle(PageMeta page)
+        {
+            if (page == null || string.IsNullOrEmpty(page.bundleFile)) return;
+            var ab = LoadBundle(page.bundleFile);
+            if (ab != null) ab.LoadAllAssets<GameObject>();
+        }
+
         public GameObject InstantiatePagePrefab(PageMeta page)
         {
             var ab = LoadBundle(page.bundleFile);
@@ -488,9 +499,18 @@ namespace TkfmPlayer
             camFx.ApplyTransform();
         }
 
-        public void DetachPage()
+        /* destroy=false 用于「换到另一张已预载的 CG 页」：只把当前页藏起来、不销毁实例，
+         * 实例留在 CgRunner 的页面缓存里，op16 回切时直接复用（真值 mCgDic 同款），
+         * 避免播放中途重新 Instantiate/prefab 反序列化/贴图解码。
+         * destroy=true 用于换剧本 / 跳过剧本，真正释放。 */
+        public void DetachPage(bool destroy = true)
         {
-            if (Page != null) { Page.Destroy(); Page = null; }
+            if (Page != null)
+            {
+                if (destroy) Page.Destroy();
+                else if (Page.Root != null) Page.Root.SetActive(false);
+                Page = null;
+            }
             ClearPageBackground();
             pageBounds = null;
         }

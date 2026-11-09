@@ -29,6 +29,7 @@ namespace TkfmPlayer
         public CgRunner Runner { get; private set; }
         public CgGallery Gallery { get; private set; }
         public CgSettingsUi Settings { get; private set; }
+        public CgLoadingUi Loading { get; private set; }   // 原版 UI_Loading 底部旋转图标 + LOADING 提示
         public bool OpenGalleryOnStart = true;   // Play 模式先显示 CG 图鉴（编辑器菜单「播放指定剧本」会置 false）
 
         public bool Headless;          // CLI 无头模式
@@ -107,6 +108,9 @@ namespace TkfmPlayer
             // 编辑器菜单「播放指定剧本」会置 false，直接看片，按 G 仍可打开。
             if (!Headless)
             {
+                // 加载提示必须先于图鉴建好：点击预览图后的预载窗口由它撑住画面
+                Loading = CgLoadingUi.Create(Data, font);
+
                 var galleryGo = new GameObject("CgGallery");
                 Gallery = galleryGo.AddComponent<CgGallery>();
                 Gallery.Initialize(this, Data, Runner, font);
@@ -126,7 +130,20 @@ namespace TkfmPlayer
             Log($"[boot] scripts={Data.pageScripts.Count} audio={Data.audioIndex.Count} text={Data.textData.Count} lang={Data.Lang} view={Stage.ViewW}x{Stage.ViewH}");
 
             if (!string.IsNullOrEmpty(ScriptId))
-                Runner.StartScript(ScriptId, resetPage: true);
+                RequestScript(ScriptId);
+        }
+
+        /// <summary>
+        /// 统一的「起播一个剧本」入口：真机 / Play 模式一律经过图鉴的预载协程
+        /// （底部 loading → 分帧预载全部 CG 页 → 起播），保证资源装载只发生在进入 CG 之前。
+        /// Headless 批跑保持直接起播，逐 pc 对账基线不变。
+        /// </summary>
+        public void RequestScript(string sid)
+        {
+            if (Runner == null || string.IsNullOrEmpty(sid)) return;
+            ScriptId = sid;
+            if (!Headless && Gallery != null && Application.isPlaying) { Gallery.PlayScript(sid); return; }
+            Runner.StartScript(sid, resetPage: true);
         }
 
         void Log(string s) => Debug.Log("[TKFM] " + s);
@@ -303,6 +320,10 @@ namespace TkfmPlayer
 
         void HandleInput(double now)
         {
+            // 预载窗口（点击预览图之后、进入 CG 之前）：loading 是全屏遮罩，
+            // 期间不透传点击推进 / 快进 / 切剧本 / Esc，避免旧剧本误推进或并发预载。
+            if (Loading != null && Loading.Visible) return;
+
             // 设置弹窗打开时：只允许 Esc 取消，点击推进/长按快进/其它键都不透传
             if (Settings != null && Settings.Visible)
             {
@@ -352,7 +373,7 @@ namespace TkfmPlayer
             }
 
             if (Input.GetKeyDown(KeyCode.R) && Runner != null && Runner.scriptId != null)
-                Runner.StartScript(Runner.scriptId, true);
+                RequestScript(Runner.scriptId);
             if (Input.GetKeyDown(KeyCode.A)) Runner?.ToggleAuto();
             if (Input.GetKeyDown(KeyCode.J) && Runner != null) Runner.Dialog?.OpenLog();
             if (Input.GetKeyDown(KeyCode.X) && Runner != null) SkipScript();
@@ -410,7 +431,7 @@ namespace TkfmPlayer
             int idx = ids.IndexOf(Runner.scriptId);
             idx = (idx + 1) % ids.Count;
             Log($"[picker] -> savg{ids[idx]}（{idx + 1}/{ids.Count}）");
-            Runner.StartScript(ids[idx], true);
+            RequestScript(ids[idx]);
         }
 
         // 目视抽检用：全量剧本里盲跳一个（避开当前这个）
@@ -421,7 +442,7 @@ namespace TkfmPlayer
             int idx = UnityEngine.Random.Range(0, ids.Count);
             if (ids.Count > 1 && ids[idx] == Runner.scriptId) idx = (idx + 1) % ids.Count;
             Log($"[picker] 随机 -> savg{ids[idx]}（{idx + 1}/{ids.Count}）");
-            Runner.StartScript(ids[idx], true);
+            RequestScript(ids[idx]);
         }
 
         void CycleAspect()

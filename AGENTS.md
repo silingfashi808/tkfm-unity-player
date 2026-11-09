@@ -46,7 +46,8 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 | `CgPlayerBootstrap.cs` | 交互入口（Play 模式）+ 键位；装配 CgGallery（`G` 开关图鉴、`Esc` 关闭；Play 指定剧本时 `OpenGalleryOnStart=false`）。`N` 顺序翻、**`B` 随机跳**——走 `CgData.AllScriptIds()`（scripts/savg*.json 全量 2262，图鉴的 page_scripts 只有 419），目视抽检用。**`J` 已播放剧本、`X` 跳过剧本、`SkipScript()`**（对白框三键的同款落点）；`LoadDialogueFont()` 取原版 Noto | 与无头会话共享 Runner/Stage；**点击落在 UI 上（`EventSystem.IsPointerOverGameObject`）时不得推进剧本**，否则点 ▶/SKIP/≡ 会顺带跳过一句；面板打开时输入整体不透传 |
 | `CgDialogUi.cs` | **对白框 + 已播放剧本（2026-11-06）**：原版 `UI_Avg/CanvasTextBack`（`UIbak_002` 竖向黑渐变底、`TextName` #E5A9D3/54、`TextTalk` 白/48+黑描边）与右下三键 `BtnAuto(▶)/BtnSkip(SKIP)/BtnLog(≡)`，外加 `CanvasLog` 复刻的已播放台词面板（说话人+正文+语音重播+滚动+关闭）；素材读 `webPublic/ui`（APK 读 `dataRoot/ui`）的 `ui_avg_*.png` + `dialogue_skin.json` | **一切按 1242 设计宽换算 `scale = 画布宽/1242`**（`CanvasTextBack` 本体是 1844×800，两侧 overscan）：旧实现写死 640px 宽 + 34px 字号，在 1080/1920 屏上就是"没到最右就提前换行 + 字号偏小"；字体是工程内 `Resources/Fonts/NotoSansCJKtc-Medium.otf`（原版正文同款）；无头只建隐藏 Text，不建画布 |
 | `CgSettingsUi.cs` | **设置弹窗 UI**（2026-11-05）：右上角菱形菜单键（`UIbtn_001`）+ 面板（宽=屏宽、高=80% 屏高）；5 条音轨 Slider 直连 `CgAudioSys` 分轨总线、静音、回到图鉴、确定/取消；皮肤读 `webPublic/ui/skin.json`（APK 读 `dataRoot/ui`） | **构建期必须置 `building=true`**：Canvas 首次布局会让 Slider 以 0 回调，不挡就把 5 轨音量全写成 0；面板/开关 9-slice 用 `pixelsPerUnitMultiplier=100k`；胶囊滑轨用「半圆+中段+半圆」三段拼（整张圆角图 9-slice 会压成楔形）；手柄/底部按钮用锚点、别用嵌套 LayoutGroup（首帧只算外层） |
-| `CgGallery.cs` | **CG 图鉴 UI**：读 `gallery.json`；底部角色条（点击选中）、上方 CG 宽卡（原生 `cgs<id>_<slot>` 512×128，点击 `Runner.StartScript`）、搜索 + 属性/稀有度/职业三组筛选；打开时 `Runner.Paused=true` + `AudioListener.pause=true` | 数据目录先找 `webPublic/gallery.json`（PC 开发时最新）再找 `dataRoot/gallery.json`；图片 LoadImage 缓存；列表重建用 `DestroyImmediate`（edit-mode 无帧尾） |
+| `CgGallery.cs` | **CG 图鉴 UI**：读 `gallery.json`；底部角色条（点击选中）、上方 CG 宽卡（原生 `cgs<id>_<slot>` 512×128，点击 → **loading + 分帧预载协程 → `Runner.StartScript`**）、搜索 + 属性/稀有度/职业三组筛选；打开时 `Runner.Paused=true` + `AudioListener.pause=true` | 数据目录先找 `webPublic/gallery.json`（PC 开发时最新）再找 `dataRoot/gallery.json`；图片 LoadImage 缓存；列表重建用 `DestroyImmediate`（edit-mode 无帧尾）；**edit-mode 冒烟没有 PlayerLoop，协程不推进 → `Play()` 保留同步直通路** |
+| `CgLoadingUi.cs` | **加载中提示（2026-11-09，三修定案）**：复刻游戏 `UI_Loading/Bottom` —— 底部 210 高**半透明深灰→黑垂直渐变**（`UIbak_001` × `UIEffect.GradientColor` 真值合成）+ `UIicon_023` **绕 Y 轴 0↔180° PingPong 3D 翻转**（单程 0.8s、`unscaledDeltaTime`）+ `LOADING` 字样；全屏 Touchable 遮罩吞点击。素材由 `work/tools/export_ui_loading.py` 导出至 `public/ui/`（`ui_loading_icon.png` + `ui_loading_bottom.png` + `loading.json`） | **实拍录屏 3.00~3.75s（0.05s 抽帧 → `work/tmp/loading_frames/grid_icon.png`）确认：3.05s 图标压成竖细线(90°)、3.30s 展开成完整花纹(0/180°)，就是 Y 轴 3D 翻转。二修误改的 Z 轴 360° 转圈已撤销**。真正让动画看不见的是预载长同步帧使 `unscaledTime` 猛跳 → 现按帧钳制 dt≤0.05s + `PrepareScript` 每个装载步骤前后插 4 帧纯动画帧。底条漏乘 `GradientColor` 会退化成均匀白条。尺寸按设计宽 1242 换算（同 `CgDialogUi`）；`Show()/Hide()` 包住整个预载窗口且至少显示 0.55s，`Hide()` 必须在 `StartScript` 之后；edit-mode 下相位由 `TickForTest` / 反射推进 |
 
 ## 二、常用命令
 
@@ -63,6 +64,12 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 # 快进↔镜头一致性回归（改 SetFastForward / 相机补间后必跑；exit 0 = 全过）
 "D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
   -executeMethod CgFfCameraAudit.Run -logFile out/ff_audit.log -- --scripts 10091,11302,12071
+
+# 加载提示 + 预载冒烟（28 项：解包素材真值 / Show-Hide / PingPong 旋转 / op16 页集合 / 缓存初态）
+"D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
+  -executeMethod CgLoadingSmoke.Run -logFile out/loading_smoke.log -quit
+#   素材由工作区导出：python work/tools/export_ui_loading.py；再同步 ui/ 到 playerdata
+#   （或跑 export_unity.py 整目录同步；只加文件也可直接 cp 两个文件到 D:/Unity/exp/playerdata/ui/）
 
 # CG 图鉴冒烟（216 角色/394 CG/筛选/布局/点击播放；exit 0 = 全过）
 "D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
