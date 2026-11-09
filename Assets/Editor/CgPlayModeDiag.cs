@@ -42,6 +42,11 @@ public class DiagDriver : MonoBehaviour
 
         Debug.Log("[diag] ==== 画布/相机/actor 实测 ====");
         Debug.Log($"[diag] Stage.ViewW/H = {stage.ViewW}/{stage.ViewH}  DefaultAspect={stage.DefaultAspect}");
+        // 2026-11-09 画幅自适应：验证三相机 viewport 与画布是否跟随（决定字幕是否还在画面区内）
+        Debug.Log($"[diag] Screen={Screen.width}x{Screen.height} ScreenFit={stage.ScreenFit} " +
+                  $"Viewport={stage.Viewport} ViewportPixels={stage.ViewportPixels}");
+        foreach (var c in new[] { stage.bgCamera, stage.cgCamera, stage.uiCamera })
+            if (c != null) Debug.Log($"[diag] {c.name} rect={c.rect} pixelRect={c.pixelRect} aspect={c.aspect:F4}");
         if (cam != null)
             Debug.Log($"[diag] uiCamera orthoSize={cam.orthographicSize:F2} aspect={cam.aspect:F4} pos={cam.transform.position}");
         var uiRoot = stage.UiRoot;
@@ -53,7 +58,8 @@ public class DiagDriver : MonoBehaviour
             Debug.Log($"[diag] CanvasScaler mode={scaler.uiScaleMode} refRes={scaler.referenceResolution} scaleFactor={scaler.scaleFactor:F4} match={scaler.matchWidthOrHeight:F2}");
         var cnv = uiRoot != null ? uiRoot.GetComponent<Canvas>() : null;
         if (cnv != null)
-            Debug.Log($"[diag] Canvas renderMode={cnv.renderMode} worldCamera={(cnv.worldCamera ? cnv.worldCamera.name : "null")} scaleFactor={cnv.scaleFactor:F4}");
+            Debug.Log($"[diag] Canvas renderMode={cnv.renderMode} worldCamera={(cnv.worldCamera ? cnv.worldCamera.name : "null")} " +
+                      $"scaleFactor={cnv.scaleFactor:F4} pixelRect={cnv.pixelRect}");
         if (actors != null && actors.list.Count > 0)
         {
             var a = actors.list[0];

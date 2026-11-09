@@ -50,6 +50,7 @@ namespace TkfmPlayer
         double pressAt = -1;
         int langIdx;
         int aspectIdx = 1;
+        int screenW = -1, screenH = -1;      // 上次应用画面自适应时的屏幕尺寸
         static readonly string[] Langs = { "jp", "tc", "sc", "en", "kr" };
 
         public IEnumerator Start()
@@ -82,6 +83,16 @@ namespace TkfmPlayer
             font = LoadUiFont();
             Stage = new CgStage(Data, CamFx);
             Stage.LogFn = Log;
+            if (!Headless)
+            {
+                // 真机 / Play：逻辑画幅 720×ViewH 等比居中放进物理屏幕，四周补黑。
+                // 无头批跑（CLI/探针/所有像素断言）保持全屏，不启用此路径。
+                Stage.ScreenFit = true;
+                screenW = Screen.width; screenH = Screen.height;
+                Stage.ApplyScreenFit(screenW, screenH);
+                Log($"[fit] screen={screenW}x{screenH} view={Stage.ViewW}x{Stage.ViewH} " +
+                    $"rect={Stage.Viewport} bars={Stage.ViewportPixels}");
+            }
             Fx = new CgEffects(Stage, CamFx, font) { LogFn = Log };
             Audio = new CgAudioSys(Data, this) { LogFn = Log, Enabled = !NoAudio };
             Runner = new CgRunner(Data, Stage, CamFx, Fx, Audio, LoadDialogueFont())
@@ -215,6 +226,13 @@ namespace TkfmPlayer
 
         void Update()
         {
+            // 旋转 / 分屏 / 分辨率变化后重排画面区（切画幅由 CgStage.ApplyViewSize 内部重算）
+            if (!Headless && Stage != null && (Screen.width != screenW || Screen.height != screenH))
+            {
+                screenW = Screen.width; screenH = Screen.height;
+                Stage.ApplyScreenFit(screenW, screenH);
+                Log($"[fit] screen={screenW}x{screenH} view={Stage.ViewW}x{Stage.ViewH} rect={Stage.Viewport}");
+            }
             float dt = Time.deltaTime;
             if (Runner != null) CgCameraFx.ClockMs += dt * 1000.0 * Math.Max(0.0001, Runner.SpeedK);
             double now = CgCameraFx.ClockMs;
@@ -311,7 +329,8 @@ namespace TkfmPlayer
                 return;
             }
 
-            if (Input.GetMouseButtonDown(0))
+            // 黑边不属于画面（web 端点击绑在 cv 上，留边区域不推进）
+            if (Input.GetMouseButtonDown(0) && (Stage == null || Stage.InsideView(Input.mousePosition)))
             {
                 pressAt = now;
                 pressOnUi = PointerOverUi();      // 按在对白框按钮/菜单键上 → 这次点击不算推进

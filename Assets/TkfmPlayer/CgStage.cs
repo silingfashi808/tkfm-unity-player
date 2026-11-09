@@ -34,6 +34,27 @@ namespace TkfmPlayer
             ("21:9", 21f / 9f), ("20:9", 20f / 9f), ("18:9", 18f / 9f), ("17:9", 17f / 9f),
         };
 
+        /* ---- 画面自适应（2026-11-09，web main.js layoutStage() 等价）----------------
+         * 逻辑画幅固定 ViewW×ViewH（默认 720×1600 = 20:9）；真机屏幕可能是任意比例。
+         * Unity 的 Camera.aspect 默认按「整屏」宽高比自动计算，即使相机 rect 不是全屏也一样
+         * （docs.unity3d.com/ScriptReference/Camera-aspect.html）。旧代码只把 bg/ui 两台正交相机的
+         * aspect 钉成 ViewW/ViewH、rect 却仍是全屏，于是 1080×1920(16:9) 上整张画面被横向拉
+         * 0.5625/0.45=1.25 倍：对白框、角色层、fade/flash 全要素变形，CG 相机又按屏幕比例另算，
+         * 三层取景互不一致。
+         * 修法：三台相机的 rect 统一收进「画面区」（等比 contain、居中），aspect 显式钉成
+         * ViewW/ViewH；画面区之外由一台 depth 最低的清屏相机涂黑。渲染/镜头/包围盒计算
+         * 仍全部用逻辑尺寸，与 web 的「渲染器尺寸始终等于 VIEW」同义。
+         * 无头批跑必须保持关闭：抓帧 RT 与像素断言都以 ViewW×ViewH 全幅为准。 */
+        public bool ScreenFit;                       // 仅非无头（真机 / Play 模式）开启
+        public Rect Viewport { get; private set; } = new Rect(0, 0, 1, 1);        // 归一化相机 rect
+        public Rect ViewportPixels { get; private set; } = new Rect(0, 0, 1, 1);  // 屏幕像素（左下原点）
+        Camera clearCamera;                          // 全屏黑底，只在有留边时启用
+        int fitW = -1, fitH = -1;
+        static readonly Rect FullRect = new Rect(0, 0, 1, 1);
+        struct CamVp { public Camera cam; public Rect rect; public float aspect; }
+        readonly List<CamVp> offscreenSaved = new List<CamVp>();
+        bool offscreenClearWasOn;
+
         public CgPage Page;                  // 当前页（null = 无 CG）
         public bool worldVisible = true;     // op16 同 id 切换的显隐
         public Bounds? pageBounds;           // setup pose 世界 AABB（contain 取景 + 探针）
@@ -55,6 +76,10 @@ namespace TkfmPlayer
 
         void Build()
         {
+            // ---- 垫底清屏相机：三台相机只画居中画面区时，用纯黑铺满其余区域（letter/pillar box）
+            clearCamera = NewCamera("FitClearCamera", -100, CameraClearFlags.SolidColor, Color.black, 0);
+            clearCamera.orthographic = true;
+            clearCamera.enabled = false;             // 无留边时不需要多一次清屏
             // ---- BG 相机
             bgCamera = NewCamera("BgCamera", -10, CameraClearFlags.SolidColor, new Color(0, 0, 0, 0), 1 << LayerBg);
             bgCamera.orthographic = true;
@@ -115,6 +140,11 @@ namespace TkfmPlayer
             {
                 if (canvasRef == null || camRef == null) return;
                 float h = Mathf.Max(1f, camRef.pixelHeight);
+                // 画面区纵向留边时 pixelHeight 未必等于画面区像素高，直接用 ViewportPixels
+                // 保证画布 rect 始终回到 ViewW×ViewH 逻辑单位（对白按 720/1242 缩放）。
+                // 无头 / RT 抓帧仍走原来的 pixelHeight 口径，像素断言不受影响。
+                if (stageRef.ScreenFit && camRef.targetTexture == null)
+                    h = Mathf.Max(1f, stageRef.ViewportPixels.height);
                 canvasRef.scaleFactor = h / (float)stageRef.ViewH;
             };
             canvas.scaleFactor = Mathf.Max(1f, uiCamera.pixelHeight) / (float)ViewH;
@@ -204,6 +234,71 @@ namespace TkfmPlayer
                 c.aspect = (float)ViewW / ViewH;
             }
             camFx.viewAspect = (float)ViewW / ViewH;
+            // 切画幅后画面区比例也变了，必须重算 rect（contain 取景依赖 camFx.viewAspect）。
+            if (ScreenFit) ApplyScreenFit(fitW, fitH);
+        }
+
+        /// <summary>等比 contain：把 viewW×viewH 画幅居中放进 screenW×screenH，返回归一化相机 rect。</summary>
+        public static Rect ComputeViewport(int viewW, int viewH, int screenW, int screenH)
+        {
+            if (viewW <= 0 || viewH <= 0 || screenW <= 0 || screenH <= 0) return FullRect;
+            float v = (float)viewW / viewH;
+            float s = (float)screenW / screenH;
+            if (Mathf.Approximately(v, s)) return FullRect;
+            return s > v
+                ? new Rect((1f - v / s) * 0.5f, 0f, v / s, 1f)      // 屏更宽 → 左右补边
+                : new Rect(0f, (1f - s / v) * 0.5f, 1f, s / v);       // 屏更高 → 上下补边
+        }
+
+        /// <summary>按当前屏幕尺寸重排三台相机的视口。返回 true = 有留边（黑底已启用）。</summary>
+        public bool ApplyScreenFit(int screenW, int screenH)
+        {
+            fitW = screenW; fitH = screenH;
+            if (!ScreenFit || screenW <= 0 || screenH <= 0)
+            {
+                Viewport = FullRect;
+                ViewportPixels = new Rect(0, 0, Mathf.Max(1, screenW), Mathf.Max(1, screenH));
+                foreach (var c in new[] { bgCamera, cgCamera, uiCamera }) if (c != null) c.rect = Viewport;
+                if (clearCamera != null) clearCamera.enabled = false;
+                return false;
+            }
+            var r = ComputeViewport(ViewW, ViewH, screenW, screenH);
+            Viewport = r;
+            ViewportPixels = new Rect(r.x * screenW, r.y * screenH, r.width * screenW, r.height * screenH);
+            foreach (var c in new[] { bgCamera, cgCamera, uiCamera })
+            {
+                if (c == null) continue;
+                c.rect = r;
+                // 关键：aspect 默认值按整屏比例算（与 rect 无关），不显式钉住就会把画面区内容再拉一次。
+                c.aspect = (float)ViewW / ViewH;
+            }
+            bool bars = r.width < 0.999f || r.height < 0.999f;
+            if (clearCamera != null) { clearCamera.rect = FullRect; clearCamera.enabled = bars; }
+            return bars;
+        }
+
+        /// <summary>屏幕点（左下原点）是否落在画面区内；黑边上的点击不应推进剧本。</summary>
+        public bool InsideView(Vector2 screenPoint) => !ScreenFit || ViewportPixels.Contains(screenPoint);
+
+        // 抓帧走 RT：Camera.rect 同样作用于 RT，必须临时恢复满视口，抓完还原（含 aspect）。
+        void BeginOffscreen()
+        {
+            offscreenSaved.Clear();
+            foreach (var c in new[] { bgCamera, cgCamera, uiCamera })
+            {
+                if (c == null) continue;
+                offscreenSaved.Add(new CamVp { cam = c, rect = c.rect, aspect = c.aspect });
+                c.rect = FullRect;
+            }
+            offscreenClearWasOn = clearCamera != null && clearCamera.enabled;
+            if (clearCamera != null) clearCamera.enabled = false;
+        }
+
+        void EndOffscreen()
+        {
+            foreach (var s in offscreenSaved) { s.cam.rect = s.rect; s.cam.aspect = s.aspect; }
+            offscreenSaved.Clear();
+            if (clearCamera != null) clearCamera.enabled = offscreenClearWasOn;
         }
 
         // ------------------------------------------------------------ 背景层
@@ -433,6 +528,7 @@ namespace TkfmPlayer
         {
             w = w > 0 ? w : ViewW;
             h = h > 0 ? h : ViewH;
+            BeginOffscreen();                     // RT 抓帧必须占满整张 RT，不能带 letterbox
             var rt = new RenderTexture(w, h, 24, RenderTextureFormat.ARGB32);
             rt.Create();
             if (DiagPerCamera)
@@ -492,6 +588,7 @@ namespace TkfmPlayer
             tex.Apply();
             RenderTexture.active = prevActive;
             bgCamera.targetTexture = null; cgCamera.targetTexture = null; uiCamera.targetTexture = null;
+            EndOffscreen();
 
             var px = tex.GetPixels32();
             var st = new FrameStats { w = w, h = h };
@@ -532,6 +629,7 @@ namespace TkfmPlayer
         public byte[] CapturePixel(int x, int y)
         {
             int w = ViewW, h = ViewH;
+            BeginOffscreen();
             var rt = new RenderTexture(w, h, 24, RenderTextureFormat.ARGB32);
             rt.Create();
             bgCamera.targetTexture = rt; bgCamera.Render();
@@ -543,6 +641,7 @@ namespace TkfmPlayer
             tex.Apply();
             RenderTexture.active = null;
             bgCamera.targetTexture = null; cgCamera.targetTexture = null; uiCamera.targetTexture = null;
+            EndOffscreen();
             var c = tex.GetPixel(x, h - 1 - y);
             UnityEngine.Object.Destroy(tex);
             UnityEngine.Object.Destroy(rt);

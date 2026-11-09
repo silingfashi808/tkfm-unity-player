@@ -1,4 +1,5 @@
 // per-op 等价性单测：把 web 播放器 tools/probe_cg_ops.py 的 53 项断言移植到 Unity 侧。
+// 末尾另有 9 项「画幅自适应」用例（2026-11-09：等比 contain + 居中补边，验证三相机 rect/aspect 与抓帧还原）。
 // 用法：
 //   Unity.exe -batchmode -projectPath D:/Unity/exp/p3895 -executeMethod CgPlayerProbe.Run \
 //     -logFile out/probe.log -- --dump D:/Unity/exp/out/probe/probe.json
@@ -1079,6 +1080,51 @@ public static class CgPlayerProbe
                 bgPage.Destroy();
             }
         }
+
+        // ---------------- 画幅自适应（2026-11-09，真机 1080×1920 上「全要素横向拉伸」回归）
+        // 16:9 屏 / 20:9 逻辑画幅 → 左右各留 10%，画面区 864×1920 = 0.45，等比不变形。
+        var vp169 = CgStage.ComputeViewport(720, 1600, 1080, 1920);
+        Check("fit-16-9-x", Mathf.Abs(vp169.x - 0.1f) < 1e-4f, vp169.ToString());
+        Check("fit-16-9-w", Mathf.Abs(vp169.width - 0.8f) < 1e-4f, vp169.ToString());
+        Check("fit-16-9-h", Mathf.Abs(vp169.height - 1f) < 1e-4f, vp169.ToString());
+        var vpExact = CgStage.ComputeViewport(720, 1600, 1080, 2400);   // 恰为 20:9 → 满屏
+        Check("fit-20-9-full", Mathf.Approximately(vpExact.width, 1f) && Mathf.Approximately(vpExact.height, 1f), vpExact.ToString());
+        var vp219 = CgStage.ComputeViewport(720, 1600, 1080, 2520);     // 21:9 设备 → 上下留边
+        Check("fit-21-9-bars", vp219.height < 1f && vp219.y > 0f, vp219.ToString());
+
+        // 4 档画幅 × 5 种屏幕：画面区像素宽高比必须恒等于逻辑画幅比（不拉伸的充要条件）
+        int fitCases = 0, fitBad = 0;
+        foreach (var vwvh in new[] { (720, 1600), (720, 1680), (720, 1440), (720, 1360) })
+            foreach (var swsh in new[] { (1080, 1920), (1080, 2400), (1080, 2520), (1440, 3200), (1200, 1600) })
+            {
+                var r = CgStage.ComputeViewport(vwvh.Item1, vwvh.Item2, swsh.Item1, swsh.Item2);
+                float pxW = r.width * swsh.Item1, pxH = r.height * swsh.Item2;
+                bool ok = Mathf.Abs(pxW / pxH - (float)vwvh.Item1 / vwvh.Item2) < 1e-3f
+                       && r.x >= -1e-5f && r.y >= -1e-5f
+                       && r.x + r.width <= 1f + 1e-5f && r.y + r.height <= 1f + 1e-5f;
+                fitCases++; if (!ok) fitBad++;
+            }
+        Check("fit-ratio-all-cases", fitBad == 0, $"{fitCases} 组，失败 {fitBad}");
+
+        // 相机落地：三台相机 rect 一致、aspect 全部钉成逻辑画幅比、黑底相机启用
+        s.Stage.ScreenFit = true;
+        s.Stage.ApplyScreenFit(1080, 1920);
+        var cams = new[] { s.Stage.bgCamera, s.Stage.cgCamera, s.Stage.uiCamera };
+        bool rectOk = cams.All(c => Mathf.Abs(c.rect.x - 0.1f) < 1e-4f && Mathf.Abs(c.rect.width - 0.8f) < 1e-4f);
+        bool aspectOk = cams.All(c => Mathf.Abs(c.aspect - 720f / 1600f) < 1e-4f);
+        var clear = System.Array.Find(Camera.allCameras, c => c.name == "FitClearCamera");
+        Check("fit-cameras-rect-aspect", rectOk && aspectOk,
+              string.Join(" | ", cams.Select(c => $"{c.name} rect={c.rect} aspect={c.aspect:F4}")));
+        Check("fit-clear-camera", clear != null && clear.enabled && Mathf.Approximately(clear.rect.width, 1f),
+              clear == null ? "missing" : $"enabled={clear.enabled} rect={clear.rect}");
+        // 设备上按 S 抓帧走 RT：应临时占满 RT，抓完把 letterbox 的 rect/aspect 还原
+        s.Stage.Capture(withPng: false);
+        Check("fit-capture-restore",
+              cams.All(c => Mathf.Abs(c.rect.x - 0.1f) < 1e-4f && Mathf.Abs(c.aspect - 0.45f) < 1e-4f),
+              string.Join(" | ", cams.Select(c => $"{c.name} rect={c.rect} aspect={c.aspect:F4}")));
+        s.Stage.ScreenFit = false;
+        s.Stage.ApplyScreenFit(1080, 1920);       // 还原全屏，避免污染同进程后续用例
+        s.Stage.cgCamera.ResetAspect();
 
         // ---------------- 汇总
         Debug.Log($"[PROBE-SUMMARY] pass={Pass.Count} fail={Fail.Count}");
