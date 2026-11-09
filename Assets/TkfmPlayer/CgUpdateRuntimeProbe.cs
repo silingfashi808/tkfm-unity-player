@@ -47,6 +47,17 @@ namespace TkfmPlayer
                           $"pagesFixed={r.ManifestPagesFixed} indexKeysFixed={r.BundleIndexKeysFixed} " +
                           $"missing={r.Missing.Count} err={r.Error}");
 
+                // L2：把 zip 里的 CG 页 bundle 解析成 manifest.pages 条目（幂等，已存在的 key 跳过）。
+                // 只看 zip 内的包而不是全目录：zip 里页包通常就几个，扫全目录要加载 200+ 个 bundle。
+                var ir = new CgIndexResult();
+                if (r.Ok)
+                {
+                    var zipBundles = ListZipBundles(zip);
+                    ir = CgUpdateIndexer.AddMissingPages(dataRoot, zipBundles, msg => Debug.Log(TAG + " " + msg));
+                    Debug.Log($"{TAG} index added={ir.Added} scanned={ir.Scanned} failed={ir.Failed.Count} " +
+                              $"keys={string.Join(",", ir.AddedKeys)} err={ir.Error}");
+                }
+
                 var result = new JObject
                 {
                     ["zip"] = zip,
@@ -59,6 +70,11 @@ namespace TkfmPlayer
                     ["kept"] = r.Kept,
                     ["manifestPagesFixed"] = r.ManifestPagesFixed,
                     ["bundleIndexKeysFixed"] = r.BundleIndexKeysFixed,
+                    ["pagesAdded"] = ir.Added,
+                    ["pagesScanned"] = ir.Scanned,
+                    ["pageKeys"] = JArray.FromObject(ir.AddedKeys),
+                    ["indexFailed"] = JArray.FromObject(ir.Failed),
+                    ["indexError"] = ir.Error ?? "",
                     ["missing"] = JArray.FromObject(plan.Missing),
                     ["rename"] = JArray.FromObject(plan.RenameFrom.Select((x, i) => x + " -> " + plan.RenameTo[i]).ToList()),
                     ["landedCrc32"] = JArray.FromObject(r.LandedCrc32),
@@ -71,6 +87,19 @@ namespace TkfmPlayer
             {
                 Debug.LogError($"{TAG} EXCEPTION {e}");
             }
+        }
+
+        /// <summary>zip 内的 bundle 文件名（只用于 L2 挑页包，不解压）。</summary>
+        private static System.Collections.Generic.List<string> ListZipBundles(string zipPath)
+        {
+            var names = new System.Collections.Generic.List<string>();
+            using (var z = System.IO.Compression.ZipFile.OpenRead(zipPath))
+                foreach (var e in z.Entries)
+                {
+                    var n = Path.GetFileName(e.FullName);
+                    if (n.EndsWith(".bundle", StringComparison.OrdinalIgnoreCase)) names.Add(n);
+                }
+            return names;
         }
     }
 }
