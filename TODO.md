@@ -1,0 +1,169 @@
+# TODO — CG 离线播放器真机实测反馈（2026-11-11）
+
+来源：真机详细实测反馈（Redmi Turbo 3 / 24069RA21C / 澎湃 OS 3 / Android 16 / SDK 36）。
+
+**本轮处理范围：只排查 B2「阴部马赛克」**；其余条目仅登记，待后续排期，不改动代码。
+
+## 实测环境基线
+
+| 项 | 值 |
+|---|---|
+| APK | `D:/Unity/exp/out/apk/TkfmPlayer.apk`，2026-11-11 00:17 覆盖安装，签名 `1344b0b5…9587` |
+| 数据根 | `/data/user/0/com.tkfm.cgplayer/files/playerdata`（app 内部私有目录） |
+| 数据 | 9332 文件 / 约 8.38 GiB，由 SAF 系统文件选择器导入（PC 侧 `D:/Unity/exp/out/payload_1109/playerdata`） |
+| 数据线 | 已换新，adb 连接稳定，可实机调试 |
+| 对照 | 编辑器、MuMu 模拟器均**未出现**马赛克；真机出现 |
+
+---
+
+## Bug
+
+### B1 HUD 信息没有成功被关闭
+- 现象：实机上 HUD 信息仍显示，未按预期关闭。
+- 状态：待查。
+- 备注：本轮不动。
+
+### B2 阴部出现马赛克（本轮排查）
+- 现象：**真机**播放 CG 时阴部出现马赛克；**编辑器与 MuMu 模拟器均无**。
+- 严重度：高（用户称「极其离谱」）。
+- 状态：**已修复，并通过用户实机验收（2026-11-11）**。
+- 已知代码面：`CgPage.DisableNonContentNodes()` / `RemoveCensorSlotMaterials()` /
+  `FixAllMaterialsInPlace()` / `DisableTexturelessRenderers()`；
+  `CgRunner` 页面复用重跑、`CgActors` 角色激活重跑。
+
+#### 实测证据（2026-11-11，新数据线 / adb 稳定）
+
+1. SAF 版导入已生效：内部 `playerdata` 9332 文件，启动日志
+   `[boot] scripts=419 audio=191 text=149688 lang=sc view=720x1600` —— 上一轮 APK 的数据链路在真机验收通过。
+2. 真机复现 CG 装载（`[gallery] play savg10011` → `[prefab] 选中 pick=cg10012`）：
+   - `[prefab] 禁用节点 Censors`、`Censor_N1`
+   - `[mat] 移除 censor/mosaic 槽位材质 Slot_16` → `slot=0, atlas=0`（CustomSlotMaterials 已清空）
+   - `[mat] 就地替换不支持 shader 的材质 x3`（MuMu 文档 §10.5 记录为 `x2`）
+   - 无 `[prefab] 禁用无贴图 renderer` 日志
+3. 数据一致性：设备与 PC 载荷 `bundles/` 均 506 文件 / 3,629,811,974 字节；
+   `alpha_png/Mosaic.png`(294 B)、`CensorMask2.png`(13727 B) 两端大小一致。**排除数据差异**。
+4. 既有取证（`对照分析-html-vs-unity.md` §4.2、`spine_obfuscation_report.md` §9.3、
+   `unity-cg-player.md` §十三）：`*_Censor` 材质 shader 为
+   `Spine/RGBA/Skeleton RGBA Pixelation`（`_Pixelation=0.03`），`M_CG_Mosaic` 为
+   `...Pixelation NonOutline` + 128×128 纯黑 `Mosaic` 贴图；`Censors` 节点是空 Transform；
+   马赛克材质**有贴图**，所以 `DisableTexturelessRenderers()` 够不到；
+   web 播放器从不导出 censor/mosaic 材质 → 永远等价「马赛克关」。
+
+#### 阶段性结论（当时的推断；下方诊断包实测已坐实）
+
+- **已证实**：马赛克不是新的 SAF 导入或数据差异造成的；真机上 censor 节点禁用与
+  `CustomSlotMaterials` 摘除都已生效（日志 `slot=0`）。
+- **推断（主因）**：`CgPage.FixAllMaterialsInPlace()` 第 215 行
+  `if (m.shader.isSupported) continue` —— 真机 GLES3 上游戏 shader blob 是 GLES 变体、
+  被判 supported（构建强制 GLES3 优先正是为此），于是 `*_Censor` / Pixelation 材质
+  **不会被替换**，像素化效果保留并上屏；编辑器/MuMu 上该 shader 不受支持 → 被换成
+  `Spine/Skeleton` + straight PNG，像素化效果随之消失（属于「顺便」修好，不是设计）。
+  这是真机与模拟器/编辑器的环境差异。
+- **推断（次因/覆盖缺口）**：现有清理只作用于 `CustomSlotMaterials`；atlas 默认页材质、
+  `SetSkin` / `CombineSkin` 重新挂上的 `Mosaic_*` 网格、`SkeletonRenderSeparator` 子部件
+  未覆盖；`Censors` 空节点禁用等于 no-op。
+- **对照可靠性提示**：MuMu 报告 §10.5 明确写「未验：人眼可见的东西」，
+  所以「模拟器没有马赛克」不是受控对照，可能未测到同一页/同一皮肤。
+
+#### 诊断包实测（2026-11-11，主因已坐实，不再是推断）
+
+出了带 `[mat-diag]` 明细日志的临时包，真机复现 `savg10011 → cg10012`，关键行：
+
+```
+slot=Slot_16 mat=CG10001_02_CG10001_02_Censor shader=Spine/RGBA/Skeleton RGBA Pixelation supported=True
+renderer.submesh[13] mat=..._Censor shader=...Pixelation supported=True censor=True
+global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor=True
+汇总 scanned=25 supported跳过=22 censor命中=3 实际替换=3
+```
+
+- 真机上 censor 材质 shader **全部 supported=True**，被 `CgPage.cs:215` 的
+  `if (m.shader.isSupported) continue` 跳过 → 像素化效果原样上屏。
+- **`renderer.submesh[13]` 直接挂着 `*_Censor` 材质**，不经过 `CustomSlotMaterials`
+  字典，所以 `RemoveCensorSlotMaterials()` 清到 `slot=0` 也够不到它。
+  这是「清了字典仍有马赛克」的真正原因。
+- 编辑器 / MuMu 上这些游戏 shader 不受支持才被换成 `Spine/Skeleton` + straight PNG，
+  马赛克是「顺带」消失的 —— 即上一节推断成立，且是全局性的（所有 CG 都有）。
+
+#### 修复与验证（2026-11-11 已实施）
+
+- 改动仅 `CgPage.cs`：抽出 `IsCensorMaterial()` 公共判定；
+  `FixAllMaterialsInPlace` 增加例外 —— `if (m.shader.isSupported && !censor) continue`，
+  即 censor 材质**不受 isSupported 门槛限制**，强制走与编辑器相同的回退路径
+  （`Spine/Skeleton` + straight PNG），并打印 `[mat] 强制回退 censor 材质 ...`。
+- 真机日志验证（修复包，pid 1654）：
+  ```
+  [mat] 强制回退 censor 材质 CensorMaterial shader=FX/Censor (Masked Smooth)
+  [mat] 强制回退 censor 材质 CG10001_02_..._Censor shader=Spine/RGBA/Skeleton RGBA Pixelation
+  汇总 scanned=25 supported跳过=19 censor命中=3 实际替换=6   （修复前 22 / 3 / 3）
+  下一轮扫描：CensorMaterial shader=Spine/Skeleton      （就地改同一对象生效）
+  [boot] scripts=419 audio=191 text=149688
+  ```
+- 诊断日志仍在包内（会重复打印「强制回退」，属幂等无害）；如需精简，下一版可加
+  `m.shader != fallback` 条件避免重复替换。
+- **用户实机验收通过（2026-11-11）**：所有 CG 的马赛克已消失。
+- 备份：`TkfmPlayer.v4_diag.apk`（诊断版）、`TkfmPlayer.v3_saf.apk` 等。
+
+#### 补充标注（验收后追加）：多路径加载、环境依赖、防复发待办
+
+**1. 马赛克材质有多条加载路径，且结果受运行环境影响**
+
+- 已见/待防的加载路径：
+  - `SkeletonRendererCustomMaterials.CustomSlotMaterials`（`OnEnable` 会反复灌回，D24 已处理）；
+  - `renderer.sharedMaterials` 的 **submesh 直挂**（本次真机元凶，清字典够不到）；
+  - atlas 默认页材质 / `SkeletonDataAsset` 的材质表；
+  - `SetSkin` / `CombineSkin` 重新挂载的 `Mosaic_*` 附件；
+  - `SkeletonRenderSeparator` 子部件；
+  - 空 `Censors` 节点（禁用等于 no-op）、有贴图的马赛克材质
+    （`DisableTexturelessRenderers()` 够不到）。
+- 环境依赖：同一材质的 `shader.isSupported` 随图形 API（真机 GLES3 / Vulkan /
+  编辑器 D3D）、GPU 驱动、shader blob 变体而变。真机 GLES3 为 `True`、
+  编辑器与 MuMu 为不支持 —— 所以「换个环境才出现 / 消失」是常态，
+  **不能只靠单一环境验收**；清理逻辑必须与 `isSupported` 解耦（本次已做）。
+- 回归基线：至少在「真机 GLES3」「Unity 编辑器」「MuMu 模拟器」三处各看一页 CG，
+  并核对启动日志里是否还有 `supported=True` 的 censor / Pixelation 材质残留。
+
+**2. 后续至少补两个函数防止复发（本轮未实现，待排期）**
+
+- `CgPage.StripCensorMaterialsInPlace(stage, log, pageDir)`：把现在内联在
+  `FixAllMaterialsInPlace` 的 censor 例外逻辑抽成独立、与 `isSupported` 解耦的
+  统一清理入口，供所有装载路径复用，避免每条新路径各写一遍。
+- `CgPage.ReapplyCensorStrip(sa, stage, log)`：在页面重新激活、`SetSkin`、
+  `CombineSkin`、部件重建后统一重跑，替代 `CgRunner` / `CgActors` 里散落的多处调用，
+  避免新增路径漏兜。D24 → 本次已是**第二次同类复发**，统一入口是必要的。
+- 配套自检：上述函数输出剩余 censor 材质数 / 剩余 `Pixelation` shader 数，
+  任何环境出现 `censorRemain > 0` 即在启动日志报警。
+
+### B3 音效播放逻辑可能有误，或音效缓存逻辑有误
+- 现象：实机音效播放/缓存行为可疑。
+- 状态：待查。
+- 备注：本轮不动。
+
+---
+
+## 新需求
+
+### F1 剧本播放完毕后自动回到图鉴 + 图鉴加载时批量清理 CG 缓存
+- 播放结束后自动返回图鉴（不再依赖手动操作）。
+- 加载 CG 图鉴时对 `pngCache` / 页面缓存做**批量清理**（当前 `CgStage.pngCache` 只增不减，长会话 OOM 风险，见 `apk-player-final.md` §10.4）。
+- 状态：待实现。
+
+### F2 删除「回到图鉴」按钮及对应逻辑；SKIP 新增确认弹窗
+- 删除现有「回到图鉴」按钮及其逻辑（与 F1 的自动返回配合）。
+- SKIP 点击后先弹确认框，确认才跳过，防误触。
+- 状态：待实现。
+
+### F3 提供帧率选择（30 / 60 / 120）
+- 30、60、120 fps 三档可选。
+- 120 是游戏原本没有的档位，但理论上可通过 `Application.targetFrameRate` 实现（需确认设备屏幕刷新率与 Unity 在该机型上的实际上限）。
+- 状态：待实现（需先验证 120 在真机是否真能达成）。
+
+### F4 新增配置：自动模式下开启/关闭「点击推进」
+- 自动播放（Auto）时，点击是否仍然推进剧本可配置。
+- 状态：待实现。
+
+---
+
+## 记录约定
+
+- 本文件只登记问题与需求，不写未经实测的根因结论。
+- 每条完成后在此更新状态与对应提交/文档链接。
