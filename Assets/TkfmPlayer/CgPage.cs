@@ -151,19 +151,34 @@ namespace TkfmPlayer
          * 回退 shader + 不透明纯黑 Mosaic 贴图 → 阴部/阴茎位置渲染成黑色实心块，
          * savg11853 实锤）。所以每次页面重新显示/角色显示后都要重跑本方法；
          * 方法本身幂等（只删匹配条目），静态化供 CgActors 复用。 */
+        /// <summary>censor/mosaic 材质判定：材质名、贴图名、shader 名三条口径。</summary>
+        public static bool IsCensorMaterial(Material m)
+        {
+            if (m == null) return false;
+            if (m.name.IndexOf("censor", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (m.name.IndexOf("mosaic", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (m.mainTexture != null)
+            {
+                var tn = m.mainTexture.name;
+                if (tn == "Mosaic") return true;
+                if (tn.IndexOf("CensorMask", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+            if (m.shader != null && m.shader.name.IndexOf("Pixelation", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
         public static void RemoveCensorSlotMaterials(SkeletonAnimation sa, Action<string> log)
         {
             if (sa == null) return;
+            log($"[mat-diag] CustomSlotMaterials 清理前 {sa.CustomSlotMaterials.Count} 条");
             var remove = new List<Spine.Slot>();
             foreach (var kv in sa.CustomSlotMaterials)
             {
                 var m = kv.Value;
                 if (m == null) continue;
-                bool censor = m.name.IndexOf("censor", StringComparison.OrdinalIgnoreCase) >= 0
-                    || m.name.IndexOf("mosaic", StringComparison.OrdinalIgnoreCase) >= 0
-                    || (m.mainTexture != null && m.mainTexture.name == "Mosaic")
-                    || (m.shader != null && m.shader.name.IndexOf("Pixelation", StringComparison.OrdinalIgnoreCase) >= 0);
-                if (censor) remove.Add(kv.Key);
+                log($"[mat-diag]   slot={kv.Key.Data.Name} mat={m.name} shader={(m.shader != null ? m.shader.name : "null")} "
+                    + $"supported={(m.shader != null && m.shader.isSupported)} tex={(m.mainTexture != null ? m.mainTexture.name : "null")}");
+                if (IsCensorMaterial(m)) remove.Add(kv.Key);
             }
             foreach (var slot in remove)
             {
@@ -171,6 +186,35 @@ namespace TkfmPlayer
                 log($"[mat] 移除 censor/mosaic 槽位材质 {slot.Data.Name}");
             }
             if (remove.Count > 0) sa.LateUpdate();
+
+            try
+            {
+                var r = sa.GetComponent<Renderer>();
+                if (r != null)
+                {
+                    var ms = r.sharedMaterials;
+                    for (int i = 0; i < ms.Length; i++)
+                    {
+                        var m = ms[i];
+                        if (m == null) continue;
+                        log($"[mat-diag] renderer.submesh[{i}] mat={m.name} shader={(m.shader != null ? m.shader.name : "null")} "
+                            + $"supported={(m.shader != null && m.shader.isSupported)} tex={(m.mainTexture != null ? m.mainTexture.name : "null")} "
+                            + $"censor={IsCensorMaterial(m)}");
+                    }
+                }
+                if (sa.Skeleton != null)
+                {
+                    foreach (var s in sa.Skeleton.Slots)
+                    {
+                        var n = s.Data.Name;
+                        if (n.IndexOf("mosaic", StringComparison.OrdinalIgnoreCase) < 0
+                            && n.IndexOf("censor", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        log($"[mat-diag] skeleton slot={n} attachment={(s.Attachment != null ? s.Attachment.Name : "null")}");
+                    }
+                }
+            }
+            catch (Exception e) { log($"[mat-diag] 诊断扫描异常 {e.Message}"); }
+
             log($"[mat] censor/mosaic 槽位材质已移除（slot={sa.CustomSlotMaterials.Count}, "
                 + $"atlas={sa.CustomMaterialOverride.Count}）");
         }
@@ -210,9 +254,21 @@ namespace TkfmPlayer
             int blendCount = 0;
             // 只替换"shader 不支持"的材质 —— bundle 里 Android blob 的游戏 shader / blend 变体；
             // 工程与编辑器自带的材质都是 supported，不会被动到。
+            int scanned = 0, skippedSupported = 0, censorSeen = 0;
             foreach (var m in Resources.FindObjectsOfTypeAll<Material>())
             {
-                if (m == null || m.shader == null || m.shader.isSupported) continue;
+                scanned++;
+                if (m == null || m.shader == null) continue;
+                bool censor = IsCensorMaterial(m);
+                if (censor) censorSeen++;
+                log($"[mat-diag] global mat={m.name} shader={m.shader.name} supported={m.shader.isSupported} "
+                    + $"tex={(m.mainTexture != null ? m.mainTexture.name : "null")} censor={censor}");
+                // 【马赛克修复 2026-11-11】真机 GLES3 上游戏 shader blob 是 supported，
+                // censor / Pixelation 材质被下面原门槛跳过 → 像素化效果原样上屏（所有 CG 都有马赛克）。
+                // 编辑器 / MuMu 上该 shader 不 supported 才被换掉，马赛克是「顺带」消失的。
+                // 这里给 censor 材质开例外，强制走与编辑器相同的回退路径，不再受 isSupported 影响。
+                if (m.shader.isSupported && !censor) { skippedSupported++; continue; }
+                if (censor) log($"[mat] 强制回退 censor 材质 {m.name} shader={m.shader.name}");
                 // 【缓存污染防护 2026-11-07】粒子 bundle 走进程级缓存，其原始材质归
                 // CgParticles 专属回退管线管 —— 全局扫描若把它们就地换掉，下一趟
                 // CgParticles.FixUnsupportedShaders 会因 isSupported=true 跳过，
@@ -250,6 +306,8 @@ namespace TkfmPlayer
                     log($"[mat] 混合变体 {m.name} -> {target.name}（_STRAIGHT_ALPHA_INPUT）");
                 fixedCount++;
             }
+            log($"[mat-diag] 汇总 scanned={scanned} supported跳过={skippedSupported} censor命中={censorSeen} "
+                + $"实际替换={fixedCount}（混合变体 x{blendCount}）");
             log($"[mat] 就地替换不支持 shader 的材质 x{fixedCount}（其中混合变体 x{blendCount}；图集页/blend 变体/renderer 共享同对象）");
             return fixedCount;
         }
