@@ -114,7 +114,7 @@ namespace TkfmPlayer
             if (r != null) yield return r;
         }
 
-        static string AndroidFilesDir()
+        public static string AndroidFilesDir()
         {
             try
             {

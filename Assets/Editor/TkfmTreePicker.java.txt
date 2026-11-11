@@ -1,0 +1,168 @@
+package com.tkfm.cgplayer;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Bundle;
+import android.provider.DocumentsContract;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+
+/**
+ * 透明 Activity：拉起系统内置的「选择文件夹」界面（ACTION_OPEN_DOCUMENT_TREE），
+ * 拿到 tree URI 后用 ContentResolver 流式复制整棵文档树到 app 内部私有目录。
+ * 不依赖 MANAGE_EXTERNAL_STORAGE，也不需要把 content:// 转成文件系统路径。
+ *
+ * 状态由静态字段暴露给 Unity C# 轮询（进程内共享）：
+ *   STATE  idle | picking | copying | done | error | cancel
+ *   DETAIL 进度 / 错误说明
+ *   DONE   已复制文件数
+ */
+public class TkfmTreePickerActivity extends Activity {
+
+    public static volatile String STATE = "idle";
+    public static volatile String DETAIL = "";
+    public static volatile int DONE = 0;
+
+    private static final int REQ_TREE = 7711;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        STATE = "picking";
+        DETAIL = "";
+        DONE = 0;
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+        try {
+            startActivityForResult(i, REQ_TREE);
+        } catch (Exception e) {
+            STATE = "error";
+            DETAIL = "无法打开系统文件选择器：" + e.getMessage();
+            finish();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req == REQ_TREE) {
+            if (res == RESULT_OK && data != null && data.getData() != null) {
+                Uri tree = data.getData();
+                try {
+                    getContentResolver().takePersistableUriPermission(
+                            tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (Exception ignored) {
+                }
+                STATE = "copying";
+                final Context ctx = getApplicationContext();
+                final Uri u = tree;
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        doCopy(ctx, u);
+                    }
+                }).start();
+            } else {
+                STATE = "cancel";
+                DETAIL = "未选择文件夹";
+            }
+        }
+        finish();
+    }
+
+    private static void doCopy(Context ctx, Uri tree) {
+        File tmp = new File(ctx.getFilesDir(), "playerdata.importing");
+        File target = new File(ctx.getFilesDir(), "playerdata");
+        try {
+            deleteRec(tmp);
+            if (!tmp.mkdirs() && !tmp.isDirectory()) {
+                throw new Exception("无法创建内部临时目录");
+            }
+            String rootId = DocumentsContract.getTreeDocumentId(tree);
+            walk(ctx, tree, rootId, tmp);
+
+            // 关键：校验放到 app 自己的内部目录里做，File.exists 在这里必然可靠，
+            // 不再依赖 System.IO 直接读共享存储路径。
+            if (!new File(tmp, "manifest.json").isFile()) {
+                deleteRec(tmp);
+                STATE = "error";
+                DETAIL = "所选文件夹里没有 manifest.json；请选解压出来的 playerdata 文件夹本身。";
+                return;
+            }
+            if (target.exists()) deleteRec(target);
+            if (!tmp.renameTo(target)) {
+                throw new Exception("重命名到 playerdata 失败");
+            }
+            STATE = "done";
+            DETAIL = "已复制 " + DONE + " 个文件";
+        } catch (Exception e) {
+            deleteRec(tmp);
+            STATE = "error";
+            DETAIL = e.toString();
+        }
+    }
+
+    private static void walk(Context ctx, Uri tree, String docId, File outDir) throws Exception {
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
+        String[] proj = {
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        Cursor c = ctx.getContentResolver().query(children, proj, null, null, null);
+        if (c == null) {
+            throw new Exception("无法列出所选文件夹内容");
+        }
+        try {
+            while (c.moveToNext()) {
+                String id = c.getString(0);
+                String name = c.getString(1);
+                String mime = c.getString(2);
+                if (name == null || name.length() == 0) continue;
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    walk(ctx, tree, id, new File(outDir, name));
+                } else {
+                    Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(tree, id);
+                    File dst = new File(outDir, name);
+                    File parent = dst.getParentFile();
+                    if (parent != null) parent.mkdirs();
+                    InputStream in = ctx.getContentResolver().openInputStream(fileUri);
+                    if (in == null) {
+                        throw new Exception("无法读取 " + name);
+                    }
+                    OutputStream out = new FileOutputStream(dst);
+                    try {
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    } finally {
+                        try { in.close(); } catch (Exception ignored) { }
+                        try { out.close(); } catch (Exception ignored) { }
+                    }
+                    DONE++;
+                }
+            }
+        } finally {
+            c.close();
+        }
+    }
+
+    private static void deleteRec(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) {
+                for (File k : kids) deleteRec(k);
+            }
+        }
+        f.delete();
+    }
+}

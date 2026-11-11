@@ -68,6 +68,20 @@ namespace TkfmPlayer
 
             yield return null;   // 让首帧的日志先出去
 
+            // 设备端首次启动：先引导开启「所有文件访问权限」，再由用户输入解压出来的
+            // playerdata 路径，最后 app 自己把数据搬进内部私有目录（属主天然正确）。
+            // 内部已有数据（含之前用 run-as 手工投递的）时整段跳过。
+            yield return RunDeviceDataImport();
+            if (!string.IsNullOrEmpty(AndroidDataImporter.Error))
+            {
+                AndroidImportUi.Hide();      // 导入界面层级更高，先撤掉再看错误页
+                FatalError = "数据导入失败: " + AndroidDataImporter.Error;
+                Debug.LogError("[TKFM] " + FatalError);
+                ShowFatal(FatalError);
+                Finished = true;
+                yield break;
+            }
+
             try
             {
                 Data.LoadManifest();
@@ -150,12 +164,14 @@ namespace TkfmPlayer
 
         void Log(string s) => Debug.Log("[TKFM] " + s);
 
-        // 致命错误（多为设备端没放 playerdata）：Overlay Canvas 直接写字在屏上，
-        // 不依赖 CgStage（此时舞台还没建）。
-        void ShowFatal(string msg)
+        // Overlay Canvas：致命错误与数据导入进度共用一套，不依赖 CgStage（此时舞台还没建）。
+        GameObject noticeGo;
+        UnityEngine.UI.Text noticeText;
+
+        UnityEngine.UI.Text EnsureNotice()
         {
-            if (Headless) return;
-            var go = new GameObject("TkfmFatal");
+            if (noticeGo != null) return noticeText;
+            var go = new GameObject("TkfmNotice");
             var canvas = go.AddComponent<Canvas>();
             canvas.renderMode = RenderMode.ScreenSpaceOverlay;
             canvas.sortingOrder = 9999;
@@ -171,7 +187,38 @@ namespace TkfmPlayer
             txt.alignment = TextAnchor.MiddleCenter;
             txt.horizontalOverflow = HorizontalWrapMode.Wrap;
             txt.verticalOverflow = VerticalWrapMode.Overflow;
-            txt.text = "CG 播放器启动失败\n\n" + msg;
+            noticeGo = go;
+            noticeText = txt;
+            return txt;
+        }
+
+        IEnumerator RunDeviceDataImport()
+        {
+            if (Application.platform != RuntimePlatform.Android) yield break;
+            if (!AndroidDataImporter.NeedsImport()) yield break;
+
+            while (true)
+            {
+                // 1) 应用内只放一个按钮，点击后拉起系统内置文件选择器。
+                yield return AndroidImportUi.WaitForPick(Log);
+
+                // 2) 系统选择器选目录 → Java 侧 ContentResolver 复制到内部私有目录。
+                AndroidDataImporter.StartSystemPicker();
+                if (!string.IsNullOrEmpty(AndroidDataImporter.Error)) yield break;
+                yield return AndroidDataImporter.WaitForResult(Log, AndroidImportUi.SetStatus);
+
+                if (AndroidDataImporter.LastState == "done") { AndroidImportUi.Hide(); yield break; }
+                if (AndroidDataImporter.LastState == "error") yield break;
+
+                // 用户取消选择：回到按钮页重来，不锁死。
+                AndroidImportUi.SetStatus("未选择文件夹，可重新点击按钮选择。");
+            }
+        }
+
+        void ShowFatal(string msg)
+        {
+            if (Headless) return;
+            EnsureNotice().text = "CG 播放器启动失败\n\n" + msg;
         }
 
         public static Font LoadUiFont()
