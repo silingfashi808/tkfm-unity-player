@@ -26,7 +26,10 @@ namespace TkfmPlayer
         public string CurrentActName;
 
         public Action<string> LogFn = s => { };
-        public Action<string, string, float> SpineAudioEvent;   // (eventName, audioPath, volume)
+        // CG 骨架动画事件 → posID（= 事件名末段号 − 1）。真值等价物是 GSpineCGObj.onEventFunc
+        // → UI_Avg.OnCgEvent(posID, posTrans)；播什么由 op29 的登记表决定，见 CgAudioSys.PlayCgEventSound。
+        public Action<int, string> SpineCgEvent;   // (posID, 事件名)
+        int soundPosCount;                       // prefab `soundpos` 下连续 SE_01..SE_0N 的个数（真值 soundPositionList.Count）
 
         // ------------------------------------------------------------ 装载
 
@@ -372,19 +375,50 @@ namespace TkfmPlayer
             LogFn($"[anim] init={anim ?? "(none)"} initialAnimation=\"{Meta.initialAnimation}\" track0={(State.GetCurrent(0) != null ? State.GetCurrent(0).Animation.Name : "-")}");
 
             BuildSlotIdxList();
+            CountSoundPositions();
         }
 
         void OnSpineEvent(Spine.TrackEntry entry, Spine.Event e)
         {
-            var p = e.Data?.AudioPath;
-            if (!string.IsNullOrEmpty(p))
+            /* 真值 GSpineCGObj.OnEvent @0x2865150：
+             *   posID = StringUtil.GetIdFromName(e.Data.name, 1) − 1     // "…/SE_02" → 1
+             *   posID 越界（>= soundPositionList.Count）直接丢；然后 onEventFunc(posID, 槽位 Transform)。
+             * 事件自带的 audioPath **真值不读**（GSpineCGObj.OnEvent 里没有任何 AudioPath 访问），
+             * 播什么完全由 op29 登记的 [idS,idE] 决定 —— 这里也不再按路径兜底播一次
+             * （旧实现会让"剧本没登记"的页面也凭空响，且取到的还是同名台词文件）。 */
+            if (SpineCgEvent == null) return;
+            string name = e.Data?.Name;
+            if (string.IsNullOrEmpty(name)) return;
+            int id = IdFromEventName(name);
+            if (id < 1) return;
+            int posID = id - 1;
+            if (soundPosCount > 0 && posID >= soundPosCount) return;   // 真值的 soundPositionList 越界检查
+            SpineCgEvent(posID, name);
+        }
+
+        /// <summary>StringUtil.GetIdFromName(name, 1) @0x259671c：按 '_' 切分取**最后一段**做 Int32.TryParse，失败 −1。</summary>
+        static int IdFromEventName(string name)
+        {
+            int i = name.LastIndexOf('_');
+            if (i < 0 || i + 1 >= name.Length) return -1;
+            return int.TryParse(name.Substring(i + 1), System.Globalization.NumberStyles.Integer,
+                                System.Globalization.CultureInfo.InvariantCulture, out var v) ? v : -1;
+        }
+
+        /* 真值 soundPositionList 由 GSpineMgr.CreateSpineCG @0x28662c8 在 `soundpos` 节点下
+         * 逐个 FindChildGameObjectByName("SE_01"/"SE_02"…) 填充（查到第一个缺号就停）。
+         * 播放器不用这些 Transform（没有音频 rig，按 2D 播），只借它的**个数**做事件号越界检查。 */
+        void CountSoundPositions()
+        {
+            soundPosCount = 0;
+            Transform group = null;
+            foreach (var t in Root.GetComponentsInChildren<Transform>(true))
+                if (string.Equals(t.name, "soundpos", StringComparison.OrdinalIgnoreCase)) { group = t; break; }
+            if (group == null) return;
+            for (int i = 1; i <= 32; i++)
             {
-                string baseName = p;
-                int i = baseName.Replace('\\', '/').LastIndexOf('/');
-                if (i >= 0) baseName = baseName.Substring(i + 1);
-                int dot = baseName.LastIndexOf('.');
-                if (dot > 0) baseName = baseName.Substring(0, dot);
-                SpineAudioEvent?.Invoke(e.Data.Name, baseName, e.Data.Volume > 0 ? e.Data.Volume : 0.8f);
+                if (group.Find($"SE_{i:D2}") == null) break;
+                soundPosCount++;
             }
         }
 

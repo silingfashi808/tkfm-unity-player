@@ -42,6 +42,8 @@ namespace TkfmPlayer
         // ---- 音频索引：资源名（se1001125 / se1001125_jp ...）-> 相对 audio/ 的路径
         public readonly Dictionary<string, string> audioIndex = new Dictionary<string, string>();
         public readonly Dictionary<string, float> audioDuration = new Dictionary<string, float>();
+        // rel（audio/ 下的相对路径）→ 时长：裸名 key 会撞车（音效 vs 台词），按 rel 精确取
+        public readonly Dictionary<string, float> audioDurationByRel = new Dictionary<string, float>();
         // ---- 文本：textId -> 原文（含富文本标签）
         public Dictionary<string, string> textData = new Dictionary<string, string>();
         // ---- 角色号 -> 名字：游戏原表 CharacterStr_<lang>（work/tools/export_char_names.py
@@ -140,12 +142,22 @@ namespace TkfmPlayer
 
             audioIndex.Clear();
             audioDuration.Clear();
+            audioDurationByRel.Clear();
             if (man["audio"] is JObject au)
                 foreach (var kv in au)
                 {
-                    string rel = kv.Key;                       // 相对 audio/ 的路径（可能带 voice/ 前缀）
-                    audioIndex[AudioKeyOf(rel)] = rel;
-                    audioDuration[AudioKeyOf(rel)] = (float?)kv.Value ?? 0f;
+                    string rel = kv.Key.Replace('\\', '/');   // 相对 audio/ 的路径（可能带 voice/ 前缀）
+                    string key = AudioKeyOf(rel);
+                    float dur = (float?)kv.Value ?? 0f;
+                    // 【B3 2026-11-11】同一裸名 key 会撞：根级 `se<id>.wav`（早期遗留）
+                    // 与 `voice/se<id>.mp3`（sound19 包里的真音效）。显式规定后者优先，
+                    // 不再让结果取决于 manifest 的键插入顺序（旧实现是"谁排后面谁赢"）。
+                    if (!IsVoiceSfx(rel, key) && audioIndex.TryGetValue(key, out var prev)
+                        && IsVoiceSfx(prev, key))
+                        continue;
+                    audioIndex[key] = rel;
+                    audioDuration[key] = dur;
+                    audioDurationByRel[rel] = dur;
                 }
 
             avgbgNames.Clear();
@@ -357,13 +369,43 @@ namespace TkfmPlayer
 
         public float AudioDurationOf(string name) => audioDuration.TryGetValue(name, out var d) ? d : 0f;
 
-        // 语音解析规则与 web resolveAudio 一致：name -> name_jp -> name_zh
+        /// <summary>voice/ 下、名字不带语言后缀的 = 音效本体（台词恒 `se&lt;id&gt;_jp`）。</summary>
+        static bool IsVoiceSfx(string rel, string key) =>
+            rel != null && rel.StartsWith("voice/") &&
+            !key.EndsWith("_jp") && !key.EndsWith("_zh");
+
+        // 解析规则与 web resolveAudio 一致：name -> name_jp -> name_zh
         public string ResolveAudio(string name)
         {
             if (string.IsNullOrEmpty(name)) return null;
             foreach (var c in new[] { name, name + "_jp", name + "_zh" })
                 if (audioIndex.TryGetValue(c, out var rel)) return rel;
             return null;
+        }
+
+        /* ---- 【B3 2026-11-11】音效 / 语音分开解析 ----------------------------------
+         * audioIndex 的 key 是"去目录去扩展名"，`se<id>` 这个命名空间被音效与台词共用。
+         * 全量导出（export_voice.py）的命名约定把两类分开：
+         *   音效 = `se<id>` / `se<id>.mp3`（不带语言后缀）  台词 = `se<textId>_jp.mp3`
+         * 索引构建时 voice/ 下的裸名音效显式优先于根级同名 wav（见 LoadManifest），
+         * 所以这里只需按"候选顺序"区分：音效先裸名、台词先 _jp。
+         * 时长按解析到的 rel 精确查（audioDuration 的裸名 key 同样会撞，见 DurationOf）。 */
+        public string ResolveSfx(string name) => ResolveAudio(name);
+
+        public string ResolveVoice(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            foreach (var c in new[] { name + "_jp", name + "_zh", name })
+                if (audioIndex.TryGetValue(c, out var rel)) return rel;
+            return null;
+        }
+
+        /// <summary>按 rel（相对 audio/ 的路径）取时长：避免裸名 key 撞车取到另一份文件的时长。</summary>
+        public float DurationOf(string rel)
+        {
+            if (string.IsNullOrEmpty(rel)) return 0f;
+            if (audioDurationByRel.TryGetValue(rel, out var d)) return d;
+            return AudioDurationOf(AudioKeyOf(rel));
         }
 
         // ------------------------------------------------------------ 剧本

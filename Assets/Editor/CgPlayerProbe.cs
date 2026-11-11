@@ -988,6 +988,63 @@ public static class CgPlayerProbe
         vAudio.StopVoiceBox();
         Check("StopVoiceBox 空槽时不计数", vAudio.VoiceStopCount == 0, $"stop={vAudio.VoiceStopCount}");
 
+        // ---------------- B3（2026-11-11）op29 是"登记表"，不是循环轨
+        // 真值 UI_Avg.DoSetSoundByPos @0x216bdac 只写 mSoundByPosDic（无任何 PlaySound）；
+        // TPosSound.SoundID @0x2186c44 = Random.Range(idS, idE)；消费端是 CG 骨架事件
+        // GSpineCGObj.OnEvent @0x2865150（posID = 事件名末段号 − 1）→ UI_Avg.OnCgEvent @0x2170674
+        // → AudioSys.PlaySound_2 @0x24f6ff4（**播一次**）。旧实现把它做成"立刻开一条循环轨"，
+        // 而 602 个含 op29 的剧本里有 378 个从不发 op29[posID,0,0] → "抽插循环音停不下来"（B3 主因）。
+        {
+            var a29 = new CgAudioSys(s2.Data, null) { Enabled = false, LogFn = _ => { } };
+            a29.PlayCgEventSound(7, "probe/SE_08");
+            Check("B3 未登记的事件号不出声（真值 OnCgEvent 直接 return）",
+                  a29.EventSoundHit == 0 && a29.EventSoundMiss == 1,
+                  $"hit={a29.EventSoundHit} miss={a29.EventSoundMiss}");
+
+            a29.SetSoundByPos(3, 1969, 1972);
+            var seen = new HashSet<int>();
+            for (int i = 0; i < 600; i++) seen.Add(a29.PickSoundByPos(3));
+            Check("B3 区间取号落在 [idS,idE] 且四个变体都取得到（Random.Range 含端点）",
+                  seen.SetEquals(new[] { 1969, 1970, 1971, 1972 }),
+                  $"seen=[{string.Join(",", seen.OrderBy(x => x))}]");
+
+            // 边界：op29[posID, 1900, 0] → idE=0 取 idS；op29[posID, 1980, 1977] → idE<idS 取 idE。
+            // （TPosSound.SoundID 还有一条 idS==0 → idE，但 op29 里 idS<1 是"删表项"，走不到，故不测。）
+            a29.SetSoundByPos(5, 1900, 0);
+            bool e1 = a29.PickSoundByPos(5) == 1900;
+            a29.SetSoundByPos(6, 1980, 1977);
+            bool e2 = a29.PickSoundByPos(6) == 1977;
+            a29.SetSoundByPos(8, 1990, 1985);
+            bool e3 = a29.PickSoundByPos(8) == 1985;
+            Check("B3 边界语义：idE=0→idS、idE<idS→idE", e1 && e2 && e3, $"{e1}/{e2}/{e3}");
+
+            int hitBefore = a29.EventSoundHit;
+            a29.SetSoundByPos(3, 0, 0);
+            a29.PlayCgEventSound(3, "probe/SE_04");
+            Check("B3 op29[posID,0,0] 注销后事件静默（不再有循环/常驻音源）",
+                  a29.EventSoundHit == hitBefore && a29.LiveCount == 0,
+                  $"hit={a29.EventSoundHit} live={a29.LiveCount}");
+
+            // 事件名取号：真值 StringUtil.GetIdFromName(name, 1) 取**最后一段** '_' 后 TryParse
+            a29.SetSoundByPos(1, 1957, 1960);
+            a29.PlayCgEventSound(1, "Sound/VirginaJJ_Wet/SE_02");
+            Check("B3 登记后事件命中 → 走一次性 PlaySfx（不建循环轨、不留常驻音源）",
+                  a29.EventSoundHit == hitBefore + 1 && a29.LiveCount == 0,
+                  $"hit={a29.EventSoundHit} live={a29.LiveCount}");
+
+            // 数据侧：manifest 里 `se1953.wav`(4.54s 早期遗留) 与 `voice/se1953.mp3`
+            // (26.958s，sound19 包里的真音效本体) 撞同一个裸名 key。索引必须显式让
+            // voice/ 版赢，且时长按解析到的 rel 精确取，不能靠 manifest 插入顺序。
+            string r1953 = s2.Data.ResolveSfx("se1953");
+            Check("B3 音效撞键：voice/se1953.mp3 优先于根级 se1953.wav",
+                  r1953 == "voice/se1953.mp3", $"rel={r1953}");
+            Check("B3 时长按 rel 精确取（26.958s 本体，不是 4.54s wav）",
+                  s2.Data.DurationOf(r1953) > 20f, $"dur={s2.Data.DurationOf(r1953):F2}s");
+            string r1969 = s2.Data.ResolveSfx("se1969");
+            Check("B3 op29 区间中段音效已随全量导出落地",
+                  r1969 == "voice/se1969.mp3", $"rel={r1969}");
+        }
+
         // ---------------- D33（docs §2.4-2）：批量清音频缓存入口 —— 真值 ClearCache/FreeALL 的对应物。
         // StopEverything 刻意保留 clipCache（剧本内复用）；批量回收走 ClearAudioCache：
         // 先整段停声（gen++ 作废在途装载），再销毁并清空 clipCache；接线在 CgRunner 换剧本/跳过两处，

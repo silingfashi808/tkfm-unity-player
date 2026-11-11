@@ -1,5 +1,7 @@
-// 音频：BGM(op10) / 语音(op1) / 音效(op11、spine event) / 循环轨(op29/30/31)。
+// 音频：BGM(op10) / 语音(op1) / 音效(op11、spine event) / 循环轨(op30/31) / 位置音登记表(op29)。
 // headless（无音频设备/无头验收）下不加载、不播放，语音时长用 manifest.audio 的实测值。
+// 【B3 2026-11-11】op29 是真值里的"登记表"（DoSetSoundByPos 只写 mSoundByPosDic），
+// 由 CG 骨架的动画事件 SE_0N 触发 → 随机取区间内一个音效播一次；不再是"开一条循环轨"。
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -20,9 +22,22 @@ namespace TkfmPlayer
         int bgmId;
         readonly Dictionary<string, AudioClip> clipCache = new Dictionary<string, AudioClip>();
         readonly List<AudioSource> oneShots = new List<AudioSource>();
-        readonly Dictionary<string, AudioSource> loopSources = new Dictionary<string, AudioSource>();   // 'voice'/'se'/op29 通道
+        readonly Dictionary<string, AudioSource> loopSources = new Dictionary<string, AudioSource>();   // 'voice'(op30) / 'se'(op31)
+        // 每个循环槽的请求号：StopLoopInternal 递增 → 在途加载落地时比对不上就丢弃。
+        // 真值的 SoundBox 是同步建好的对象（stop 作用在对象上、之后加载完成也只落在该对象），
+        // 我们的轨是"加载完才建"，没有这个号就会把 stop 之后才落地的加载又播起来（B3 之一）。
+        readonly Dictionary<string, int> loopReq = new Dictionary<string, int>();
         double bgmFadeT0;
+        double lastTick;
+        float loopVoiceDuck = 1f;          // op30 循环人声的闪避增益（FadeoutLoopVoice 的等价物）
         public const float BgmVol = 0.5f;
+
+        /* ---- op29 的音效登记表（真值 UI_Avg.mSoundByPosDic，字段 0x2C0）----
+         * op29 DoSetSoundByPos(posID, idS, idE) @0x216bdac **只登记不发声**：
+         *   idS<1 → 删表项；否则 mSoundByPosDic[posID] = TPosSound(idS,idE)。
+         * 消费端是 CG 骨架的动画事件（见 PlayCgEventSound）。 */
+        struct PosSound { public int idS, idE; }
+        readonly Dictionary<int, PosSound> soundByPos = new Dictionary<int, PosSound>();
 
         /* ---- 人声单槽（真值 UI_Avg.mVoiceBox 字段 0x180 / m3DVoiceBox 字段 0x188）----
          * DoTalk @0x21652b0 / 0x21652fc 在起播本句人声之前先调 StopVoiceBox @0x216d2c0
@@ -144,9 +159,9 @@ namespace TkfmPlayer
         // 时长一律用 manifest 实测值（快进/无头都不出声，但推进门仍按这个节奏）。
         public float PlayVoice(string name)
         {
-            string rel = data.ResolveAudio(name);
+            string rel = data.ResolveVoice(name);
             if (rel == null) { LogFn($"[voice] 缺少 {name}"); return 0; }
-            float dur = data.AudioDurationOf(CgData.AudioKeyOf(rel));
+            float dur = data.DurationOf(rel);
             LogFn($"[voice] {rel}");
             if (!Enabled || SpeedMode)
             {
@@ -171,9 +186,9 @@ namespace TkfmPlayer
         /// 播放器不做空间化（没有角色位置的音频 rig），只保留"独立单槽 + 被 StopVoiceBox 掐掉"的语义。</summary>
         public float PlayVoice3D(string name)
         {
-            string rel = data.ResolveAudio(name);
+            string rel = data.ResolveVoice(name);
             if (rel == null) { LogFn($"[voice3d] 缺少 {name}"); return 0; }
-            float dur = data.AudioDurationOf(CgData.AudioKeyOf(rel));
+            float dur = data.DurationOf(rel);
             LogFn($"[voice3d] {rel}");
             if (!Enabled || SpeedMode) return dur;
             int g = gen;
@@ -219,7 +234,7 @@ namespace TkfmPlayer
         // ------------------------------------------------- op11 / spine event 音效
         public void PlaySfx(string name, float volume = 0.8f)
         {
-            string rel = data.ResolveAudio(name);
+            string rel = data.ResolveSfx(name);
             if (rel == null) { LogFn($"[sfx] 缺少 {name}"); return; }
             if (!Enabled) return;
             int g = gen;
@@ -232,6 +247,60 @@ namespace TkfmPlayer
                 host.StartCoroutine(DestroyAfter(src, clip.length + 0.1f));
             }));
         }
+
+        // ------------------------------------------------- op29 登记表 + CG 事件音效
+        /// <summary>
+        /// 真值 UI_Avg.DoSetSoundByPos @0x216bdac：**只登记**（idS&lt;1 = 删表项），不发声。
+        /// 消费端是 <see cref="PlayCgEventSound"/>（CG 骨架动画事件按 posID 触发）。
+        /// </summary>
+        public void SetSoundByPos(int posID, int idS, int idE)
+        {
+            if (posID < 0) { LogFn($"[op29] posID={posID} < 0，忽略"); return; }
+            if (idS < 1)
+            {
+                bool had = soundByPos.Remove(posID);
+                LogFn($"[op29] 注销 posID={posID}{(had ? "" : "（本来没登记）")}");
+                return;
+            }
+            soundByPos[posID] = new PosSound { idS = idS, idE = idE };
+            LogFn($"[op29] 登记 posID={posID} → se{idS}..se{idE}（事件触发时随机取一个播一次）");
+        }
+
+        /// <summary>真值 UI_Avg.TPosSound.SoundID @0x2186c44：区间内随机取一个（含端点）。
+        /// 边界语义照抄：idS==0 → idE；idE==0 → idS；idE&lt;idS → idE。探针用。</summary>
+        public int PickSoundByPos(int posID)
+        {
+            if (!soundByPos.TryGetValue(posID, out var ps)) return 0;
+            if (ps.idS == 0) return ps.idE;
+            if (ps.idE == 0) return ps.idS;
+            int d = ps.idE - ps.idS;
+            if (d == 0) return ps.idS;
+            if (d < 0) return ps.idE;
+            return UnityEngine.Random.Range(0, d + 1) + ps.idS;
+        }
+
+        /// <summary>
+        /// CG 骨架事件（`.../SE_0N` → posID = N-1，见 GSpineCGObj.OnEvent @0x2865150）：
+        /// 查登记表 → 命中就随机取一个 id **播一次**（真值 AudioSys.PlaySound_2 @0x24f6ff4）；
+        /// 没登记 → 不响（真值 OnCgEvent @0x2170674 直接 return）。
+        /// 真值还把 SoundBox 摆到槽位 Transform 上（3D）；播放器没有音频 rig，按 2D 一次性播。
+        /// </summary>
+        public void PlayCgEventSound(int posID, string evtName = null)
+        {
+            if (!soundByPos.TryGetValue(posID, out var ps))
+            {
+                EventSoundMiss++;   // 未登记 = 本该静音，不刷日志（语料里绝大多数事件都没登记）
+                return;
+            }
+            int id = PickSoundByPos(posID);
+            if (id < 1) { EventSoundMiss++; return; }
+            EventSoundHit++;
+            LogFn($"[spine-event] {evtName} → posID={posID} → se{id}（区间 se{ps.idS}..se{ps.idE} 随机，一次性）");
+            PlaySfx($"se{id}", 0.8f);
+        }
+
+        public int EventSoundHit { get; private set; }
+        public int EventSoundMiss { get; private set; }
 
         // ------------------------------------------------- op10 BGM：bgm{0:D3}，一律循环
         public string BgmFileName(int id) => $"bgm{id:D3}";
@@ -283,82 +352,70 @@ namespace TkfmPlayer
             bgmId = id;   // 先记账，加载完成后接管音源
         }
 
-        // ------------------------------------------------- op29 通道循环 / op30/31 循环轨
-        public void PlaySeLoop(int channel, int id1, int id2)
-        {
-            StopSeLoop(channel);
-            if (id1 == 0) { LogFn($"[se-loop{channel}] stop"); return; }
-            var picks = new List<string>();
-            for (int i = id1; i <= Math.Max(id1, id2); i++)
-            {
-                var r = data.ResolveAudio($"se{i}");
-                if (r != null) picks.Add(r);
-            }
-            if (picks.Count == 0) { LogFn($"[se-loop{channel}] se{id1}..se{id2} 均无音频"); return; }
-            PlayLoopInternal($"ch{channel}", picks, 0.7f, loopEach: false);
-            LogFn($"[se-loop{channel}] {string.Join(",", picks)}");
-        }
+        // ------------------------------------------------- op30 / op31 循环轨
+        /* 真值把"循环"做成一条 SoundBox（对象先建、clip 后到），stop 直接作用在对象上；
+         * 我们的轨是"加载完才建 AudioSource"，必须靠 loopReq 请求号把在途加载作废，
+         * 否则 stop 落在加载窗口里会被丢掉、加载完成又把循环起来（B3 的次要成因）。 */
 
-        public void StopSeLoop(int channel) => StopLoopInternal($"ch{channel}");
-
+        /// <summary>op30 PlayLoopVoice3D(voiceID, actorIdx)：真值 @0x216bf14。
+        /// voiceID &gt;= 100001 → 起播 3D 循环人声；其余（含 0）→ **淡停**当前循环人声
+        /// （<c>SoundBox.FadeStop</c> @0x216c100），不是"播 se&lt;voiceID&gt;"。</summary>
         public void PlayLoopVoice(int id)
         {
-            if (id == 0) { StopLoopInternal("voice"); LogFn("[loop-voice] stop"); return; }
-            var r = data.ResolveAudio($"se{id}");
+            if (id < 100001)
+            {
+                StopLoopInternal("voice");
+                LogFn($"[loop-voice] stop（id={id} < 100001，真值走 FadeStop）");
+                return;
+            }
+            var r = data.ResolveVoice($"se{id}");
             if (r == null) { LogFn($"[loop-voice] se{id} 无音频文件"); return; }
-            PlayLoopInternal("voice", new List<string> { r }, 1f, loopEach: true);
+            PlayLoopInternal("voice", r, 1f);
         }
 
+        /// <summary>op31 PlayLoopSound(soundID, layer)：真值 @0x216c298。
+        /// soundID &gt;= 1 → 在该 layer 的 SoundBox 上 Loop(true) + PlaySound；
+        /// soundID &lt; 1 → 对该 layer 的 SoundBox FadeStop。
+        /// 播放器只维护一条 'se' 轨（layer 维度见文档 §B3-次要缺陷：语料 layer 恒 0/缺省）。</summary>
         public void PlayLoopSound(int id)
         {
-            if (id == 0) { StopLoopInternal("se"); LogFn("[loop-se] stop"); return; }
-            var r = data.ResolveAudio($"se{id}");
+            if (id < 1)
+            {
+                StopLoopInternal("se");
+                LogFn("[loop-se] stop");
+                return;
+            }
+            var r = data.ResolveSfx($"se{id}");
             if (r == null) { LogFn($"[loop-se] se{id} 无音频文件"); return; }
-            PlayLoopInternal("se", new List<string> { r }, 0.7f, loopEach: true);
+            PlayLoopInternal("se", r, 0.7f);
         }
 
-        void PlayLoopInternal(string key, List<string> rels, float vol, bool loopEach)
+        void PlayLoopInternal(string key, string rel, float vol)
         {
-            if (!Enabled) { LogFn($"[loop-{key}] (headless 记账: {string.Join(",", rels)})"); return; }
+            if (!Enabled) { LogFn($"[loop-{key}] (headless 记账: {rel})"); return; }
             int g = gen;
-            host.StartCoroutine(LoadClip(rels[0], clip =>
+            int req = NextReq(key);
+            host.StartCoroutine(LoadClip(rel, clip =>
             {
                 if (clip == null || g != gen) return;
-                StopLoopInternal(key);
-                var src = NewSource(vol, loopEach, key == "voice" ? Track.Voice : Track.Ambient);
+                // 期间被 stop 过（或又被新的 start 顶掉）→ 这条落地作废
+                if (CurrentReq(key) != req) return;
+                StopLoopInternal(key, bumpReq: false);   // 同一槽只留一条音源
+                var src = NewSource(vol, true, key == "voice" ? Track.Voice : Track.Ambient);
                 src.clip = clip;
+                if (key == "voice") loopVoiceDuck = 1f;  // 新循环人声从满音量起（真值 PlaySound 会把 FadeFactor 复位 1）
+                ApplyDuck(key, src);
                 src.Play();
                 loopSources[key] = src;
-                // op29 的多文件轮换（op30/31 单文件 loop）：列表 >1 时按顺序接播
-                if (!loopEach && rels.Count > 1) host.StartCoroutine(RotateList(key, rels, src, vol, g));
             }));
         }
 
-        IEnumerator RotateList(string key, List<string> rels, AudioSource first, float vol, int g)
-        {
-            int idx = 0;
-            while (true)
-            {
-                if (g != gen) yield break;
-                var src = loopSources.TryGetValue(key, out var cur) ? cur : null;
-                if (src == null || src != first) yield break;
-                if (!src.isPlaying)
-                {
-                    idx = (idx + 1) % rels.Count;
-                    AudioClip clip = null;
-                    yield return LoadClipClip(rels[idx], c => clip = c);
-                    if (clip == null || g != gen || !loopSources.TryGetValue(key, out cur) || cur != src) yield break;
-                    src.clip = clip;
-                    src.Play();
-                }
-                yield return null;
-            }
-        }
+        int CurrentReq(string key) => loopReq.TryGetValue(key, out var v) ? v : 0;
+        int NextReq(string key) { int v = CurrentReq(key) + 1; loopReq[key] = v; return v; }
 
-        IEnumerator LoadClipClip(string rel, Action<AudioClip> done) => LoadClip(rel, done);
-
-        void StopLoopInternal(string key)
+        void StopLoopInternal(string key, bool bumpReq = true)
         {
+            if (bumpReq) NextReq(key);                   // 作废在途加载
             if (loopSources.TryGetValue(key, out var src) && src != null)
             {
                 src.Stop();
@@ -368,9 +425,22 @@ namespace TkfmPlayer
             loopSources.Remove(key);
         }
 
+        /// <summary>
+        /// 真值 UI_Avg.FadeoutLoopVoice @0x216d8f0：起播句语音时把 op30 循环人声
+        /// <c>TargetFadeFactor = 0</c>（淡到静音）；句语音结束后由 <c>UI_Avg.Update</c> 复原 1。
+        /// 播放器没有逐角色槽（真值按 m3DVoiceNowActorIdx 只压当前角色），单轨上做同样的闪避。
+        /// </summary>
+        void ApplyDuck(string key, AudioSource src)
+        {
+            if (key == "voice") SetFade(src, loopVoiceDuck);
+        }
+
         public void StopAllLoops()
         {
-            foreach (var k in new List<string>(loopSources.Keys)) StopLoopInternal(k);
+            // 含"只有在途加载、还没建音源"的槽（只靠 loopReq 记得住），否则它会在 stop 之后落地又响起来
+            var keys = new HashSet<string>(loopSources.Keys);
+            foreach (var k in loopReq.Keys) keys.Add(k);
+            foreach (var k in keys) StopLoopInternal(k);
         }
 
         /// <summary>缓存 clip 条数（观测/探针用；headless/NoAudio 下恒为 0）。</summary>
@@ -387,6 +457,9 @@ namespace TkfmPlayer
             StopBgmNow();
             StopAllLoops();
             StopVoiceBox();
+            // 真值 UI_Avg.DoStop 会 mSoundByPosDic.Clear()（0x216f744）——剧本边界不继承上一条的登记
+            soundByPos.Clear();
+            loopVoiceDuck = 1f;
             foreach (var r in new List<LiveSource>(live))
             {
                 if (r.src == null) continue;
@@ -446,6 +519,24 @@ namespace TkfmPlayer
 
         public void Tick(double now)
         {
+            double dtMs = lastTick > 0 ? Math.Max(0, now - lastTick) : 0;
+            lastTick = now;
+
+            // op30 循环人声闪避：句语音在播 → 压到 0，语音播完 → 复原 1。
+            // 真值是 FadeoutLoopVoice（起播时置 TargetFadeFactor=0）+ UI_Avg.Update（!IsVoicePlaying 时置 1），
+            // 由 SoundBox 的 DOTween 做平滑；这里用 0.3s 线性逼近同一效果。
+            if (loopSources.TryGetValue("voice", out var lv) && lv != null)
+            {
+                bool talking = (voiceSource != null && voiceSource.isPlaying)
+                            || (voice3DSource != null && voice3DSource.isPlaying);
+                float target = talking ? 0f : 1f;
+                if (Mathf.Abs(loopVoiceDuck - target) > 0.001f)
+                {
+                    loopVoiceDuck = Mathf.MoveTowards(loopVoiceDuck, target, (float)(dtMs / 1000.0 / 0.3));
+                    SetFade(lv, loopVoiceDuck);
+                }
+            }
+
             if (bgmSource != null && bgmId == 0 && bgmFadeT0 > 0)
             {
                 float t = Mathf.Min(1f, (float)((now - bgmFadeT0) / 250.0));

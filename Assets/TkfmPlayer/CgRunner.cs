@@ -497,11 +497,8 @@ namespace TkfmPlayer
                 var page = CgPage.Create(stage, meta);
                 if (page.Root != null) page.Root.SetActive(false);
                 page.LogFn = LogFn;
-                page.SpineAudioEvent = (ename, audioPath, vol) =>
-                {
-                    audio.PlaySfx(audioPath, vol);
-                    LogFn($"[spine-event] {ename} -> {audioPath}");
-                };
+                // B3：CG 骨架事件只传 posID，播什么查 op29 的登记表（真值 GSpineCGObj.OnEvent → OnCgEvent）
+                page.SpineCgEvent = (posID, ename) => audio.PlayCgEventSound(posID, ename);
                 pageCache[key] = page;
                 LogFn($"[preload] {key} ready（{pageCache.Count} 页常驻）");
                 return true;
@@ -755,9 +752,11 @@ namespace TkfmPlayer
                         if (!cgModeOpen) { LogFn("[voice3d] 非 CG 模式（mIsCgMode=false），跳过"); break; }
                         audio.PlayLoopVoice(args.Length > 0 ? args[0] : 0); break;
                     case 31: audio.PlayLoopSound(args.Length > 0 ? args[0] : 0); break;
-                    case 29: audio.PlaySeLoop(args.Length > 0 ? (args[0] != 0 ? args[0] : 1) : 1,
-                                               args.Length > 1 ? args[1] : 0,
-                                               args.Length > 2 ? args[2] : 0); break;
+                    /* B3（docs §B3）：op29 DoSetSoundByPos(posID, idS, idE) @0x216bdac **只登记不发声**：
+                     *   idS<1 → 删表项，否则 mSoundByPosDic[posID] = TPosSound(idS,idE)。
+                     * 声音由 CG 骨架事件 `…/SE_0N`（posID = N-1）触发，取区间内随机一个播一次。
+                     * 旧实现在这里开了一条"声道循环"（还把 posID=0 改写成 1），是"循环音效停不下来"的根因。 */
+                    case 29: audio.SetSoundByPos((int)Arg(args, 0), (int)Arg(args, 1), (int)Arg(args, 2)); break;
                     case 15:
                     {
                         var w = OpWait(args);
@@ -983,7 +982,7 @@ namespace TkfmPlayer
             {
                 audio.StopVoiceBox();                 // 真值两条出声分支都先掐掉上一条人声
                 voiceName = voiceKind == Voice3D && soundID >= 100001 ? $"se{soundID}" : $"se{textId}";
-                if (data.ResolveAudio(voiceName) == null) voiceName = null;
+                if (data.ResolveVoice(voiceName) == null) voiceName = null;
                 else voiceDur = voiceKind == Voice2D ? audio.PlayVoice(voiceName) : audio.PlayVoice3D(voiceName);
             }
             // 已播放剧本（CanvasLog）：一句一条，带说话人与可重播的语音
@@ -1168,7 +1167,7 @@ namespace TkfmPlayer
                 page = pageCache[key];
             }
             if (page.Root != null) page.Root.SetActive(true);
-            page.LogFn = LogFn;   // SpineAudioEvent 在 CreatePageIntoCache 里已挂一次，避免重复 +=
+            page.LogFn = LogFn;   // SpineCgEvent 在 CreatePageIntoCache 里已挂一次，避免重复 +=
             stage.AttachPage(page);
             if (page.SAnim != null) page.SAnim.timeScale = 1;   // 速度走 animDt（dt×Speed），见 SetSpeedK 注释
             var b = stage.pageBounds;
@@ -1464,7 +1463,7 @@ namespace TkfmPlayer
                 case 61: AddBullet(args); break;
                 case 10: audio.PlayBgm(args[0]); break;
                 case 11: if (args[0] != 0) audio.PlaySfx($"se{args[0]}", 0.8f); break;
-                case 29: audio.PlaySeLoop(args[0] != 0 ? args[0] : 1, args.Length > 1 ? args[1] : 0, args.Length > 2 ? args[2] : 0); break;
+                case 29: audio.SetSoundByPos(args[0], args.Length > 1 ? args[1] : 0, args.Length > 2 ? args[2] : 0); break;
                 case 30:
                     if (!cgModeOpen) { LogFn("[voice3d] 非 CG 模式（mIsCgMode=false），跳过"); break; }
                     audio.PlayLoopVoice(args[0]); break;

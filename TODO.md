@@ -134,9 +134,35 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
   任何环境出现 `censorRemain > 0` 即在启动日志报警。
 
 ### B3 音效播放逻辑可能有误，或音效缓存逻辑有误
-- 现象：实机音效播放/缓存行为可疑。
-- 状态：待查。
-- 备注：本轮不动。
+- 现象：实机音效播放/缓存行为可疑。部分 CG 的「抽插循环音效」出现后不消失，直到 CG 停止播放。
+- 状态：**已修复（2026-11-11，代码 + 全量音频数据 + 无头验证全绿），待真机听感验收**。全文
+  `work/out/B3-音效循环不消失-根因-2026-11-11.md`（§8 实施记录）。
+- 验收：Unity batchmode 编译无 `error CS`；`CgPlayerProbe` **203 PASS / 0 FAIL**
+  （B3 相关 8 项全过，含索引撞键优先级）；无头回放 savg10011 见
+  `out/cli_b3_10011_v2.log` —— op29 只登记、spine 事件按 posID 随机一次性、
+  注销后静默、无 `[sfx] 缺少`、无 `se-loop` 常驻轨。
+- 根因（两条独立缺陷叠加）：
+  1. **op29 `DoSetSoundByPos` 语义错**。真值只写 `mSoundByPosDic[posID] = TPosSound(idS,idE)`
+     （`0x216bdac` 全程无 PlaySound），由 spine 事件触发 `GSpineCGObj.OnEvent`（事件名末段取号 −1）
+     → `UI_Avg.OnCgEvent`（`0x2170674`）→ `TPosSound.SoundID`（`0x2186c44` = `Random.Range(idS,idE)`）
+     → `AudioSys.PlaySound_2` **播一次**。播放器却实现成"立刻开一条循环轨"
+     （`CgRunner.cs:758` → `CgAudioSys.PlaySeLoop`），而 602 个含 op29 的剧本里
+     **378 个从头到尾不发 `op29[posID,0,0]`**（真值不需要停），因此响到剧本/CG 结束；
+     176 个的 id 段落在已导出文件里 → 可闻。
+  2. **音频索引键冲突（结果脆弱，非听感主因）**：`CgData.AudioKeyOf` 去目录去扩展名，
+     `audio/se1953.wav`(4.54s 早期遗留) 与 `audio/voice/se1953.mp3`(26.958s)
+     撞同一个 key，谁生效只看 manifest 插入顺序。
+     > 更正：全量导出后核实 26.958s 那份是 `sound19_assets_all_*.bundle` 里裸名 `se1953` 的
+     > **音效本体，不是对白语音**；台词恒为 `se<7 位 textId>_jp`。初查结论"循环 27 秒台词"作废。
+- 同批缺陷（均已随本轮修掉）：循环轨加 `loopReq` 请求号作废在途加载；spine 事件改为
+  只在 posID 已登记时响、不再读 `e.Data.AudioPath`；`op29[0,…]` 不再改写成 ch1；
+  op30 `id<100001` 走淡停 + `Tick` 闪避（等价 `FadeoutLoopVoice`）；`StopEverything` 清登记表。
+- 数据：全量音频导出完成（30881/31887 命中，28645 条新写，1.47GB）；`export_voice.py` 的
+  op29 改为导出整段 `[idS,idE]`（真值是区间随机，只导两端会有一半触发静音）；
+  `playerdata/manifest.json` 的 audio 已同步到 30907 条（备份 `.bak_b3`）。
+- 下一步：设备连上后跑 `python work/tools/pack_apk_payload.py --install`
+  （脚本会从 playerdata manifest 重建载荷并把全量音频链接进去），再验收
+  savg10011 / savg10012 / savg10043 的听感；`soundLayer` / `actorIdx` 维度仍未建模（语料暂不触发）。
 
 ---
 
