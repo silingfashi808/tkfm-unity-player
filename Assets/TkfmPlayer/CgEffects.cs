@@ -13,6 +13,7 @@ namespace TkfmPlayer
     {
         public CgStage stage;
         public CgCameraFx camFx;
+        public CgActors actors;                      // op12 mode20 写 mActorParentTrans（docs §5.3）
         public Func<double, Task> SleepMs;           // Runner 注入（快进压缩语义）
         public Action ClearTalkText;                 // op9 的 ClearTalk 等价物
         public Action<string> LogFn = s => { };
@@ -275,7 +276,9 @@ namespace TkfmPlayer
                 case 20:
                 {
                     /* D11（docs §10.1）：mode 20 读 args[9] → 要求 argc>=10（0x2169894 `cmp #9; b.ls`）。
-                     * 旧实现无门槛，缺参时用 0 兜底继续跑。语料恒 10，0 命中，属补齐真值。 */
+                     * docs §5.3：pos1=(args1,args2)、pos2=(args3,args4) 不除 100；
+                     * scale1/2=(args5/100,args6/100)；先写 pos1/scale1，再按 args7(ease)/args8(ms)
+                     * 补间到 pos2/scale2；args9 只作推进延迟。落点 mActorParentTrans。 */
                     if (args.Length < 10)
                     {
                         LogFn($"[eff] {name} argc={args.Length} < 10（游戏 cmp #9; b.ls → 抛 IndexOutOfRange 卡住；"
@@ -284,7 +287,9 @@ namespace TkfmPlayer
                     }
                     float tweenMs = Math.Max(0, args[8]);
                     float delayMs = Math.Max(0, args[9]);
-                    LogFn($"[eff] {name} 补间={tweenMs}ms ease={args[7]} 推进延迟={delayMs}ms（作用于 AVG 角色层，不做）");
+                    LogFn($"[eff] {name} 补间={tweenMs}ms ease={args[7]} 推进延迟={delayMs}ms");
+                    actors?.MoveAndScale(args[1], args[2], args[3], args[4],
+                        args[5] / 100f, args[6] / 100f, args[7], tweenMs);
                     if (delayMs > 0) await Sleep(delayMs);
                     return;
                 }

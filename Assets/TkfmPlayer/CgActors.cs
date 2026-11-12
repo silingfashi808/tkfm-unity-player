@@ -37,18 +37,28 @@ namespace TkfmPlayer
         public string assetName;               // cb10009_0（装载名）
         public GameObject Root;                // gObj（+0x20，Show/Hide 的 SetActive 对象）
         public Transform transChar;            // +0x60（op17 的 LocalMove_3/LocalSize2D 目标）
+        public Transform transModel;           // +0x68（op32 翻转的 set_localEulerAngles 目标）
         public SkeletonAnimation SAnim;        // charSkeletonAni（+0x28）
         public bool visible;                   // SetGobjActive 的当前值
         public bool isNowTalker;               // +0xE4（SetColor 的 ×0.5 因子；op1 DoTalk 的
                                                // SetTalkState 循环驱动，2026-11-07 接线：
                                                // 说话者原色、其余 ×0.5，ctor 初始 false=暗态）
         public Color setColor = Color.white;   // SetColor 的缓存（+0x84..0x94）
+        public int nowEmoID;                   // +0xD8（ChangeEmo 的旧表情 id）
 
         public CgTween mover, scaler;          // op17 的位移/缩放（游戏不 Kill 旧的，播放器按
                                                // "新补间覆盖"单槽处理——视觉等价，语料无叠发场景）
         public Vec moverTo, scalerTo;
         public CgTween fader;                  // op2 的 FadeAlpha（skeleton.A from→to）
         public float fadeFrom, fadeTo;
+        public CgTween rotater;                // op56 的 DoCharRotate 补间
+        public Vec rotaterTo;
+        public Vec oriPos;                     // +0x78（DoShowActor 写入的基准位置）
+        // op13 kind1/2 的位移基准 + kind3/4 的 actor 震动（VibrateEff 等价）
+        public bool shaking;
+        public double shakeT0, shakeDur, shakeNextJitter;
+        public float shakeRange;
+        public Vec shakeBase;
         public bool pendingHide;               // 淡出/滑出补间完成后 SetActive(false)
     }
 
@@ -59,6 +69,12 @@ namespace TkfmPlayer
         public bool ManualSim;                 // 无头：spine Update 手动泵（同粒子坑）
 
         Transform actorParent;                 // mActorParentTrans（0x1C8）
+        public Transform ActorParentTransform => actorParent;   // 探针/单测读取 op12 mode20 落点
+        // op12 mode20（MoveAndScale）的 mActorParentTrans 补间槽。游戏给父节点写
+        // localPosition/localScale，播放器的父节点带 1600/2688 桥接缩放，所以存进来的
+        // 数值在写入前统一乘 UiK（见 MoveAndScale）。
+        CgTween parentMover, parentScaler;
+        Vec parentMoverTo, parentScalerTo;
         readonly List<AssetBundle> bundles = new List<AssetBundle>();
         // 角色 prefab 名 -> 资产路径 / 所在 bundle（小写；GetAllAssetNames 返回的就是小写路径）。
         // 2026-11-06：旧实现把 bundles/ 里**所有** cb* 都 LoadAllAssets<GameObject> 建索引，
@@ -122,6 +138,10 @@ namespace TkfmPlayer
                 actor.transChar.localScale = Vector3.one;
                 actor.SAnim = actor.Root.GetComponentInChildren<SkeletonAnimation>(true);
                 if (actor.SAnim != null && !actor.SAnim.valid) actor.SAnim.Initialize(true);
+                // GSpineCharObj.transModel（+0x68）：op32 Turn 的 set_localEulerAngles 落点。
+                // cb prefab 里是 SkeletonAnimation 所在的子节点；找不到就回退骨架节点本身。
+                actor.transModel = FindDeep(actor.Root.transform, "transModel")
+                                   ?? (actor.SAnim != null ? actor.SAnim.transform : actor.transChar);
                 actor.Root.SetActive(false);   // CreateActor 只创建不 Show（显隐归 op2）
                 actor.visible = false;
                 LogFn($"[actor] 装载 {actor.assetName}（charID={actor.charID} cloth={actor.cloth}）sanim={actor.SAnim != null}");
@@ -145,6 +165,12 @@ namespace TkfmPlayer
             foreach (var a in list)
                 if (a.Root != null) UnityEngine.Object.DestroyImmediate(a.Root);
             list.Clear();
+            parentMover = null; parentScaler = null;
+            if (actorParent != null)
+            {
+                actorParent.localPosition = Vector3.zero;
+                actorParent.localScale = new Vector3(UiK, UiK, 1f);
+            }
         }
 
         // GetBigSpineChar 的名字解析：charID→cb 编号（角色表 [未取到] 的两层近似）+ 存在性回退
@@ -239,6 +265,28 @@ namespace TkfmPlayer
         {
             t.gameObject.layer = layer;
             for (int i = 0; i < t.childCount; i++) SetLayer(t.GetChild(i), layer);
+        }
+
+        static Transform FindDeep(Transform t, string name)
+        {
+            if (t == null) return null;
+            if (t.name == name) return t;
+            for (int i = 0; i < t.childCount; i++)
+            {
+                var r = FindDeep(t.GetChild(i), name);
+                if (r != null) return r;
+            }
+            return null;
+        }
+
+        // "Emo_003" / "Blush_02" / "Slot_07" 的数字后缀（前缀由调用方匹配）
+        static int TrailingInt(string name)
+        {
+            int i = name.Length;
+            while (i > 0 && (name[i - 1] < '0' || name[i - 1] > '9')) i--;
+            int j = i;
+            while (j > 0 && name[j - 1] >= '0' && name[j - 1] <= '9') j--;
+            return int.TryParse(name.Substring(j, i - j), out int v) ? v : -1;
         }
 
         // CheckIdxInAyRange 等价：op 的 actorIdx 都要 -10（docs §5.8）
@@ -356,6 +404,300 @@ namespace TkfmPlayer
                 LogFn($"[op66] {a.assetName} color BGRA #{(uint)bgra:x8}");
             }
             ApplyColor(a, c);
+        }
+
+        // ---------------------------------------------------------------- op3 / op4 / op18 / op19 / op32 / op56
+
+        /* op3 DoActorEmotion @0x2167134：CheckIdxInAyRange(actorIdx-10) → GSpineCharObj.ChangeEmo(emoID, closeBlush)。
+         * ChangeEmo @0x2860868 不做骨骼动画，只查 emoSlotIdxDic / blushSlotIdxDic（cb 骨架按槽位名建表：
+         * .skel 里是 Emo_001..Emo_007、Blush_xx）把旧/新表情槽的 Slot.A 置 0/1。播放器没有原始的
+         * 字典构建代码，按同名槽位直接匹配（两个字典的键就是 emoID）。 */
+        public double ChangeEmo(int actorIdx, int emoID, bool closeBlush)
+        {
+            var a = InRange(actorIdx);
+            if (a?.SAnim?.skeleton == null) return -1;
+            var slots = a.SAnim.skeleton.Slots;
+            int n = 0;
+            for (int i = 0; i < slots.Count; i++)
+            {
+                var s = slots.Items[i];
+                var name = s.Data.Name;
+                if (name.StartsWith("Emo_"))
+                {
+                    int id = TrailingInt(name);
+                    if (id < 0) continue;
+                    if (id == emoID)
+                    {
+                        if (s.Attachment == null) SetupAttachment(a, i);
+                        s.A = 1f;
+                        n++;
+                    }
+                    else s.A = 0f;
+                }
+                else if (closeBlush && name.StartsWith("Blush_"))
+                {
+                    s.A = 0f;
+                }
+            }
+            a.nowEmoID = emoID;
+            LogFn($"[op3] {a.assetName} emo={emoID} closeBlush={closeBlush} 命中表情槽 {n} 个");
+            return 0;   // 真值块尾 b 0x2164844 = ++ 后 return，不阻塞
+        }
+
+        /* op4 DoActorSpItem @0x2167290 → GSpineCharObj.SetSlot(slotID, isShow, mosaic:false)
+         * SetSlot @0x28615cc 先查 otherSlotIdxDic（键为 slotID），再按 show 置 Slot.A / 装 setup 附件。
+         * cb 骨架的普通部件槽命名不在已恢复的格式串里，按 Slot_/Item_/Sp_/Other_ 四种前缀匹配。 */
+        public double SetSpItem(int actorIdx, int slotID, bool show)
+        {
+            var a = InRange(actorIdx);
+            if (a?.SAnim?.skeleton == null) return -1;
+            var slots = a.SAnim.skeleton.Slots;
+            string[] prefixes = { "Slot_", "Item_", "Sp_", "Other_" };
+            for (int i = 0; i < slots.Count; i++)
+            {
+                var s = slots.Items[i];
+                var name = s.Data.Name;
+                bool match = false;
+                foreach (var p in prefixes)
+                    if (name.StartsWith(p) && TrailingInt(name) == slotID) { match = true; break; }
+                if (!match) continue;
+                if (show)
+                {
+                    if (s.Attachment == null) SetupAttachment(a, i);
+                    s.A = 1f;
+                }
+                else s.A = 0f;
+                LogFn($"[op4] {a.assetName} slot={slotID}({name}) {(show ? "show" : "hide")}");
+                return 0;   // ++ 后 return
+            }
+            LogFn($"[op4] {a.assetName} 找不到 slotID={slotID} 的部件槽，忽略");
+            return 0;
+        }
+
+        // GSpineCharObj.PlayAni @0x2861350：aniID>9 走 string.Format("Act_{0:D2}", aniID)；
+        // <=9 走骨架自带的默认待机动画（元数据里同时存在 AVG_Idle / Idle / Idle_02 字面量）。
+        static string FindAni(CgActor a, int aniID, bool allowDefault)
+        {
+            var data = a.SAnim?.skeleton?.Data;
+            if (data == null) return null;
+            string[] names = aniID <= 9
+                ? new[] { "AVG_Idle", "Idle", "Idle_02", $"Act_{aniID:D2}", $"Act_{aniID}" }
+                : new[] { $"Act_{aniID:D2}", $"Act_{aniID}" };
+            foreach (var n in names)
+                if (data.FindAnimation(n) != null) return n;
+            return allowDefault && data.Animations.Count > 0 ? data.Animations.Items[0].Name : null;
+        }
+
+        /* op18 DoActorPlayAni @0x2167424 → DoActorPlayAni(actorIdx, aniID, idleID)：
+         * 播 Act_<aniID>，idleID>0 时排队循环待机（GSpineCharObj.PlayIdle）。块尾 ++ 后 return。 */
+        public double PlayAni(int actorIdx, int aniID, int idleID)
+        {
+            var a = InRange(actorIdx);
+            if (a?.SAnim?.state == null) return -1;
+            string name = FindAni(a, aniID, false);
+            if (name == null) { LogFn($"[op18] {a.assetName} 缺动画 Act_{aniID:D2}，忽略"); return 0; }
+            var e = a.SAnim.state.SetAnimation(0, name, false);
+            if (e != null) e.TimeScale = 1f;
+            string iname = idleID > 0 ? FindAni(a, idleID, false) : null;
+            if (iname != null)
+            {
+                var ie = a.SAnim.state.AddAnimation(0, iname, true, 0);
+                if (ie != null) ie.MixDuration = 0f;
+            }
+            LogFn($"[op18] {a.assetName} ani={name} idle={(iname ?? "-")}");
+            return 0;   // ++ 后 return
+        }
+
+        /* op19 DoActorSetCharSkin @0x2167560 → GSpineCharObj.SetSkin @0x28614a8：
+         * skinID.ToString() → String.Format(格式串, str) → Skeleton.SetSkin(name)。
+         * 元数据里角色皮肤格式串是 "Lv{0}"（不是 CG 页的 Face_{0:D2}）；实测 cb 骨架
+         * 皮肤表固定为 default/Lv1/Lv2/Lv3（TmpSkinProbe 对 cb10011/10196/10130/10202 取证）。
+         * 0 → default；1..3 → Lv1..Lv3。 */
+        public double SetCharSkin(int actorIdx, int skinID)
+        {
+            var a = InRange(actorIdx);
+            var sk = a?.SAnim?.skeleton;
+            if (sk == null) return -1;
+            string[] names = skinID > 0
+                ? new[] { $"Lv{skinID}", $"Lv{skinID:D2}", "default" }
+                : new[] { "default" };
+            foreach (var n in names)
+            {
+                var skin = sk.Data.FindSkin(n);
+                if (skin == null) continue;
+                sk.SetSkin(skin);
+                for (int i = 0; i < sk.Slots.Count; i++) SetupAttachment(a, i);
+                a.SAnim.state.Apply(sk);
+                LogFn($"[op19] {a.assetName} skin={n}");
+                return 0;
+            }
+            LogFn($"[op19] {a.assetName} 缺皮肤 Lv{skinID}，忽略");
+            return 0;
+        }
+
+        void SetupAttachment(CgActor a, int slotIndex)
+        {
+            var sk = a.SAnim.skeleton;
+            var slot = sk.Slots.Items[slotIndex];
+            var att = slot.Data.AttachmentName;
+            slot.Attachment = string.IsNullOrEmpty(att) ? null : sk.GetAttachment(slotIndex, att);
+        }
+
+        /* op32 DoCharScaleSet @0x216acb4（方法名是 ScaleSet，实际落点是
+         * Transform.set_localEulerAngles @0x4A59D10）：arg>0 → 180°、否则 0°，
+         * 写到 transModel（GSpineCharObj+0x68）的 X/Y 欧拉角，即左右/上下翻转。
+         * 块尾 ++ 后递归 DoAvgEvt（立即推进，不阻塞）。 */
+        public double Flip(int actorIdx, int flipX, int flipY)
+        {
+            var a = InRange(actorIdx);
+            if (a?.transModel == null) return -1;
+            float x = flipY > 0 ? 180f : 0f;   // 寄存器顺序：s0 来自 arg1、s1 来自 arg0
+            float y = flipX > 0 ? 180f : 0f;
+            a.transModel.localEulerAngles = new Vector3(x, y, 0f);
+            LogFn($"[op32] {a.assetName} flip=({flipX},{flipY}) → euler({x:F0},{y:F0},0)");
+            return 0;
+        }
+
+        /* op56 DoCharRotate @0x216a984：KillRotateTween → mTempV3=(0,0,angle) →
+         * 按 setMode 0..4 直接写或补间 transChar.localEulerAngles；尾 GoNextWait(nextCmdTime,true)：
+         * next<=0 立即推进，next>0 等 max(next,0.2)s。 */
+        public double Rotate(int actorIdx, float angle, int setMode, int ease, float moveSec, float nextSec)
+        {
+            var a = InRange(actorIdx);
+            if (a?.transChar == null) return -1;
+            a.rotater = null;
+            var to = Vec.Of(0f, 0f, angle);
+            if (setMode == 0 || moveSec <= 0)
+            {
+                a.transChar.localEulerAngles = new Vector3(0f, 0f, angle);
+            }
+            else
+            {
+                var from = a.transChar.localEulerAngles;
+                /* DoCharRotate 0xc1c146 跳表：mode1 单次；mode2 SetLoops(-1, Restart)；
+                 * mode3 SetLoops(-1, Yoyo)；mode4 SetLoops(-1, Incremental)。
+                 * 越界 mode 在方法入口 cmp #4; b.hi 直接跳到 GoNextWait，不建补间。 */
+                int loop = setMode == 2 ? CgLoop.Restart
+                         : setMode == 3 ? CgLoop.Yoyo
+                         : setMode == 4 ? CgLoop.Incr
+                         : CgLoop.None;
+                if (setMode > 4)
+                {
+                    LogFn($"[op56] mode={setMode} 越界（真值不建补间），保持当前角度");
+                    return nextSec > 0 ? Math.Max(nextSec, 0.2f) * 1000.0 : 0;
+                }
+                a.rotater = new CgTween
+                {
+                    t0 = CgCameraFx.ClockMs, dur = Math.Max(1, moveSec * 1000.0),
+                    ease = ease, loop = loop,
+                    from = Vec.Of(from.x, from.y, from.z), to = to,
+                };
+                a.rotaterTo = to;
+            }
+            LogFn($"[op56] {a.assetName} rotZ={angle:F1}° mode={setMode} ease={ease} "
+                  + $"move={moveSec:F3}s next={nextSec:F3}s");
+            return nextSec > 0 ? Math.Max(nextSec, 0.2f) * 1000.0 : 0;
+        }
+
+        /* op13 DoActorMovement(int[] praAy) @0x2169fd0：参数槽 = [actorIdx, actKind, praVal, moveTime(ms), nextCmdTime(ms)]。
+         * actKind 由 0xc1c142 四路跳表分发（已逐分支反汇编）：
+         *  1 → KillActorMover → transChar.localPosition = oriPos → LocalMove_5(oriPos + (0,-0.045,0),
+         *      moveTime, mTweenEaseCurveAy[praVal]) → GoNextWait(next, false)
+         *  2 → 同上，但目标 = oriPos + (100,0,0)
+         *  3 → VibrateEff.SetShakeDuration(moveTime, praVal*GConst.DIV_100(0.01), cb)（一次性震动，回调推进）
+         *  4 → VibrateEff.SetVibrateSwitch(praVal*0.01, 0.2, 5) → 立即 ++ 递归，不等待
+         * 缺省：moveTime<=0 → 1.0s；next<=0 → 0.2s（0xbe1aac / 0xbe1a38 常量）。
+         * mTweenEaseCurveAy 是 UI_Avg prefab 上的 AnimationCurve 数组，运行数据未随 playerdata 导出；
+         * 这里用线性 ease 代替（只影响插值节奏，不影响终点与推进时刻）。 */
+        public double MoveActor(int actorIdx, int actKind, int praVal, float moveSec, float nextSec)
+        {
+            var a = InRange(actorIdx);
+            if (a == null || a.transChar == null) return -1;
+            if (moveSec <= 0) moveSec = 1f;
+            if (nextSec <= 0) nextSec = 0.2f;
+            float range = praVal * 0.01f;              // GConst.DIV_100
+            switch (actKind)
+            {
+                case 1:
+                case 2:
+                {
+                    a.mover = null;
+                    a.shaking = false;
+                    var from = Vec.Of(a.oriPos.x, a.oriPos.y, a.oriPos.z);
+                    var to = actKind == 1
+                        ? Vec.Of(a.oriPos.x, a.oriPos.y - 0.045f, a.oriPos.z)
+                        : Vec.Of(a.oriPos.x + 100f, a.oriPos.y, a.oriPos.z);
+                    a.transChar.localPosition = new Vector3(from.x, from.y, from.z);   // 先归位
+                    a.mover = new CgTween
+                    {
+                        t0 = CgCameraFx.ClockMs, dur = Math.Max(1, moveSec * 1000.0),
+                        ease = 1, loop = CgLoop.None, from = from, to = to,
+                    };
+                    a.moverTo = to;
+                    LogFn($"[op13] {a.assetName} kind={actKind} oriPos=({from.x:F2},{from.y:F2}) "
+                          + $"→({to.x:F2},{to.y:F2}) {moveSec:F3}s");
+                    return Math.Max(nextSec, 0.2f) * 1000.0;   // GoNextWait(next,false) 恒 Invoke(max(next,0.2))
+                }
+                case 3:
+                    StartActorShake(a, range, moveSec);       // SetShakeDuration：一次性，回调推进
+                    LogFn($"[op13] {a.assetName} kind=3 shake range={range:F2} {moveSec:F3}s");
+                    return moveSec * 1000.0;
+                case 4:
+                    /* SetVibrateSwitch(range, vibTime=0.2, speed=5)：一次性 0.2s 震动，
+                     * 结束由 VibrateEff.mTimeDuration 到期停止；外层立即 ++ 递归，不等震动。 */
+                    StartActorShake(a, range, 0.2f);
+                    LogFn($"[op13] {a.assetName} kind=4 vibrate range={range:F2} 0.2s（立即推进）");
+                    return 0;
+                default:
+                    LogFn($"[op13] {a.assetName} kind={actKind} 不在 1..4，忽略");
+                    return 0;
+            }
+        }
+
+        void StartActorShake(CgActor a, float range, float durSec)
+        {
+            a.shakeBase = Vec.Of(a.transChar.localPosition.x, a.transChar.localPosition.y, a.transChar.localPosition.z);
+            a.shakeRange = Math.Max(0f, range);
+            a.shakeT0 = CgCameraFx.ClockMs;
+            a.shakeDur = Math.Max(1, durSec * 1000.0);
+            a.shakeNextJitter = a.shakeT0;
+            a.shaking = true;
+        }
+
+        /* op12 mode20 MoveAndScale（docs §5.3）：args[1..4] 是 pos1/pos2（游戏 UI 像素，
+         * 不 /100），args[5]/args[6] 是 scale1/scale2（/100），先写 pos1/scale1，
+         * 再按 args[7](ease) / args[8](ms) 补间到 pos2/scale2；args[9] 只作推进延迟。
+         * 播放器的 mActorParentTrans 带 UiK 桥接，所以位置/缩放都乘 UiK 后写入。 */
+        public void MoveAndScale(float x1, float y1, float x2, float y2, float s1, float s2, int ease, float ms)
+        {
+            if (actorParent == null) return;
+            parentMover = null; parentScaler = null;
+            actorParent.localPosition = new Vector3(x1 * UiK, y1 * UiK, 0f);
+            actorParent.localScale = new Vector3(s1 * UiK, s1 * UiK, 1f);
+            var toPos = Vec.Of(x2 * UiK, y2 * UiK, 0f);
+            var toScale = Vec.Of(s2 * UiK, s2 * UiK, 1f);
+            if (ms > 0)
+            {
+                parentMover = new CgTween
+                {
+                    t0 = CgCameraFx.ClockMs, dur = ms, ease = ease, loop = CgLoop.None,
+                    from = Vec.Of(x1 * UiK, y1 * UiK, 0f), to = toPos,
+                };
+                parentMoverTo = toPos;
+                parentScaler = new CgTween
+                {
+                    t0 = CgCameraFx.ClockMs, dur = ms, ease = ease, loop = CgLoop.None,
+                    from = Vec.Of(s1 * UiK, s1 * UiK, 1f), to = toScale,
+                };
+                parentScalerTo = toScale;
+            }
+            else
+            {
+                actorParent.localPosition = new Vector3(toPos.x, toPos.y, toPos.z);
+                actorParent.localScale = new Vector3(toScale.x, toScale.y, toScale.z);
+            }
+            LogFn($"[op12:20] mActorParentTrans ({x1:F0},{y1:F0})→({x2:F0},{y2:F0}) "
+                  + $"scale {s1:F2}→{s2:F2} / {ms:F0}ms ease={ease}");
         }
 
         // ---------------------------------------------------------------- 说话者变暗（2026-11-07 补）
@@ -484,6 +826,7 @@ namespace TkfmPlayer
         void PlaceAndShow(CgActor a, float px, float py, float scaleX)
         {
             a.transChar.localPosition = new Vector3(px, py, 0);
+            a.oriPos = Vec.Of(px, py, 0);              // GSpineCharObj+0x78：DoShowActor 写入 showPos
             a.transChar.localScale = new Vector3(scaleX, scaleX, 1f);   // SetPosScale：localPosition+localScale
             bool wasActive = a.Root.activeSelf;
             a.Root.SetActive(true);
@@ -539,10 +882,35 @@ namespace TkfmPlayer
             }
         }
 
-        // 每帧：op17 补间 + spine 动画推进（ManualSim）。返回是否需要渲染。
+        // 每帧：op17/op56 补间 + spine 动画推进（ManualSim）。返回是否需要渲染。
         public bool Update(double now, float animDt)
         {
             bool dirty = false;
+            if (actorParent != null)
+            {
+                if (parentMover != null)
+                {
+                    var s = parentMover.At(now);
+                    var f = parentMover.from;
+                    actorParent.localPosition = new Vector3(
+                        f.x + (parentMoverTo.x - f.x) * s.k,
+                        f.y + (parentMoverTo.y - f.y) * s.k,
+                        f.z + (parentMoverTo.z - f.z) * s.k);
+                    if (s.done) parentMover = null;
+                    dirty = true;
+                }
+                if (parentScaler != null)
+                {
+                    var s = parentScaler.At(now);
+                    var f = parentScaler.from;
+                    actorParent.localScale = new Vector3(
+                        f.x + (parentScalerTo.x - f.x) * s.k,
+                        f.y + (parentScalerTo.y - f.y) * s.k,
+                        f.z + (parentScalerTo.z - f.z) * s.k);
+                    if (s.done) parentScaler = null;
+                    dirty = true;
+                }
+            }
             foreach (var a in list)
             {
                 if (a.Root == null) continue;
@@ -567,6 +935,36 @@ namespace TkfmPlayer
                         f.y + (a.scalerTo.y - f.y) * s.k,
                         f.z + (a.scalerTo.z - f.z) * s.k);
                     if (s.done) a.scaler = null;
+                    touched = true;
+                }
+                if (a.rotater != null && a.transChar != null)
+                {
+                    var s = a.rotater.At(now);
+                    var f = a.rotater.from;
+                    a.transChar.localEulerAngles = new Vector3(
+                        f.x + (a.rotaterTo.x - f.x) * s.k,
+                        f.y + (a.rotaterTo.y - f.y) * s.k,
+                        f.z + (a.rotaterTo.z - f.z) * s.k);
+                    if (s.done) a.rotater = null;
+                    touched = true;
+                }
+                if (a.shaking && a.transChar != null)
+                {
+                    /* op13 kind3/4 的 VibrateEff：每帧以 8 方向随机偏移写 localPosition，
+                     * 结束后 SetToOri 直接回原位。播放器用确定性双正弦代替 Random，
+                     * 频率≈11Hz，幅度 = praVal*0.01。 */
+                    if (now >= a.shakeT0 + a.shakeDur)
+                    {
+                        a.transChar.localPosition = new Vector3(a.shakeBase.x, a.shakeBase.y, a.shakeBase.z);
+                        a.shaking = false;
+                    }
+                    else
+                    {
+                        int k = list.IndexOf(a);
+                        float ox = Mathf.Sin((float)(now * 0.07) + k * 1.7f) * a.shakeRange;
+                        float oy = Mathf.Cos((float)(now * 0.09) + k * 2.3f) * a.shakeRange;
+                        a.transChar.localPosition = new Vector3(a.shakeBase.x + ox, a.shakeBase.y + oy, a.shakeBase.z);
+                    }
                     touched = true;
                 }
                 if (a.fader != null && a.SAnim != null && a.SAnim.skeleton != null)

@@ -1138,6 +1138,201 @@ public static class CgPlayerProbe
             }
         }
 
+        // ---------------- 新增 op 状态断言（2026-11-12，不再只靠日志）
+        int ai = runner.actors.list.FindIndex(x => x.Root != null && x.SAnim != null && x.SAnim.skeleton != null);
+        Check("actor 样本可用于 op3/4/13/18/19/32/56", ai >= 0, $"ai={ai} count={runner.actors.list.Count}");
+        if (ai >= 0)
+        {
+            var ac = runner.actors.list[ai];
+            var sk = ac.SAnim.skeleton;
+            int actorArg = ai + 10;
+
+            // op19：演员皮肤是 Lv{id}（cb 骨架 default/Lv1/Lv2/Lv3，已用 TmpSkinProbe 取证）
+            bool hasLv2 = sk.Data.FindSkin("Lv2") != null;
+            ex(19, new[] { actorArg, 2 });
+            Check("op19 SetCharSkin 2 → Lv2 真正换肤", hasLv2 && sk.Skin != null && sk.Skin.Name == "Lv2",
+                $"hasLv2={hasLv2} skin={sk.Skin?.Name}");
+
+            // op18：aniID<=9 走 AVG_Idle，>9 走 Act_XX（骨架里有 Act_11 则用它）
+            bool hasAct11 = sk.Data.FindAnimation("Act_11") != null;
+            int ani = hasAct11 ? 11 : 1;
+            ex(18, new[] { actorArg, ani, 0 });
+            string want = hasAct11 ? "Act_11" : "AVG_Idle";
+            string got = ac.SAnim.state.GetCurrent(0)?.Animation?.Name;
+            Check("op18 PlayCharAni 真正改动画", got == want, $"want={want} got={got}");
+
+            // op3：找出一个 Emo_XX 槽，切到它后 Slot.A 必须为 1，旧表情槽归 0
+            int emoSlot = -1, emoId = -1;
+            for (int i = 0; i < sk.Slots.Count; i++)
+            {
+                var nm = sk.Slots.Items[i].Data.Name;
+                if (!nm.StartsWith("Emo_")) continue;
+                int id = 0; bool okNum = int.TryParse(new string(nm.SkipWhile(c => !char.IsDigit(c)).TakeWhile(char.IsDigit).ToArray()), out id);
+                if (okNum && id > 0) { emoSlot = i; emoId = id; break; }
+            }
+            if (emoSlot >= 0)
+            {
+                ex(3, new[] { actorArg, emoId, 1 });
+                bool on = sk.Slots.Items[emoSlot].A >= 0.999f;
+                int other = -1;
+                for (int i = 0; i < sk.Slots.Count; i++)
+                {
+                    var nm = sk.Slots.Items[i].Data.Name;
+                    if (i != emoSlot && nm.StartsWith("Emo_") && sk.Slots.Items[i].A < 0.001f) { other = i; break; }
+                }
+                Check("op3 ChangeEmo 只点亮目标 Emo 槽、旧槽归零", on && other >= 0,
+                    $"emoId={emoId} slot={sk.Slots.Items[emoSlot].Data.Name} A={sk.Slots.Items[emoSlot].A:F2}");
+            }
+            else Check("op3 ChangeEmo", false, "骨架无 Emo_ 槽");
+
+            // op4：找一个 Slot_XX 槽，hide/show 真正切 Slot.A
+            int spSlot = -1, spId = -1;
+            for (int i = 0; i < sk.Slots.Count; i++)
+            {
+                var nm = sk.Slots.Items[i].Data.Name;
+                if (!nm.StartsWith("Slot_")) continue;
+                int id = 0; bool okNum = int.TryParse(new string(nm.SkipWhile(c => !char.IsDigit(c)).TakeWhile(char.IsDigit).ToArray()), out id);
+                if (okNum) { spSlot = i; spId = id; break; }
+            }
+            if (spSlot < 0)
+            {
+                // 当前剧本的 cb（10009/10011）没有 Slot_XX；换一个带 Slot_ 的 cb10196 取样。
+                runner.actors.Load(new[] { new[] { 50196, 0 } });
+                if (runner.actors.list.Count > 0 && runner.actors.list[0].SAnim != null)
+                {
+                    ac = runner.actors.list[0];
+                    sk = ac.SAnim.skeleton;
+                    actorArg = 10;
+                    for (int i = 0; i < sk.Slots.Count; i++)
+                    {
+                        var nm = sk.Slots.Items[i].Data.Name;
+                        if (!nm.StartsWith("Slot_")) continue;
+                        int id = 0; bool okNum = int.TryParse(new string(nm.SkipWhile(c => !char.IsDigit(c)).TakeWhile(char.IsDigit).ToArray()), out id);
+                        if (okNum) { spSlot = i; spId = id; break; }
+                    }
+                }
+            }
+            if (spSlot >= 0)
+            {
+                ex(4, new[] { actorArg, spId, 0 });
+                bool hidden = sk.Slots.Items[spSlot].A < 0.001f;
+                ex(4, new[] { actorArg, spId, 1 });
+                bool shown = sk.Slots.Items[spSlot].A >= 0.999f && sk.Slots.Items[spSlot].Attachment != null;
+                Check("op4 SetSpItem hide/show 真正切槽", hidden && shown,
+                    $"slot={sk.Slots.Items[spSlot].Data.Name} hidden={hidden} shown={shown}");
+            }
+            else Check("op4 SetSpItem", false, "骨架无 Slot_ 槽");
+
+            // op32：DoCharScaleSet 实际是 transModel 的 localEulerAngles 翻转（arg>0→180）
+            ac.transModel.localEulerAngles = Vector3.zero;
+            ex(32, new[] { actorArg, 1, -1 });
+            var e32 = ac.transModel.localEulerAngles;
+            Check("op32 Flip 写 transModel euler(0,180,0)", Mathf.Abs(e32.y - 180f) < 0.5f && Mathf.Abs(e32.x) < 0.5f,
+                $"euler=({e32.x:F1},{e32.y:F1},{e32.z:F1})");
+
+            // op56：args1 经 DIV_100 后是角度；mode0 直接写 transChar Z
+            ex(56, new[] { actorArg, 9000, 0, 1, 0, 0 });
+            float rotZdeg = ac.transChar.localEulerAngles.z;
+            Check("op56 CharRotate 9000 → 90°", Mathf.Abs(Mathf.DeltaAngle(0f, rotZdeg) - 90f) < 0.5f, $"rz={rotZdeg:F2}");
+            ex(56, new[] { actorArg, 9000, 2, 1, 400, 0 });
+            Check("op56 mode2 = SetLoops(-1, Restart)", ac.rotater != null && ac.rotater.loop == CgLoop.Restart,
+                $"loop={ac.rotater?.loop}");
+            ex(56, new[] { actorArg, 9000, 3, 1, 400, 0 });
+            Check("op56 mode3 = SetLoops(-1, Yoyo)", ac.rotater != null && ac.rotater.loop == CgLoop.Yoyo,
+                $"loop={ac.rotater?.loop}");
+            ex(56, new[] { actorArg, 9000, 4, 1, 400, 0 });
+            Check("op56 mode4 = SetLoops(-1, Incremental)", ac.rotater != null && ac.rotater.loop == CgLoop.Incr,
+                $"loop={ac.rotater?.loop}");
+
+            // op13：kind2 归位到 oriPos 再向 +100 位移；kind3/4 进入震动状态
+            ex(2, new[] { actorArg, 1, 1, 100, 0, 0, 1 });
+            double w13 = Convert.ToDouble(ex(13, new[] { actorArg, 2, 0, 400, 0 }));
+            bool moverSet = ac.mover != null;
+            for (int k = 0; k < 40; k++) s.Frame(1f / 60f);
+            float dx = ac.transChar.localPosition.x - ac.oriPos.x;
+            Check("op13 kind2 LocalMove 到 oriPos+100 且等待推进", moverSet && Mathf.Abs(dx - 100f) < 1f && w13 >= 190,
+                $"mover={moverSet} dx={dx:F1} wait={w13:F0}ms");
+            ex(13, new[] { actorArg, 3, 500, 300, 0 });
+            Check("op13 kind3 一次性震动状态", ac.shaking && Mathf.Abs(ac.shakeRange - 5f) < 0.01f,
+                $"shaking={ac.shaking} range={ac.shakeRange:F2}");
+            for (int k = 0; k < 30; k++) s.Frame(1f / 60f);
+            Check("op13 kind3 震动结束后回原位", !ac.shaking, $"shaking={ac.shaking}");
+            ex(13, new[] { actorArg, 4, 1000, 0, 0 });
+            Check("op13 kind4 SetVibrateSwitch 立即推进并进入震动", ac.shaking && runner.actors != null,
+                $"shaking={ac.shaking} range={ac.shakeRange:F2}");
+            ac.shaking = false;
+        }
+
+        // op12 mode20：真正写 mActorParentTrans 的 localPosition/localScale
+        {
+            float k = CgActors.UiK;
+            Spin(fx.OpScreenEffect(new[] { 20, 100, 200, 300, 400, 200, 250, 0, 0, 0 }));
+            var ap = runner.actors.ActorParentTransform;
+            bool ok = ap != null
+                && Mathf.Abs(ap.localPosition.x - 300f * k) < 0.5f
+                && Mathf.Abs(ap.localPosition.y - 400f * k) < 0.5f
+                && Mathf.Abs(ap.localScale.x - 2.5f * k) < 0.001f;
+            Check("op12 mode20 MoveAndScale 写 mActorParentTrans", ok,
+                ap == null ? "parent=null" : $"pos={ap.localPosition} scale={ap.localScale.x:F3} k={k:F4}");
+        }
+
+        // op6 StepJump：内存剧本，pc 必须落到目标 step；不存在则失败
+        {
+            var sc = new List<int[]>
+            {
+                new[] { 1, 1, 0 }, new[] { 2, 1, 0 }, new[] { 3, 6, 4 }, new[] { 4, 1, 0 }, new[] { 5, 1, 0 },
+            };
+            bool okJump = runner.ProbeStepJump(sc, 2, 4);
+            bool badJump = runner.ProbeStepJump(sc, 2, 99);
+            Check("op6 StepJump 跳转到目标 step", okJump, "pc→step4");
+            Check("op6 StepJump 目标不存在时失败", !badJump, "step99");
+        }
+
+        // op65534：手动模式（autoMode=false、非 Headless）不得进入点击等待
+        {
+            var t = runner.ProbeCgSettingOverNoClick();
+            Spin(t);
+            Check("op65534 手动模式不 await click", t.IsCompleted && t.Result && !runner.awaitingAdvance,
+                $"auto={runner.autoMode} awaiting={runner.awaitingAdvance}");
+        }
+
+        // ---------------- op7 ChangeAvg 生命周期回归（2026-11-12）
+        {
+            runner.SetPaused(false);   // 新剧本的 Execute 要真正跑起来才能断言 pc 推进
+            var op7tA = runner.ProbeChangeAvg(51004, 1, 0);
+            for (int k = 0; k < 66; k++) s.Frame(1f / 60f);   // 1.1s：正向淡出完成、新剧本已装载
+            Check("op7 切换锁：新剧本过场结束前 pc==0", runner.TransitionLocked && runner.pc == 0,
+                $"locked={runner.TransitionLocked} pc={runner.pc} sid={runner.scriptId} epoch={runner.ChangeAvgEpoch}");
+            for (int k = 0; k < 90; k++) s.Frame(1f / 60f);   // 1.5s：反向淡入完成
+            Check("op7 反向过场结束解锁并推进", !runner.TransitionLocked && op7tA.IsCompleted && runner.pc > 0,
+                $"locked={runner.TransitionLocked} done={op7tA.IsCompleted} pc={runner.pc} sid={runner.scriptId}");
+        }
+        {
+            // 反向过场中外部 StartScript：旧 OpChangeAvg 不得把剧本夺回 51004
+            var op7tB = runner.ProbeChangeAvg(51004, 1, 0);
+            for (int k = 0; k < 66; k++) s.Frame(1f / 60f);
+            runner.StartScript("10091");
+            Check("op7 外部 StartScript 同步解锁且切换剧本", !runner.TransitionLocked && runner.scriptId == "10091",
+                $"locked={runner.TransitionLocked} sid={runner.scriptId}");
+            for (int k = 0; k < 90; k++) s.Frame(1f / 60f);
+            Check("op7 外部 StartScript 后旧反向过场不夺回剧本",
+                runner.scriptId == "10091" && op7tB.IsCompleted && runner.pc > 0,
+                $"sid={runner.scriptId} done={op7tB.IsCompleted} pc={runner.pc}");
+        }
+        {
+            // 反向过场中 AbortScript：锁必须释放，旧过场不得卡死或改回剧本
+            var op7tC = runner.ProbeChangeAvg(51004, 1, 0);
+            for (int k = 0; k < 66; k++) s.Frame(1f / 60f);
+            runner.AbortScript();
+            Check("op7 AbortScript 释放切换锁并清空剧本",
+                !runner.running && !runner.TransitionLocked && runner.cmds.Count == 0,
+                $"running={runner.running} locked={runner.TransitionLocked} cmds={runner.cmds.Count}");
+            for (int k = 0; k < 90; k++) s.Frame(1f / 60f);
+            Check("op7 AbortScript 后旧过场结束不复活剧本",
+                !runner.running && !runner.TransitionLocked && runner.cmds.Count == 0 && op7tC.IsCompleted,
+                $"running={runner.running} locked={runner.TransitionLocked} cmds={runner.cmds.Count} done={op7tC.IsCompleted}");
+        }
+
         // ---------------- 画幅自适应（2026-11-09，真机 1080×1920 上「全要素横向拉伸」回归）
         // 16:9 屏 / 20:9 逻辑画幅 → 左右各留 10%，画面区 864×1920 = 0.45，等比不变形。
         var vp169 = CgStage.ComputeViewport(720, 1600, 1080, 1920);

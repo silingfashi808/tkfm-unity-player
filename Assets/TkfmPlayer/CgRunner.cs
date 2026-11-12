@@ -100,6 +100,7 @@ namespace TkfmPlayer
             fx.SleepRawMs = SleepRaw;
             particles = new CgParticles(stage, data.ParticleBundleFiles()) { LogFn = s => LogFn(s) };
             actors = new CgActors(stage, stage.UiRoot) { LogFn = s => LogFn(s) };
+            fx.actors = actors;                 // op12 mode20 写 mActorParentTrans（docs §5.3）
             fx.ClearTalkText = ClearTalkText;
             // 对白 UI 延后到第一次使用时建：Headless 是构造后由调用方（Bootstrap / 无头会话）
             // 用对象初始化器置的，构造期读到的一律是 false，会把原版贴图/画布也建进批跑。
@@ -269,6 +270,17 @@ namespace TkfmPlayer
 
         TaskCompletionSource<bool> advanceTcs;
 
+        /* op7 ChangeAvg 的切换锁（真值 DoStop @0x216f3c4 开头 mIsLock=true）。
+         * 从收到 ChangeAvg 到新剧本反向过场结束，旧剧本的推进/点击/自动门全部冻结；
+         * 新 Execute 在锁释放前不执行第一条指令（Execute 循环顶部等待）。
+         * changeAvgEpoch 用于作废旧过场的后续 fx 调用：每次 ChangeAvg / 换剧本都 +1，
+         * 旧协程在 await 之后发现 epoch 变化就放弃反向过场，绝不污染新剧本。 */
+        bool transitionLock;
+        TaskCompletionSource<bool> transitionTcs;
+        int changeAvgEpoch;
+        public bool TransitionLocked => transitionLock;       // 探针/单测
+        public int ChangeAvgEpoch => changeAvgEpoch;          // 探针/单测
+
         /* 快进时"文字显示完 → 下一句"的等待再单独压到 1/3。
          * 真值的 timeScale=10 是统一倍率（镜头/特效/等待一起快），但实测这个节奏
          * 仍然偏慢 —— 慢的部分几乎全部来自推进门本身（max(1400, 语音时长+300)）。
@@ -299,6 +311,7 @@ namespace TkfmPlayer
         // 第一次点击：还在打字 → 补全（游戏 EndText）；已打完 → 进入下一句
         public void Advance()
         {
+            if (transitionLock) return;      // ChangeAvg 过场期间点击不透传（真值 mIsLock）
             if (Modal) return;
             if (typing != null && !typing.done) { typing.Finish(true); return; }
             if (!awaitingAdvance) return;
@@ -516,6 +529,8 @@ namespace TkfmPlayer
         void StopForPrepare()
         {
             runToken++;
+            changeAvgEpoch++;              // 预载新剧本 = 放弃在途 op7 过场
+            SetTransitionLock(false);
             running = false;
             EndKind = null;
             CancelAdvance();
@@ -535,13 +550,22 @@ namespace TkfmPlayer
             pageCache.Clear();
         }
 
-        public async void StartScript(string sid, bool resetPage = true)
+        public async void StartScript(string sid, bool resetPage = true, bool keepTransitionLock = false)
         {
+            /* keepTransitionLock=true 只由 op7 的内部换剧本使用：锁要一直持有到反向过场结束，
+             * 且不能 ++changeAvgEpoch（那会把本次 ChangeAvg 自己的 epoch 作废）。
+             * 顺序必须是「先 runToken++ 再释放旧锁」：TaskCompletionSource 默认同步唤醒，
+             * 先释放会让旧 Execute 的 WaitTransition 看到旧 token 仍有效而多执行一条指令。 */
+            runToken++;
+            int token = runToken;
+            if (!keepTransitionLock)
+            {
+                changeAvgEpoch++;
+                SetTransitionLock(false);
+            }
             EnsureDialog();
             SetFastForward(false);
             SetModal(false);
-            runToken++;
-            int token = runToken;
             running = false;
             EndKind = null;
             CancelAdvance();
@@ -655,6 +679,8 @@ namespace TkfmPlayer
         {
             string sid = scriptId;
             runToken++;
+            changeAvgEpoch++;              // 作废在途的 op7 反向过场
+            SetTransitionLock(false);      // 释放等待中的新 Execute，避免卡死
             running = false;
             EndKind = "skipped";
             SetFastForward(false);
@@ -714,6 +740,7 @@ namespace TkfmPlayer
         {
             while (pc < cmds.Count && token == runToken)
             {
+                if (transitionLock) { await WaitTransition(token); if (token != runToken) return; }
                 if (Paused) { await WaitUnpause(); if (token != runToken) return; }
                 var c = cmds[pc++];
                 int i = c[0], op = c[1];
@@ -744,6 +771,71 @@ namespace TkfmPlayer
                         break;
                     case 71: OpCgCutPos(args); break;
                     case 61: AddBullet(args); break;
+                    case 3:
+                        await WaitActor(actors.ChangeEmo((int)Arg(args, 0), (int)Arg(args, 1),
+                            args.Length > 2 && args[2] > 0));
+                        break;
+                    case 4:
+                        await WaitActor(actors.SetSpItem((int)Arg(args, 0), (int)Arg(args, 1),
+                            args.Length > 2 && args[2] > 0));
+                        break;
+                    case 6:
+                        /* StepJump（0x2162e98）：newStep = args0 + mAvgNowStep - 当前表项 step。
+                         * 正常流里 mAvgNowStep == 表项 step，所以等价于跳到 args0。 */
+                        if (!StepJump((int)Arg(args, 0), c[0]))
+                        {
+                            running = false;
+                            EndKind = "jump-failed";
+                            return;
+                        }
+                        break;
+                    case 7:
+                        /* ChangeAvg（0x2167634）：DoStop(false) → StartEffWithColor(type=2?3:1, clr)
+                         * → 回调里重新 PlayAvg(args0)。换剧本后旧 Execute 必须终止。 */
+                        await OpChangeAvg(args, token);
+                        return;
+                    case 8:
+                        /* SpecialPic（DoShowSpecialPic @0x21678a8）：picID 630xx/639xx 的特殊图层。
+                         * 本地资源管线没有导出这批对象，显式降级并保留 showTime 时序。 */
+                        await OpSpecialPic(args, token);
+                        break;
+                    case 13:
+                        /* ActorMovement（DoActorMovement @0x2169fd0）：
+                         * [actorIdx, actKind, praVal, moveTime(ms), nextCmdTime(ms)]。 */
+                        await WaitActor(actors.MoveActor((int)Arg(args, 0), (int)Arg(args, 1),
+                            (int)Arg(args, 2), (float)(Arg(args, 3) / 1000.0), (float)(Arg(args, 4) / 1000.0)));
+                        break;
+                    case 18:
+                        await WaitActor(actors.PlayAni((int)Arg(args, 0), (int)Arg(args, 1), (int)Arg(args, 2)));
+                        break;
+                    case 19:
+                        await WaitActor(actors.SetCharSkin((int)Arg(args, 0), (int)Arg(args, 1)));
+                        break;
+                    case 32:
+                        await WaitActor(actors.Flip((int)Arg(args, 0), (int)Arg(args, 1), (int)Arg(args, 2)));
+                        break;
+                    case 56:
+                        /* DoAvgEvt 0x2163f50–0x2163f74：args1(w22) scvtf 后经 GConst.DIV_100(0.01)
+                         * 送 s0 → DoCharRotate 的 rotateAngle，不是原值。 */
+                        await WaitActor(actors.Rotate((int)Arg(args, 0), Arg(args, 1) / 100f,
+                            (int)Arg(args, 2), (int)Arg(args, 3),
+                            (float)(Arg(args, 4) / 1000.0), (float)(Arg(args, 5) / 1000.0)));
+                        break;
+                    case 57:
+                        await OpSpecialPicMove("op57 SpecialPicPos", args, 5, token);
+                        break;
+                    case 58:
+                        await OpSpecialPicMove("op58 SpecialPicMovement", args, 3, token);
+                        break;
+                    case 59:
+                        await OpSpecialPicMove("op59 SpecialPicRotate", args, 4, token);
+                        break;
+                    case 60:
+                        await OpSpecialPicMove("op60 SpecialPicScale", args, 4, token);
+                        break;
+                    case 72:
+                        OpCgCutRotate(args);
+                        break;
                     case 10: audio.PlayBgm(args.Length > 0 ? args[0] : 0); break;
                     case 11: if (args.Length > 0 && args[0] != 0) audio.PlaySfx($"se{args[0]}", 0.8f); break;
                     case 30:
@@ -773,11 +865,13 @@ namespace TkfmPlayer
                     case 65534:
                         /* 真值（docs §1.2）：mAvgNowStep++ → DoSceneChangeEnd(false)。
                          * eff=2/3 时补 1.5s 反向擦除；op16 装载 CG 后的黑幕靠这条指令拉上去。
-                         * DoSceneChangeEnd(false) 传了回调（mIsLock=true → 过场结束才置 false），
-                         * 所以先等反向过场播完再等推进。 */
-                        await SceneChangeEnd(false);
+                         * DoSceneChangeEnd(false) @0x216cc84 在 eff=0 时只做
+                         *   get_AutoNextTime() → SetAutoNextTick(t)，mIsLock=false，**不推进也不等点击**；
+                         * eff=1/2/3 时也只启动反向过场（回调里才 SetAutoNextTick），没有额外的点击门。
+                         * 旧实现等反向过场后再 WaitForAdvance(autoMode ? 700 : 0)，会在非自动模式
+                         * 停住、自动模式多出 700ms 定时门 —— 这里只等视觉过场，然后继续下一条指令。 */
+                        await OpCgSettingOver();
                         if (token != runToken) return;
-                        await WaitForAdvance(autoMode ? 700 : 0);
                         break;
                     case 12: await fx.OpScreenEffect(args); break;
                     case 26: camFx.OpCamera(args, LogFn); break;   // 位置与角度是两条独立 tween，op22 自己执行
@@ -1182,6 +1276,27 @@ namespace TkfmPlayer
 
         TaskCompletionSource<bool> unpauseTcs;
 
+        // op7 切换锁：Execute 在新剧本第一条指令前等待（真值 mIsLock 期间 DoAvgEvt 不被调起）
+        async Task WaitTransition(int token)
+        {
+            while (transitionLock && token == runToken)
+            {
+                var tcs = transitionTcs ?? (transitionTcs = new TaskCompletionSource<bool>());
+                await tcs.Task;
+            }
+        }
+
+        void SetTransitionLock(bool v)
+        {
+            transitionLock = v;
+            if (!v)
+            {
+                var t = transitionTcs;
+                transitionTcs = null;
+                t?.TrySetResult(true);
+            }
+        }
+
         async Task WaitUnpause()
         {
             if (unpauseTcs == null) unpauseTcs = new TaskCompletionSource<bool>();
@@ -1313,6 +1428,169 @@ namespace TkfmPlayer
             camFx.CamPatch(x, y, z, null, null, (int)Arg(a, 3), (int)Arg(a, 4), (int)Arg(a, 5), "op71 CgCutPos", 4, null, LogFn);
         }
 
+        /* op72 DoSetCgCutRotate @0x216c874：(rotateZ, setMode, easeType, actTime) →
+         * 写第二套相机 mCgCutCameraTrans 的 Z 旋转。播放器没有分格渲染，与 op71 同样降级到主相机。 */
+        void OpCgCutRotate(int[] a)
+        {
+            if (a.Length < 4) { LogFn($"[cgcut] op72 argc={a.Length} < 4，游戏里不执行"); return; }
+            float rz = Arg(a, 0) / 100f;
+            LogFn($"[cgcut] rotZ={rz:F1}° mode={Arg(a, 1)} ease={Arg(a, 2)} {Arg(a, 3)}ms（分格渲染未做，改走主相机）");
+            camFx.CamPatch(null, null, null, rz, null,
+                (int)Arg(a, 1), (int)Arg(a, 2), (int)Arg(a, 3), "op72 CgCutRotate", 4, "ang", LogFn);
+        }
+
+        // ================================================================ 新增 op 的薄包装
+
+        async Task WaitActor(double ms)
+        {
+            if (ms > 0) await Sleep(ms);
+        }
+
+        /* op6 StepJump（DoAvgEvt 0x2162e98）：
+         *   ldrh w9, [row + 0x20]    ; 当前表项的 step
+         *   w8 = args0 + mAvgNowStep - w9 ; mAvgNowStep = w8 ; 递归 DoAvgEvt
+         * 正常流 mAvgNowStep 与表项 step 相同 → 目标步号就是 args0。 */
+        bool StepJump(int step, int rowStep)
+        {
+            if (step <= 0)
+            {
+                LogFn($"[op6] 目标步号 {step} <= 0，停止剧本");
+                return false;
+            }
+            int idx = -1;
+            for (int k = 0; k < cmds.Count; k++)
+                if (cmds[k] != null && cmds[k].Length > 0 && cmds[k][0] == step) { idx = k; break; }
+            if (idx < 0)
+            {
+                LogFn($"[op6] 目标步号 {step} 不在 savg{scriptId}（row step={rowStep}），停止剧本");
+                return false;
+            }
+            pc = idx;   // 主循环下一次 cmds[pc++] 即执行目标步
+            LogFn($"[op6] step {rowStep} → {step}（pc={idx}）");
+            return true;
+        }
+
+        /* op7 ChangeAvg（DoChangeAvg @0x2167634）：
+         *   DoStop(false)（mIsLock=true / set_GoSpeedMode(0) / FadeStopMusic / 停循环轨与震动）
+         *   → StartEffWithColor(cameraEff==2 ? Comb(3) : Fade(1), 0s, GetColorFromBGR(effClr),
+         *     cb=LoadAvg(args0)) → 新 AVG 装载后再反向过场（b__4/b__5）。
+         * 并发口径：切换期间持 transitionLock，旧 Execute 不再推进、点击由 Advance() 丢弃；
+         * 新 Execute 在锁释放前停在第一条指令前。changeAvgEpoch 作废旧协程的后续 fx 调用，
+         * 用户中途 StartScript / AbortScript / 二次 ChangeAvg 时旧反向过场不会落到新剧本上。 */
+        async Task OpChangeAvg(int[] args, int token)
+        {
+            int avgId = (int)Arg(args, 0);
+            int eff = (int)Arg(args, 1);
+            int clr = (int)Arg(args, 2);
+            if (avgId <= 0)
+            {
+                LogFn($"[op7] ChangeAvg avgID={avgId} 无效，停止剧本");
+                running = false;
+                EndKind = "change-avg-invalid";
+                return;
+            }
+            int myEpoch = ++changeAvgEpoch;
+            runToken++;                       // 旧 Execute 到此为止
+            int myToken = runToken;
+            running = false;
+            SetTransitionLock(true);          // DoStop 的 mIsLock
+            CancelAdvance();
+            CancelSleeps();                   // 旧剧本的等待全部结清（含 DelayedCall）
+            SetFastForward(false);            // DoStop: set_GoSpeedMode(0)
+            audio.FadeStopBgm();              // DoStop: AudioSys.FadeStopMusic
+            audio.StopAllLoops();
+            audio.StopVoiceBox();
+            fx.ResetOverlays();               // DoStop: VibrateEff/MotionViewEff 停止 + 旧过场失效
+            autoTimerAt = -1;
+
+            var color = ParseColor($"#{(uint)clr & 0xffffff:x6}");
+            LogFn($"[op7] ChangeAvg savg{avgId} eff={eff} {CgEffects.ColorHex(color)}"
+                + $"（切换锁 epoch={myEpoch}）");
+            if (eff == 2)
+            {
+                await fx.RunBlindPublic(1500, true, true, color);
+            }
+            else
+            {
+                await fx.FadeEffect(color, 1000, true);
+            }
+            if (myEpoch != changeAvgEpoch || myToken != runToken)
+            {
+                LogFn($"[op7] 切换被新请求取代（epoch {myEpoch}→{changeAvgEpoch} token {myToken}→{runToken}），放弃旧过场");
+                return;
+            }
+
+            StartScript(avgId.ToString(), true, keepTransitionLock: true);
+            int nt = runToken;
+            // StartScript 的 ResetOverlays 会把遮罩 alpha 归 0；新 AVG 起播后再补反向过场。
+            if (eff == 2) await fx.RunBlindPublic(1500, false, true, color);
+            else await fx.FadeEffect(color, 1000, false);
+
+            if (myEpoch == changeAvgEpoch && nt == runToken)
+                SetTransitionLock(false);     // 新剧本可以开始执行
+            else
+                LogFn($"[op7] 反向过场期间剧本已再次切换（epoch={changeAvgEpoch} token={runToken}），不释放他人锁");
+        }
+
+        /* op65534 CgSettingOver：mAvgNowStep++ 后 DoSceneChangeEnd(false)。
+         * 只等反向过场视觉；DoSceneChangeEnd(false) 自己只 SetAutoNextTick，不等点击。
+         * 单独成方法以便 CgPlayerProbe 做「手动模式不 await click」的状态断言。 */
+        async Task OpCgSettingOver()
+        {
+            await SceneChangeEnd(false);
+        }
+
+        /* 探针：直接触发一次 op7 ChangeAvg（不依赖走到剧本第 N 步），用于切换锁/旧过场作废回归。 */
+        public Task ProbeChangeAvg(int avgId, int eff, int clr)
+            => OpChangeAvg(new[] { avgId, eff, clr }, runToken);
+
+        /* 探针用：走与 op65534 相同的收尾路径，返回后 awaitingAdvance 必须为 false。
+         * Headless 由 CgPlayerBootstrap 在构造后置位；这里显式模拟手动模式（autoMode=false、非 Headless）。 */
+        public async Task<bool> ProbeCgSettingOverNoClick()
+        {
+            bool oldHeadless = Headless;
+            bool oldAuto = autoMode;
+            Headless = false;
+            autoMode = false;
+            try
+            {
+                await OpCgSettingOver();
+                return !awaitingAdvance;
+            }
+            finally
+            {
+                Headless = oldHeadless;
+                autoMode = oldAuto;
+            }
+        }
+
+        /* op8 SpecialPic（DoShowSpecialPic @0x21678a8）：
+         * [picID, showKind, showEff, ease, showX, showY, showScale, showTime]。
+         * DoAvgEvt 逐参 scvtf 后乘 ObscuredFloat 常量（x/y/scale 均 GConst.DIV_100=0.01，
+         * time 是 0.001 常量 → args7 即毫秒；末尾 GoNextWait(showTime, true)。
+         * 本地 playerdata 没有 630xx/639xx 的 SpecialPic 对象，显式记录并按 showTime 等待。 */
+        async Task OpSpecialPic(int[] args, int token)
+        {
+            int picID = (int)Arg(args, 0);
+            float x = Arg(args, 4) * 0.01f, y = Arg(args, 5) * 0.01f;   // GConst.DIV_100
+            float scale = Arg(args, 6) * 0.01f;
+            double timeMs = Math.Max(0f, Arg(args, 7));   // args7 * 0.001s → ms 原值
+            LogFn($"[op8] SpecialPic id={picID} kind={Arg(args, 1)} eff={Arg(args, 2)} ease={Arg(args, 3)} "
+                  + $"pos=({x:F0},{y:F0}) scale={scale:F2} time={timeMs:F0}ms（本地无 SpecialPic 资源，视觉降级）");
+            /* DoShowSpecialPic 的 d__229.MoveNext 末尾 GoNextWait(showTime, true)：
+             * showTime>0 等 max(t,0.2)s，<=0 立即推进。 */
+            if (timeMs > 0) await Sleep(Math.Max(timeMs, 200));
+        }
+
+        /* op57–60 的 SpecialPic 变换：参数表已恢复，但目标对象同 op8 不在本地数据里。
+         * 记录参数并保留 nextCmdTime 的推进时序，不再落到 default 静默跳过。 */
+        async Task OpSpecialPicMove(string tag, int[] args, int nextIdx, int token)
+        {
+            double nextMs = Math.Max(0f, Arg(args, nextIdx));
+            LogFn($"[{tag}] [{Join(args)}]（本地无 SpecialPic 资源，视觉降级）next={nextMs:F0}ms");
+            if (nextMs > 0) await Sleep(Math.Max(nextMs, 200));
+        }
+
         // ================================================================ op61 弹幕
 
         void AddBullet(int[] args)
@@ -1336,7 +1614,10 @@ namespace TkfmPlayer
         public void Log(string s)
         {
             debugLog.Add(s);
-            if (debugLog.Count > 4000) debugLog.RemoveAt(0);
+            // 4000 → 16384：11302/12021 这类长剧本（cb 材质诊断 + 新增 op 日志）会越过旧上限，
+            // 把开头的 [particle] 装载行挤出 dump，script_checks 的 marker 断言即失效。
+            // 只放大 dump 的保留窗口，不改播放行为。
+            if (debugLog.Count > 16384) debugLog.RemoveAt(0);
         }
 
         // ================================================================ 探针 API（对齐 web __player）
@@ -1439,6 +1720,26 @@ namespace TkfmPlayer
 
         public string SlotMap() => stage.Page == null ? "" : string.Join(" ", stage.Page.slotIdxList.ConvertAll(x => x.ToString()));
 
+        /* 探针：用内存剧本验证 op6 StepJump 的真实 pc 落点，不改当前剧本状态。
+         * script 形如 cmds 的 [step, op, args...]，fromIndex 是正在执行的指令下标。 */
+        public bool ProbeStepJump(List<int[]> script, int fromIndex, int targetStep)
+        {
+            var oldCmds = cmds;
+            int oldPc = pc;
+            try
+            {
+                cmds = script;
+                pc = fromIndex + 1;
+                bool ok = StepJump(targetStep, script[fromIndex][0]);
+                return ok && pc >= 0 && pc < cmds.Count && cmds[pc][0] == targetStep;
+            }
+            finally
+            {
+                cmds = oldCmds;
+                pc = oldPc;
+            }
+        }
+
         // 单条 op 直调（对齐 web __player.exec）：不推进 pc，用于单独验某个 op 的落地
         public object Exec(int op, int[] args)
         {
@@ -1460,6 +1761,16 @@ namespace TkfmPlayer
                     camFx.cgCutOn = args[0] == 1;
                     break;
                 case 71: OpCgCutPos(args); break;
+                case 72: OpCgCutRotate(args); break;
+                case 3: return actors.ChangeEmo((int)Arg(args, 0), (int)Arg(args, 1), args.Length > 2 && args[2] > 0);
+                case 4: return actors.SetSpItem((int)Arg(args, 0), (int)Arg(args, 1), args.Length > 2 && args[2] > 0);
+                case 13: return actors.MoveActor((int)Arg(args, 0), (int)Arg(args, 1), (int)Arg(args, 2),
+                    (float)(Arg(args, 3) / 1000.0), (float)(Arg(args, 4) / 1000.0));
+                case 18: return actors.PlayAni((int)Arg(args, 0), (int)Arg(args, 1), (int)Arg(args, 2));
+                case 19: return actors.SetCharSkin((int)Arg(args, 0), (int)Arg(args, 1));
+                case 32: return actors.Flip((int)Arg(args, 0), (int)Arg(args, 1), (int)Arg(args, 2));
+                case 56: return actors.Rotate((int)Arg(args, 0), Arg(args, 1) / 100f, (int)Arg(args, 2), (int)Arg(args, 3),
+                    (float)(Arg(args, 4) / 1000.0), (float)(Arg(args, 5) / 1000.0));
                 case 61: AddBullet(args); break;
                 case 10: audio.PlayBgm(args[0]); break;
                 case 11: if (args[0] != 0) audio.PlaySfx($"se{args[0]}", 0.8f); break;
