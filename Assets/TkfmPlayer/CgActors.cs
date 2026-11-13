@@ -45,6 +45,17 @@ namespace TkfmPlayer
                                                // 说话者原色、其余 ×0.5，ctor 初始 false=暗态）
         public Color setColor = Color.white;   // SetColor 的缓存（+0x84..0x94）
         public int nowEmoID;                   // +0xD8（ChangeEmo 的旧表情 id）
+        /* 真值 GSpineCharObj 的三张表情槽索引表（+0xA0/+0xA8/+0xB0），由
+         * GSpineMgr.CreateSpineChar @0x286578C 按格式串建表：
+         *   Emo_{i:D2} → emoSlotIdxDic（1 个 base 槽）
+         *   Blush_{i:D2} → blushSlotIdxDic
+         *   Emo_{i:D2}_{j:D2} → emoExtraSlotIdxDic（同一表情的 N 个 extra 子槽，List<int>）
+         * 关键：一个 emoID 是「1 base + N extra」整组，切表情时一起点亮；extra 的名字末段是
+         * 子槽号（00/01/02），不是另一个 emoID —— 旧实现按末尾数字匹配，切 emo=5 时把
+         * Emo_05_00（眼白+瞳孔层）当成"别的表情"清零，这就是眼睛消失的根因。 */
+        public readonly Dictionary<int, int> emoSlot = new Dictionary<int, int>();
+        public readonly Dictionary<int, int> blushSlot = new Dictionary<int, int>();
+        public readonly Dictionary<int, List<int>> emoExtra = new Dictionary<int, List<int>>();
 
         public CgTween mover, scaler;          // op17 的位移/缩放（游戏不 Kill 旧的，播放器按
                                                // "新补间覆盖"单槽处理——视觉等价，语料无叠发场景）
@@ -142,13 +153,20 @@ namespace TkfmPlayer
                 // cb prefab 里是 SkeletonAnimation 所在的子节点；找不到就回退骨架节点本身。
                 actor.transModel = FindDeep(actor.Root.transform, "transModel")
                                    ?? (actor.SAnim != null ? actor.SAnim.transform : actor.transChar);
+                // 真值装载期建表情槽表 + 隐藏非默认表情（见 BuildEmoMaps/HideNonDefaultEmo）
+                BuildEmoMaps(actor);
+                HideNonDefaultEmo(actor);
                 actor.Root.SetActive(false);   // CreateActor 只创建不 Show（显隐归 op2）
                 actor.visible = false;
                 LogFn($"[actor] 装载 {actor.assetName}（charID={actor.charID} cloth={actor.cloth}）sanim={actor.SAnim != null}");
                 // cb 也可能同名多版（各 cloth/平台变体独立打包）——分页目录按装载名
                 // （cb10095_0）优先查 alpha_png/<装载名>/<tex>.png，再回退平铺。
                 // 每立绘各跑一次：分页目录不同；登记集/跳过条件保证重复调用幂等。
-                CgPage.FixAllMaterialsInPlace(stage, LogFn, actor.assetName);   // 全局就地修复（复用 CG 页管线）
+                // 只扫本角色 prefab 的 renderer 子树（旧实现用 actor.assetName 当 pageDir
+                // 做全局 FindObjectsOfTypeAll 扫描，会让预载的 CG 页材质被 cb 名抢先登记，
+                // 是跨页贴图污染的放大因素；见 CgPage.FixAllMaterialsInPlace(Renderer[])）。
+                CgPage.FixAllMaterialsInPlace(stage, actor.Root.GetComponentsInChildren<Renderer>(true),
+                    LogFn, actor.assetName);
                 /* 【D24 二次修】cb prefab 一样预配置了 Mosaic 槽位材质覆盖
                  * （SkeletonRendererCustomMaterials: Mosaic_Vagina→M_SpineChar_Mosaic，纯黑
                  * 128×128；皮肤 Lv3 会装上马赛克网格）。游戏里这套由 CgMosaicFlag 控制
@@ -409,38 +427,146 @@ namespace TkfmPlayer
         // ---------------------------------------------------------------- op3 / op4 / op18 / op19 / op32 / op56
 
         /* op3 DoActorEmotion @0x2167134：CheckIdxInAyRange(actorIdx-10) → GSpineCharObj.ChangeEmo(emoID, closeBlush)。
-         * ChangeEmo @0x2860868 不做骨骼动画，只查 emoSlotIdxDic / blushSlotIdxDic（cb 骨架按槽位名建表：
-         * .skel 里是 Emo_001..Emo_007、Blush_xx）把旧/新表情槽的 Slot.A 置 0/1。播放器没有原始的
-         * 字典构建代码，按同名槽位直接匹配（两个字典的键就是 emoID）。 */
+         * ChangeEmo @0x2860868 的精确语义（逐指令核对）：
+         *   1) emoSlotIdxDic 不含 emoID → 直接 return，**不改任何槽**（0x2860908-0x2860924）；
+         *   2) nowEmoID == emoID → no-op（0x2860944-0x2860968）；
+         *   3) 旧组 base/blush/extra 全 A=0（0x2860a08/0x2860ac4/0x2860bc0）；
+         *   4) 新组 base A=1（0x2860a34）、blush A = closeBlush?0:1（0x2860b50）、
+         *      extra 全部 A=1（0x2860ca8）；
+         *   5) nowEmoID = emoID（0x2860d38）。
+         * 槽表格式串：Emo_{0:D2} / Blush_{0:D2} / Emo_{i:D2}_{j:D2}（GSpineMgr.CreateSpineChar
+         * @0x286578C，dump.cs 11207-11209）；NUMBEROF_EMO = 50。 */
+        const int MaxEmoID = 50;
+
+        static bool AllDigits(string s, int start, int len)
+        {
+            for (int i = start; i < start + len; i++)
+                if (s[i] < '0' || s[i] > '9') return false;
+            return true;
+        }
+
+        static int Parse2(string s, int start) => (s[start] - '0') * 10 + (s[start + 1] - '0');
+
+        // "Emo_05"（len 6）
+        static bool TryParseEmoBase(string n, out int id)
+        {
+            id = -1;
+            if (n == null || n.Length != 6 || !n.StartsWith("Emo_", StringComparison.Ordinal)) return false;
+            if (!AllDigits(n, 4, 2)) return false;
+            id = Parse2(n, 4);
+            return id < MaxEmoID;
+        }
+
+        // "Emo_05_02"（len 9）→ 表情 5 的子槽 2
+        static bool TryParseEmoExtra(string n, out int id, out int sub)
+        {
+            id = sub = -1;
+            if (n == null || n.Length != 9 || !n.StartsWith("Emo_", StringComparison.Ordinal)
+                || n[6] != '_') return false;
+            if (!AllDigits(n, 4, 2) || !AllDigits(n, 7, 2)) return false;
+            id = Parse2(n, 4); sub = Parse2(n, 7);
+            return id < MaxEmoID && sub < MaxEmoID;
+        }
+
+        // "Blush_02"（len 8）
+        static bool TryParseBlush(string n, out int id)
+        {
+            id = -1;
+            if (n == null || n.Length != 8 || !n.StartsWith("Blush_", StringComparison.Ordinal)) return false;
+            if (!AllDigits(n, 6, 2)) return false;
+            id = Parse2(n, 6);
+            return id < MaxEmoID;
+        }
+
+        void BuildEmoMaps(CgActor a)
+        {
+            a.emoSlot.Clear(); a.blushSlot.Clear(); a.emoExtra.Clear();
+            if (a?.SAnim?.skeleton == null) return;
+            var slots = a.SAnim.skeleton.Slots;
+            for (int i = 0; i < slots.Count; i++)
+            {
+                var nm = slots.Items[i].Data.Name ?? "";
+                if (TryParseEmoExtra(nm, out int ei, out int _))
+                {
+                    if (!a.emoExtra.TryGetValue(ei, out var ex)) a.emoExtra[ei] = ex = new List<int>();
+                    ex.Add(i);                       // 槽下标升序 = 真值 List<int> 的遍历序
+                }
+                else if (TryParseEmoBase(nm, out int eb))
+                {
+                    if (!a.emoSlot.ContainsKey(eb)) a.emoSlot[eb] = i;
+                }
+                else if (TryParseBlush(nm, out int bb))
+                {
+                    if (!a.blushSlot.ContainsKey(bb)) a.blushSlot[bb] = i;
+                }
+            }
+            LogFn($"[actor] {a.assetName} 表情槽表 emo={a.emoSlot.Count} blush={a.blushSlot.Count}"
+                + $" extra组={a.emoExtra.Count}（子槽 {CountExtra(a)}）");
+        }
+
+        static int CountExtra(CgActor a)
+        {
+            int n = 0;
+            foreach (var kv in a.emoExtra) n += kv.Value.Count;
+            return n;
+        }
+
+        /* 装载期等价 GSpineMgr.CreateSpineChar @0x2865f90 的 `if (i != 0) ShowEmo(i,false)`：
+         * emoID 1..49 的 base/blush/extra 全部 A=0（只写 A、不摘附件），表情 0 保持默认可见。 */
+        void HideNonDefaultEmo(CgActor a)
+        {
+            if (a?.SAnim?.skeleton == null) return;
+            var slots = a.SAnim.skeleton.Slots;
+            foreach (var kv in a.emoSlot) if (kv.Key != 0) slots.Items[kv.Value].A = 0f;
+            foreach (var kv in a.blushSlot) if (kv.Key != 0) slots.Items[kv.Value].A = 0f;
+            foreach (var kv in a.emoExtra)
+                if (kv.Key != 0) foreach (var k in kv.Value) slots.Items[k].A = 0f;
+            a.nowEmoID = 0;
+        }
+
         public double ChangeEmo(int actorIdx, int emoID, bool closeBlush)
         {
             var a = InRange(actorIdx);
             if (a?.SAnim?.skeleton == null) return -1;
-            var slots = a.SAnim.skeleton.Slots;
-            int n = 0;
-            for (int i = 0; i < slots.Count; i++)
+            if (a.emoSlot.Count == 0 && a.emoExtra.Count == 0 && a.blushSlot.Count == 0) BuildEmoMaps(a);
+            // 1) 字典无此 emoID → 静默 return（旧实现会把所有表情清零）
+            if (!a.emoSlot.ContainsKey(emoID))
             {
-                var s = slots.Items[i];
-                var name = s.Data.Name;
-                if (name.StartsWith("Emo_"))
-                {
-                    int id = TrailingInt(name);
-                    if (id < 0) continue;
-                    if (id == emoID)
-                    {
-                        if (s.Attachment == null) SetupAttachment(a, i);
-                        s.A = 1f;
-                        n++;
-                    }
-                    else s.A = 0f;
-                }
-                else if (closeBlush && name.StartsWith("Blush_"))
-                {
-                    s.A = 0f;
-                }
+                LogFn($"[op3] {a.assetName} emo={emoID} 不在 emoSlotIdxDic（真值静默忽略）");
+                return 0;
             }
+            // 2) 已是当前表情 → no-op
+            if (a.nowEmoID == emoID)
+            {
+                LogFn($"[op3] {a.assetName} emo={emoID} 已是当前表情（no-op）");
+                return 0;
+            }
+            var slots = a.SAnim.skeleton.Slots;
+            int off = 0, on = 0;
+            // 3) 旧组清零
+            if (a.emoSlot.TryGetValue(a.nowEmoID, out int ob)) { slots.Items[ob].A = 0f; off++; }
+            if (a.blushSlot.TryGetValue(a.nowEmoID, out int obl)) { slots.Items[obl].A = 0f; off++; }
+            if (a.emoExtra.TryGetValue(a.nowEmoID, out var oex))
+                foreach (var k in oex) { slots.Items[k].A = 0f; off++; }
+            // 4) 新组点亮：base=1、blush=closeBlush?0:1、extra 全 1
+            int nb = a.emoSlot[emoID];
+            if (slots.Items[nb].Attachment == null) SetupAttachment(a, nb);
+            slots.Items[nb].A = 1f; on++;
+            if (a.blushSlot.TryGetValue(emoID, out int nbl))
+            {
+                if (slots.Items[nbl].Attachment == null) SetupAttachment(a, nbl);
+                slots.Items[nbl].A = closeBlush ? 0f : 1f; on++;
+            }
+            if (a.emoExtra.TryGetValue(emoID, out var nex))
+                foreach (var k in nex)
+                {
+                    if (slots.Items[k].Attachment == null) SetupAttachment(a, k);
+                    slots.Items[k].A = 1f; on++;
+                }
+            // 5) 记账
             a.nowEmoID = emoID;
-            LogFn($"[op3] {a.assetName} emo={emoID} closeBlush={closeBlush} 命中表情槽 {n} 个");
+            LogFn($"[op3] {a.assetName} emo={emoID} closeBlush={closeBlush} 旧组灭 {off} 新组亮 {on}"
+                + (a.emoExtra.TryGetValue(emoID, out var x) ? $"（base 1 + extra {x.Count}）" : "（仅 base）"));
             return 0;   // 真值块尾 b 0x2164844 = ++ 后 return，不阻塞
         }
 

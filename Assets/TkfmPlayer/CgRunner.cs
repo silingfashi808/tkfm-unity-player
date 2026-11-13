@@ -1061,10 +1061,21 @@ namespace TkfmPlayer
                          * DoSceneChangeEnd(false) @0x216cc84 在 eff=0 时只做
                          *   get_AutoNextTime() → SetAutoNextTick(t)，mIsLock=false，**不推进也不等点击**；
                          * eff=1/2/3 时也只启动反向过场（回调里才 SetAutoNextTick），没有额外的点击门。
-                         * 旧实现等反向过场后再 WaitForAdvance(autoMode ? 700 : 0)，会在非自动模式
-                         * 停住、自动模式多出 700ms 定时门 —— 这里只等视觉过场，然后继续下一条指令。 */
+                         * 【但自动/快进必须保留"CG 设定播完的停顿"】旧实现用
+                         * WaitForAdvance(autoMode?700:0) —— 自动模式停 700ms（快进下经
+                         * FfAdvanceMs ÷3 = 233ms）。33c2a04 为修"非自动模式永久停在点击门"
+                         * 把整行删了，连带把这段自动停顿也删成 0。
+                         * 正确做法：只在自动（快进强制 auto）时用 Sleep 补**纯时间门**，不置
+                         * awaitingAdvance、不消耗点击，手动模式保持 0 —— 两个 bug 都不复现。
+                         * 用 Sleep（模拟时钟）而非 unscaled：与镜头/过场同基准，快进下随 ×10 一起快。 */
                         await OpCgSettingOver();
                         if (token != runToken) return;
+                        if (!Headless && autoMode)
+                        {
+                            double gate = fastForward ? FfAdvanceMs(700) : 700;
+                            await Sleep(gate);
+                            if (token != runToken) return;
+                        }
                         break;
                     case 12: await fx.OpScreenEffect(args); break;
                     case 26: camFx.OpCamera(args, LogFn); break;   // 位置与角度是两条独立 tween，op22 自己执行

@@ -280,11 +280,12 @@ namespace TkfmPlayer
                 // 【F1 重绑】已登记且属于当前 pageDir 的材质即使 shader 已回退（isSupported）
                 // 也要重新走一次：清场把 Stage PNG 销毁并还原了原贴图，这里负责 LoadPng 重绑。
                 bool needsRebind = stage != null && stage.NeedsPngRebind(m, pageDir);
-                // 已登记但属于别的 pageDir、且已清场未重绑：本轮不要为它重新 LoadPng，
-                // 否则加载页 B 会顺带把页 A 的贴图全量解码回来（缓存清理失效）。
-                bool boundElsewhere = stage != null && stage.GetPngBindingPath(m) != null
-                                   && !stage.IsPngAttached(m) && !needsRebind;
-                if (boundElsewhere) { skippedSupported++; continue; }
+                /* 【跨页污染修复 2026-11-13】这里原有一个 boundElsewhere 早退：
+                 *   "已登记但属于别的 pageDir 且已解绑 → 本轮不要 LoadPng，避免把页 A 的贴图
+                 *    全量解码回来"。它是错的 —— 同一 bundle 的多个 prefab 共用同一 Material，
+                 * 单键登记时 pageDir 被先装的那页钉死，后来的页被这条早退永久拦下，
+                 * 主贴图停在无 alpha 的 ETC_RGB4 → 透明区黑/白/红/黄。
+                 * 现在登记键改成 (Material, pageDir)，每页各记各的绑定，跨页不再串。 */
                 if (m.shader.isSupported && !censor && !needsRebind) { skippedSupported++; continue; }
                 if (censor) log($"[mat] 强制回退 censor 材质 {m.name} shader={m.shader.name}");
                 // 【缓存污染防护 2026-11-07】粒子 bundle 走进程级缓存，其原始材质归
@@ -302,6 +303,37 @@ namespace TkfmPlayer
         }
 
         public int FixAllMaterialsInPlace() => FixAllMaterialsInPlace(Stage, LogFn, Meta?.prefab);
+
+        /* 【跨页污染修复 2026-11-13】按 Renderer 子树就地回退（角色层专用）。
+         * 旧实现让 CgActors.Load 用 actor.assetName（如 cb10005_0）当 pageDir 去扫
+         * Resources.FindObjectsOfTypeAll<Material>()：预载的 CG 页材质早已在池里，
+         * 会被这个 cb 的 pageDir 抢先登记（放大跨页污染），而且每次都扫全进程。
+         * 角色 prefab 的材质都在自己的 renderer 上，只扫自己的子树即可。 */
+        public static int FixAllMaterialsInPlace(CgStage stage, Renderer[] renderers,
+                                                 Action<string> log, string pageDir = null)
+        {
+            var fallback = Shader.Find("Spine/Skeleton");
+            if (fallback == null) { log("[mat] 无 Spine/Skeleton 可用，跳过材质替换"); return 0; }
+            int fixedCount = 0, blendCount = 0, seen = 0;
+            var done = new HashSet<Material>();
+            foreach (var r in renderers)
+            {
+                if (r == null) continue;
+                foreach (var m in r.sharedMaterials)
+                {
+                    if (m == null || m.shader == null || !done.Add(m)) continue;
+                    seen++;
+                    bool censor = IsCensorMaterial(m);
+                    bool needsRebind = stage != null && stage.NeedsPngRebind(m, pageDir);
+                    if (m.shader.isSupported && !censor && !needsRebind) continue;
+                    if (CgParticles.IsOriginalParticleMaterial(m)) continue;
+                    if (ApplyFallbackInPlace(stage, log, pageDir, m, fallback, ref blendCount)) fixedCount++;
+                }
+            }
+            log($"[mat] 角色材质回退 renderer 子树：材质 {seen}，实际替换 {fixedCount}"
+                + $"（混合变体 x{blendCount}）pageDir={pageDir ?? "-"}");
+            return fixedCount;
+        }
 
         /* 单个材质的回退落点（FixAllMaterialsInPlace / StripCensorMaterialsInPlace 共用）：
          * 就地改共享材质对象（图集页/blend 表/renderer 共享同一对象），并换上 alpha_png 直通贴图。
@@ -324,10 +356,11 @@ namespace TkfmPlayer
 
             Texture2D mt = null;
             try { mt = m.mainTexture as Texture2D; } catch { mt = null; }
-            /* 路径来源：已登记过 → 用登记路径（清场后 mainTexture 已还原成 bundle 原贴图，
-             * 名字可能仍可用，但登记路径包含本页分页目录信息，优先使用）；否则按原贴图名找
-             * alpha_png/<prefab>/<tex>.png → alpha_png/<tex>.png。 */
-            string pngPath = stage != null ? stage.GetPngBindingPath(m) : null;
+            /* 路径来源：本页已登记过 → 用**本页**的登记路径（清场后 mainTexture 已还原成
+             * bundle 原贴图，名字可能仍可用，但登记路径包含本页分页目录信息，优先使用）。
+             * 【跨页污染修复】必须按 pageDir 查：同一 Material 可能被多个页共用，
+             * 别的页的登记路径（如 alpha_png/cg11961/…）绝不能喂给本页（cg11963）。 */
+            string pngPath = stage != null ? stage.GetPngBindingPath(m, pageDir) : null;
             if (pngPath == null && stage != null && mt != null)
             {
                 var p1 = stage.Data.AlphaPngPathIn(pageDir, mt.name);
@@ -341,7 +374,13 @@ namespace TkfmPlayer
             if (!shaderChanged && !texChanged) return false;
 
             m.shader = target;
-            if (isBlend) { blendCount++; m.EnableKeyword("_STRAIGHT_ALPHA_INPUT"); }
+            /* 绑的是 alpha_png 直通（straight RGBA）时**必须**开 _STRAIGHT_ALPHA_INPUT：
+             * Spine/Skeleton 的片元是 PMA 语义（rgb *= a），straight 图不预乘会出现白边/整体偏亮。
+             * 旧实现只在 isBlend（Screen/Multiply/Additive 变体）时开，其余回退材质漏了这个关键字
+             * （cg10002 的 CG10002_01_CG10002_013_Censor 就是实例）。判据应是"有没有绑 straight PNG"。 */
+            if (bind != null) m.EnableKeyword("_STRAIGHT_ALPHA_INPUT");
+            else m.DisableKeyword("_STRAIGHT_ALPHA_INPUT");
+            if (isBlend) blendCount++;
             if (bind != null)
             {
                 bind.name = mt != null ? mt.name : System.IO.Path.GetFileNameWithoutExtension(pngPath);

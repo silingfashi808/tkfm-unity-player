@@ -41,12 +41,23 @@ namespace TkfmPlayer
         sealed class PngBinding
         {
             public string path;
-            public string pageDir;
-            public Texture original;          // 首次替换前的 bundle 贴图（可能为 null）
             public Texture bound;             // 当前绑定的 Stage PNG（清场后置 null）
             public bool attached;
         }
-        readonly Dictionary<Material, PngBinding> pngBindings = new Dictionary<Material, PngBinding>();
+        /* 【跨页污染修复 2026-11-13】键必须是 (Material, pageDir)，不能只用 Material：
+         * SharedBundles + AssetBundle.LoadAllAssets<GameObject>() 让同一 bundle 里**所有 prefab
+         * 的材质**在装第一页时就全进对象池，并且同一 Material 会被多个 prefab 共用
+         * （cg10031/cg10032 共用 CG10003_* 的图集材质，cg11961/62/63 共用 M_CG_Mosaic）。
+         * 单键登记时 pageDir 只在首次写入、之后再不更新 → 先装的页把 pageDir 钉死，
+         * 后装的页 NeedsPngRebind 恒 false、GetPngBindingPath 又返回旧页路径 → 永远拿不到
+         * 自己的 straight-alpha PNG，主贴图停在无 alpha 的 ETC_RGB4，透明区露出图集中的
+         * 黑/白/红/黄 → 用户报告的"透明层变黑/白、四色混乱"。 */
+        readonly Dictionary<(Material mat, string pageDir), PngBinding> pngBindings
+            = new Dictionary<(Material, string), PngBinding>();
+        /* 每个材质**真正的 bundle 原贴图**单独记（第一次拿到非 Stage PNG 时写入）。
+         * 不能存在 PngBinding 里：一页材质被多页共用时，后一页登记时 m.mainTexture 已经是
+         * 前一页的 Stage PNG，逐条目记录会把已销毁的 PNG 当成还原目标。 */
+        readonly Dictionary<Material, Texture> pngOriginals = new Dictionary<Material, Texture>();
 
         public int PngBindingCount { get { PrunePngBindings(); return pngBindings.Count; } }
         public int PngAttachedCount
@@ -54,60 +65,102 @@ namespace TkfmPlayer
             get
             {
                 int n = 0;
-                foreach (var kv in pngBindings) if (kv.Value.attached && kv.Key != null) n++;
+                foreach (var kv in pngBindings) if (kv.Value.attached && kv.Key.mat != null) n++;
                 return n;
             }
         }
 
+        bool IsStagePng(Texture t)
+        {
+            if (!(t is Texture2D t2)) return false;
+            foreach (var kv in pngCache) if (ReferenceEquals(kv.Value, t2)) return true;
+            return false;
+        }
+
         void PrunePngBindings()
         {
-            var dead = new List<Material>();
-            foreach (var kv in pngBindings) if (kv.Key == null) dead.Add(kv.Key);
-            foreach (var m in dead) pngBindings.Remove(m);
+            var dead = new List<(Material, string)>();
+            foreach (var kv in pngBindings) if (kv.Key.mat == null) dead.Add(kv.Key);
+            foreach (var k in dead) pngBindings.Remove(k);
+            var deadMats = new List<Material>();
+            foreach (var kv in pngOriginals) if (kv.Key == null) deadMats.Add(kv.Key);
+            foreach (var m in deadMats) pngOriginals.Remove(m);
         }
 
-        public string GetPngBindingPath(Material m)
+        /// <summary>该材质在指定 pageDir 下的登记路径（跨页不串；未登记返回 null）。</summary>
+        public string GetPngBindingPath(Material m, string pageDir)
         {
             if (m == null) return null;
-            return pngBindings.TryGetValue(m, out var b) ? b.path : null;
+            return pngBindings.TryGetValue((m, pageDir ?? ""), out var b) ? b.path : null;
         }
 
-        /// <summary>该材质是否属于当前 pageDir 且处于"已清场待重绑"状态（Fix 的 isSupported 例外）。</summary>
+        /// <summary>任意 pageDir 下的登记路径（仅诊断用；判定重绑请用带 pageDir 的重载）。</summary>
+        public string GetAnyPngBindingPath(Material m)
+        {
+            if (m == null) return null;
+            foreach (var kv in pngBindings)
+                if (kv.Key.mat == m) return kv.Value.path;
+            return null;
+        }
+
+        /// <summary>该材质是否曾被本 Stage 回退/绑定过（任意页）。</summary>
+        public bool HasAnyPngBinding(Material m)
+        {
+            if (m == null) return false;
+            if (pngOriginals.ContainsKey(m)) return true;
+            foreach (var kv in pngBindings) if (kv.Key.mat == m) return true;
+            return false;
+        }
+
+        /* 该材质在指定 pageDir 下是否必须重走回退/绑定：
+         *   - 本页有登记且已解绑 → 是（清场后重绑）；
+         *   - 本页没有登记，但这个材质被我们改过 shader（任意页登记过）→ 是。
+         *     共享 Material 的 shader 已经是 Spine/Skeleton（isSupported=true），
+         *     若此时只因"本页没登记"就跳过，它就会一直停在无 alpha 的 ETC_RGB4 上
+         *     —— 这正是跨页污染的第二种形态。 */
         public bool NeedsPngRebind(Material m, string pageDir)
         {
-            if (m == null || !pngBindings.TryGetValue(m, out var b)) return false;
-            if (b.attached) return false;
-            bool sameDir = (string.IsNullOrEmpty(b.pageDir) && string.IsNullOrEmpty(pageDir))
-                        || b.pageDir == pageDir;
-            return sameDir;
+            if (m == null) return false;
+            if (pngBindings.TryGetValue((m, pageDir ?? ""), out var b)) return !b.attached;
+            return HasAnyPngBinding(m);
         }
 
-        public bool IsPngAttached(Material m)
-            => m != null && pngBindings.TryGetValue(m, out var b) && b.attached;
+        public bool IsPngAttached(Material m, string pageDir = null)
+        {
+            if (m == null) return false;
+            if (pageDir != null) return pngBindings.TryGetValue((m, pageDir), out var b) && b.attached;
+            foreach (var kv in pngBindings) if (kv.Key.mat == m && kv.Value.attached) return true;
+            return false;
+        }
 
-        /// <summary>验收用：取一条登记材质（优先当前 attached 的），用于跨"装载-清场"周期检查重绑。</summary>
+        /// <summary>验收用：取一条登记材质（优先 attached 的），用于跨"装载-清场"周期检查重绑。</summary>
         public bool TryGetFirstPngBinding(out Material mat, out string path, out bool attached)
         {
             PrunePngBindings();
             foreach (var kv in pngBindings)
+                if (kv.Key.mat != null && kv.Value.attached)
+                {
+                    mat = kv.Key.mat; path = kv.Value.path; attached = true;
+                    return true;
+                }
+            foreach (var kv in pngBindings)
             {
-                if (kv.Key == null) continue;
-                mat = kv.Key; path = kv.Value.path; attached = kv.Value.attached;
+                if (kv.Key.mat == null) continue;
+                mat = kv.Key.mat; path = kv.Value.path; attached = kv.Value.attached;
                 return true;
             }
             mat = null; path = null; attached = false;
             return false;
         }
 
-        /// <summary>首次登记时记住原贴图；后续重绑不覆盖 original。</summary>
+        /* 登记 (材质, 页) 的绑定。original 只在"当前主贴图不是 Stage PNG"时记为该材质的
+         * bundle 原贴图（同一材质只记第一次，多页共用时不会被后续页的 Stage PNG 覆盖）。 */
         public void BindMaterialPng(Material m, string path, Texture original, string pageDir, Texture2D tex)
         {
             if (m == null || tex == null) return;
-            if (!pngBindings.TryGetValue(m, out var b))
-            {
-                b = new PngBinding { original = original, pageDir = pageDir };
-                pngBindings[m] = b;
-            }
+            if (!pngOriginals.ContainsKey(m) && !IsStagePng(original)) pngOriginals[m] = original;
+            var key = (m, pageDir ?? "");
+            if (!pngBindings.TryGetValue(key, out var b)) pngBindings[key] = b = new PngBinding();
             b.path = path;
             b.bound = tex;
             b.attached = true;
@@ -119,12 +172,12 @@ namespace TkfmPlayer
             PrunePngBindings();
             foreach (var kv in pngBindings)
             {
-                var m = kv.Key;
+                var m = kv.Key.mat;
                 var b = kv.Value;
                 if (m == null) continue;
                 // 还原 bundle 原贴图（不属于 Stage，绝不销毁）；没有原贴图则置 null。
                 if (ReferenceEquals(m.mainTexture, b.bound) || b.bound == null)
-                    m.mainTexture = b.original;
+                    m.mainTexture = pngOriginals.TryGetValue(m, out var orig) ? orig : null;
                 b.bound = null;
                 b.attached = false;
             }
@@ -483,7 +536,13 @@ namespace TkfmPlayer
                 destroyed++;
             }
             pngCache.Clear();
-            LogFn($"[cache] pngCache 清理：销毁 {destroyed}，材质绑定 {PngBindingCount} 条已解绑（下次按 pageDir 重绑）");
+            /* 清场后 bound 已为 null 的条目不会再被重绑（同一页下次装载会重新登记并绑定），
+             * 直接移除，避免长会话里字典按"见过的 (材质,页) 组合数"无界增长。
+             * pngOriginals（bundle 原贴图，常驻 SharedBundles）保留，供下次 unbind 还原。 */
+            var stale = new List<(Material, string)>();
+            foreach (var kv in pngBindings) if (kv.Value.bound == null) stale.Add(kv.Key);
+            foreach (var k in stale) pngBindings.Remove(k);
+            LogFn($"[cache] pngCache 清理：销毁 {destroyed}，登记条目清空（下次按 pageDir 重绑）");
             return (destroyed, 0);
         }
 

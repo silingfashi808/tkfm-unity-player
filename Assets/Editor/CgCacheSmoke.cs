@@ -78,11 +78,15 @@ public static class CgCacheSmoke
                 }
                 else
                 {
-                    Check($"cycle{cycle}-same-binding", got && ReferenceEquals(m, firstMat)
-                          && p == firstPath, $"path={p} sameMat={ReferenceEquals(m, firstMat)}");
+                    /* 按 (材质, 页) 查，不再依赖 TryGetFirstPngBinding 的遍历顺序
+                     * （同一页有多个登记材质，顺序不稳定，旧断言会随机报 sameMat=False）。 */
+                    string pNow = firstMat != null ? stage.GetPngBindingPath(firstMat, meta.prefab) : null;
+                    Check($"cycle{cycle}-same-binding", firstMat != null && pNow == firstPath,
+                          $"path={pNow} (first={firstPath})");
                     var reloaded = !string.IsNullOrEmpty(firstPath) ? stage.LoadPng(firstPath) : null;
                     Check($"cycle{cycle}-rebound-texture", firstMat != null && reloaded != null
-                          && ReferenceEquals(firstMat.mainTexture, reloaded) && stage.IsPngAttached(firstMat),
+                          && ReferenceEquals(firstMat.mainTexture, reloaded)
+                          && stage.IsPngAttached(firstMat, meta.prefab),
                           $"tex={(firstMat == null || firstMat.mainTexture == null ? "null" : firstMat.mainTexture.name)}");
                 }
 
@@ -102,8 +106,8 @@ public static class CgCacheSmoke
                 Check($"cycle{cycle}-attached-cleared", stage.PngAttachedCount == 0, stage.PngAttachedCount);
                 if (firstMat != null)
                 {
-                    Check($"cycle{cycle}-material-unbound", !stage.IsPngAttached(firstMat),
-                          $"attached={stage.IsPngAttached(firstMat)}");
+                    Check($"cycle{cycle}-material-unbound", !stage.IsPngAttached(firstMat, meta.prefab),
+                          $"attached={stage.IsPngAttached(firstMat, meta.prefab)}");
                     Check($"cycle{cycle}-no-dangling-ref",
                           boundTex == null || !ReferenceEquals(firstMat.mainTexture, boundTex),
                           $"tex={(firstMat.mainTexture == null ? "null/original" : firstMat.mainTexture.name)}");
@@ -112,6 +116,18 @@ public static class CgCacheSmoke
 
             int warn = logs.FindAll(s => s.Contains("censor 实际残留")).Count;
             Check("no-censor-residue-warning", warn == 0, warn);
+
+            /* 【跨页污染回归 2026-11-13】同一 bundle 的不同 prefab 共用 Material
+             * （cg10031/cg10032 都在 cg10003_assets_all_*）。旧实现 pngBindings 以 Material
+             * 单键登记：先装的页把 pageDir 钉死，后装的页拿不到自己的 straight-alpha PNG，
+             * 主贴图停在 ETC_RGB4（无 alpha）→ 透明区露出黑/白/红/黄。
+             * 这里在同一 Stage 上按 A→清场→B 与 B→清场→A 两个方向各跑一遍，断言每个方向
+             * 目标页的材质都绑到了**本页**的 PNG（RGBA32 + IsPngAttached(m, pageDir)）。 */
+            Check("cross-page-same-bundle-rebind", CrossPageRebind(stage,
+                "cg10032", "cg10031", Check), "cg10032→cg10031");
+            Check("cross-page-same-bundle-rebind-rev", CrossPageRebind(stage,
+                "cg10031", "cg10032", Check), "cg10031→cg10032");
+
             result["cycles"] = cycleInfo;
             result["logs"] = logs.Count;
             result["distinctPng"] = firstPngCount;
@@ -143,5 +159,65 @@ public static class CgCacheSmoke
         File.WriteAllText(outPath, JsonConvert.SerializeObject(result, Formatting.Indented));
         Debug.Log($"[cache-smoke] {(fails.Count == 0 ? "ALL PASS" : "FAILED " + fails.Count)} -> {outPath}");
         EditorApplication.Exit(fails.Count == 0 ? 0 : 1);
+    }
+
+    /* 跨页重绑回归：play(pageA) → 清场 → play(pageB)，断言 pageB 的每个材质都绑着
+     * **本页**的 alpha PNG（format RGBA32），且没有材质还停在 ETC_RGB4。
+     * 只查对象/格式/绑定关系，不读像素、不看图。 */
+    static bool CrossPageRebind(CgStage stage, string pageA, string pageB,
+                                Action<string, bool, object> check)
+    {
+        var data = stage.Data;
+        var metaA = data.GetPage(pageA);
+        var metaB = data.GetPage(pageB);
+        if (metaA == null || metaB == null) return false;
+
+        // A：装页 → 立刻清场（模拟"回图鉴"），A 的登记留在 pngBindings 里
+        var pa = CgPage.Create(stage, metaA);
+        if (pa == null) return false;
+        stage.AttachPage(pa);
+        int aBound = stage.PngAttachedCount;
+        stage.DetachPage(destroy: true);
+        stage.ClearPngCache();
+
+        // B：同一 Stage 再装
+        var pb = CgPage.Create(stage, metaB);
+        if (pb == null) return false;
+        stage.AttachPage(pb);
+
+        int total = 0, good = 0, opaque = 0, noPng = 0;
+        var misses = new List<string>();
+        foreach (var r in pb.Root.GetComponentsInChildren<Renderer>(true))
+        {
+            if (r == null) continue;
+            foreach (var m in r.sharedMaterials)
+            {
+                if (m == null || m.mainTexture == null) continue;
+                if (CgPage.IsCensorMaterial(m)) continue;      // 马赛克/遮罩不参与
+                // 页背景四边形是 SetupPageBackgrounds 新建的 TkfmPageBg_*（Sprites/Default），
+                // 不走 spine 图集材质回退管线，不参与本断言。
+                if (m.name.StartsWith("TkfmPageBg_")) continue;
+                total++;
+                bool attached = stage.IsPngAttached(m, metaB.prefab);
+                if (attached) good++;
+                else
+                {
+                    // 没有对应 alpha PNG 的材质（背景/无导出的图集页）不算回归：
+                    // 这类材质本来就不该被绑直通图。
+                    string mtName = m.mainTexture.name;
+                    bool pngExists = File.Exists(data.AlphaPngPathIn(metaB.prefab, mtName))
+                                  || File.Exists(data.AlphaPngPath(mtName));
+                    if (pngExists) misses.Add($"{m.name} shader={m.shader.name} tex={mtName}");
+                    else noPng++;
+                }
+                if (m.mainTexture is Texture2D t2 && t2.format == TextureFormat.ETC_RGB4) opaque++;
+            }
+        }
+        foreach (var s in misses) Debug.Log($"[cache-smoke]   miss {pageB}: {s}");
+        Debug.Log($"[cache-smoke] cross-page {pageA}→{pageB}: A绑定={aBound} "
+            + $"B材质={total} 已绑本页PNG={good} 无PNG可绑={noPng} 应绑未绑={misses.Count} 仍无alpha={opaque}");
+        stage.DetachPage(destroy: true);
+        stage.ClearPngCache();
+        return total > 0 && misses.Count == 0 && opaque == 0;
     }
 }
