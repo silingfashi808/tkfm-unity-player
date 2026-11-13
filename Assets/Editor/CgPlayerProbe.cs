@@ -1032,6 +1032,23 @@ public static class CgPlayerProbe
                   a29.EventSoundHit == hitBefore + 1 && a29.LiveCount == 0,
                   $"hit={a29.EventSoundHit} live={a29.LiveCount}");
 
+            /* 【端到端 args→登记键】真值 op29 块 @0x216392c 有 `sub w1,w8,#1`：
+             * 剧本 args[0] 是 1 基槽位号，posID 必须减 1 才与事件侧 GetIdFromName(...)-1 对齐。
+             * 旧实现直接传 args[0]，全量语料 80.7% 的 op29 静音、17.6% 落到相邻槽位；
+             * 上面那些断言只测了 SetSoundByPos 的内部自洽，所以没抓到这条。 */
+            {
+                /* 走真实 op 派发路径（runner.Exec(29,…) → case 29 → s2.Audio.SetSoundByPos(args[0]-1)），
+                 * 用 -1 后的键查登记，验证换算而不是只看内部自洽。 */
+                ex(29, new[] { 1, 1957, 1960 });                       // args[0]=1 → posID 0
+                bool reg0 = runner.audio.PickSoundByPos(0) == 1957;
+                bool noCross = runner.audio.PickSoundByPos(1) == 0;      // 不该登记到 1
+                ex(29, new[] { 2, 1957, 1960 });                       // args[0]=2 → posID 1
+                bool reg1 = runner.audio.PickSoundByPos(1) == 1957;
+                Check("B3 op29 args[0] 是 1 基 → 登记键 = args[0]-1",
+                      reg0 && noCross && reg1, $"pos0={reg0} noCross={noCross} pos1={reg1}");
+                runner.audio.SetSoundByPos(0, 0, 0); runner.audio.SetSoundByPos(1, 0, 0);
+            }
+
             // 数据侧：manifest 里 `se1953.wav`(4.54s 早期遗留) 与 `voice/se1953.mp3`
             // (26.958s，sound19 包里的真音效本体) 撞同一个裸名 key。索引必须显式让
             // voice/ 版赢，且时长按解析到的 rel 精确取，不能靠 manifest 插入顺序。

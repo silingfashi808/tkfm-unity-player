@@ -72,10 +72,13 @@ namespace TkfmPlayer
 
         public static string ResolveDataRoot()
         {
-            // 候选顺序 = 开发机优先（环境变量/工程内提示文件/PC 默认目录），设备上前三个都不存在，
-            // 命中第四个 persistentDataPath —— Android 上这是**唯一可直接 File IO 的自有目录**
-            // （/storage/emulated/0/Android/data/<包名>/files）。StreamingAssets 在 APK 里是
-            // "...base.apk!/assets" 这种伪路径，File.Exists/ReadAllBytes 一律失败，只能兜底。
+            // 候选顺序 = 开发机优先（环境变量/工程内提示文件/PC 默认目录），设备上前三个都不存在。
+            // 【Android 顺序修正 2026-11-13】内部私有目录（getFilesDir）必须排在
+            // Application.persistentDataPath **之前**：SAF 导入（AndroidDataImporter）写的是
+            // getFilesDir()/playerdata，而 persistentDataPath 在 Android 上是外部私有目录
+            // /storage/emulated/0/Android/data/<包名>/files。旧顺序先命中后者，于是只要设备上
+            // 曾用 adb push 投过一份旧数据，用户走完 SAF 导入后仍然读到旧目录 ——
+            // 表现就是"导入成功但没生效 / 换个运行又正常"，且日志里看不出来。
             string env = Environment.GetEnvironmentVariable("TKFM_PLAYERDATA");
             if (!string.IsNullOrEmpty(env) && Directory.Exists(env)) return env;
             string proj = Path.GetDirectoryName(Application.dataPath);
@@ -87,10 +90,11 @@ namespace TkfmPlayer
             }
             string def = @"D:\Unity\exp\playerdata";
             if (Directory.Exists(def)) return def;
-            string pd = Path.Combine(Application.persistentDataPath, "playerdata");
-            if (File.Exists(Path.Combine(pd, "manifest.json"))) return pd;
+            // Android：内部私有目录（SAF 导入落点）优先于外部私有目录（adb push 落点）
             foreach (var cand in AndroidInternalRoots())
                 if (File.Exists(Path.Combine(cand, "manifest.json"))) return cand;
+            string pd = Path.Combine(Application.persistentDataPath, "playerdata");
+            if (File.Exists(Path.Combine(pd, "manifest.json"))) return pd;
             // 工程内兜底（例如把数据放进 Assets/StreamingAssets/playerdata 的打包形态）
             string sa = Path.Combine(Application.streamingAssetsPath, "playerdata");
             if (Directory.Exists(sa)) return sa;
@@ -98,6 +102,23 @@ namespace TkfmPlayer
                 $"找不到 playerdata：请把自包含数据目录（含 manifest.json）放到 {pd}"
                 + (Application.platform == RuntimePlatform.Android ? $" 或 {AndroidInternalRoot()}" : "")
                 + "，或设环境变量 TKFM_PLAYERDATA / 写 <工程根>/playerdata-path.txt");
+        }
+
+        /// <summary>诊断用：把 Android 两个落点各自是否存在/大小打出来（"导入了但没生效"排查）。</summary>
+        public static string DescribeAndroidRoots()
+        {
+            if (Application.platform != RuntimePlatform.Android) return "(非 Android)";
+            var sb = new System.Text.StringBuilder();
+            void Probe(string tag, string p)
+            {
+                string m = p == null ? null : Path.Combine(p, "manifest.json");
+                bool ok = m != null && File.Exists(m);
+                long len = ok ? new FileInfo(m).Length : 0;
+                sb.Append($"{tag}={p ?? "-"} manifest={(ok ? len + "B" : "缺失")}; ");
+            }
+            Probe("内部(getFilesDir)", AndroidInternalRoot());
+            Probe("外部(persistentDataPath)", Path.Combine(Application.persistentDataPath, "playerdata"));
+            return sb.ToString();
         }
 
         // Android 上数据的两个可投递落点：persistentDataPath 通常在外部私有目录

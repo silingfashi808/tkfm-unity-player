@@ -350,7 +350,12 @@ namespace TkfmPlayer
             {
                 if (m.name.IndexOf(marker, StringComparison.OrdinalIgnoreCase) < 0) continue;
                 var s = Shader.Find(shaderName);
-                if (s != null && s.isSupported) { target = s; isBlend = true; }
+                /* 混合变体 shader 必须在 Always Included Shaders 里（TkfmPlayerApkBuild.RuntimeShaders）。
+                 * 缺了会静默退化成普通 PMA 正常混合：Screen 槽的"黑=中性"失效 → 胸口黑环/擦黑背景。 */
+                if (s == null)
+                    log($"[mat][WARN] 混合 shader 缺失 {shaderName}（材质 {m.name} 退化为普通混合；"
+                        + "检查 TkfmPlayerApkBuild.RuntimeShaders / Always Included Shaders）");
+                else if (s.isSupported) { target = s; isBlend = true; }
                 break;
             }
 

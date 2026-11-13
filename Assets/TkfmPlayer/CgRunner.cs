@@ -1041,7 +1041,11 @@ namespace TkfmPlayer
                      *   idS<1 → 删表项，否则 mSoundByPosDic[posID] = TPosSound(idS,idE)。
                      * 声音由 CG 骨架事件 `…/SE_0N`（posID = N-1）触发，取区间内随机一个播一次。
                      * 旧实现在这里开了一条"声道循环"（还把 posID=0 改写成 1），是"循环音效停不下来"的根因。 */
-                    case 29: audio.SetSoundByPos((int)Arg(args, 0), (int)Arg(args, 1), (int)Arg(args, 2)); break;
+                    /* 真值 DoAvgEvt op29 块 @0x216392c-0x2163934：w1 = praAy[0] - 1 作为 posID
+                     * （sub w1,w8,#1），与 GSpineCGObj.OnEvent 的 GetIdFromName(...)-1 同一空间
+                     * （0 基槽位下标）。旧实现直接传 args[0]（1 基），登记键比事件键大 1：
+                     * 全量语料 80.7% 的 op29 完全静音、17.6% 落到相邻槽位。 */
+                    case 29: audio.SetSoundByPos((int)Arg(args, 0) - 1, (int)Arg(args, 1), (int)Arg(args, 2)); break;
                     case 15:
                     {
                         var w = OpWait(args);
@@ -1700,42 +1704,61 @@ namespace TkfmPlayer
             int myToken = runToken;
             running = false;
             SetTransitionLock(true);          // DoStop 的 mIsLock
-            CancelAdvance();
-            CancelSleeps();                   // 旧剧本的等待全部结清（含 DelayedCall）
-            SetFastForward(false);            // DoStop: set_GoSpeedMode(0)
-            audio.FadeStopBgm();              // DoStop: AudioSys.FadeStopMusic
-            audio.StopAllLoops();
-            audio.StopVoiceBox();
-            fx.ResetOverlays();               // DoStop: VibrateEff/MotionViewEff 停止 + 旧过场失效
-            autoTimerAt = -1;
-
-            var color = ParseColor($"#{(uint)clr & 0xffffff:x6}");
-            LogFn($"[op7] ChangeAvg savg{avgId} eff={eff} {CgEffects.ColorHex(color)}"
-                + $"（切换锁 epoch={myEpoch}）");
-            if (eff == 2)
+            /* 【切换锁必须无条件回收】set lock 之后的同步段（audio/fx/StartScript 里的
+             * ClearCg/PrepareSynchronous/actors.Load）与两个 await 都可能抛异常
+             * （MissingReference、bundle 异常、Addressables 空引用）。旧实现没有 try/finally，
+             * 异常沿 await 冒到 Execute 的 catch → 只置 running=false，transitionLock 永远为 true，
+             * 新剧本的 Execute 永久卡在 WaitTransition（无超时、无终态）。 */
+            try
             {
-                await fx.RunBlindPublic(1500, true, true, color);
-            }
-            else
-            {
-                await fx.FadeEffect(color, 1000, true);
-            }
-            if (myEpoch != changeAvgEpoch || myToken != runToken)
-            {
-                LogFn($"[op7] 切换被新请求取代（epoch {myEpoch}→{changeAvgEpoch} token {myToken}→{runToken}），放弃旧过场");
-                return;
-            }
+                CancelAdvance();
+                CancelSleeps();                   // 旧剧本的等待全部结清（含 DelayedCall）
+                SetFastForward(false);            // DoStop: set_GoSpeedMode(0)
+                audio.FadeStopBgm();              // DoStop: AudioSys.FadeStopMusic
+                audio.StopAllLoops();
+                audio.StopVoiceBox();
+                fx.ResetOverlays();               // DoStop: VibrateEff/MotionViewEff 停止 + 旧过场失效
+                autoTimerAt = -1;
 
-            StartScript(avgId.ToString(), true, keepTransitionLock: true);
-            int nt = runToken;
-            // StartScript 的 ResetOverlays 会把遮罩 alpha 归 0；新 AVG 起播后再补反向过场。
-            if (eff == 2) await fx.RunBlindPublic(1500, false, true, color);
-            else await fx.FadeEffect(color, 1000, false);
+                var color = ParseColor($"#{(uint)clr & 0xffffff:x6}");
+                LogFn($"[op7] ChangeAvg savg{avgId} eff={eff} {CgEffects.ColorHex(color)}"
+                    + $"（切换锁 epoch={myEpoch}）");
+                if (eff == 2)
+                {
+                    await fx.RunBlindPublic(1500, true, true, color);
+                }
+                else
+                {
+                    await fx.FadeEffect(color, 1000, true);
+                }
+                if (myEpoch != changeAvgEpoch || myToken != runToken)
+                {
+                    LogFn($"[op7] 切换被新请求取代（epoch {myEpoch}→{changeAvgEpoch} token {myToken}→{runToken}），放弃旧过场");
+                    return;
+                }
 
-            if (myEpoch == changeAvgEpoch && nt == runToken)
-                SetTransitionLock(false);     // 新剧本可以开始执行
-            else
-                LogFn($"[op7] 反向过场期间剧本已再次切换（epoch={changeAvgEpoch} token={runToken}），不释放他人锁");
+                StartScript(avgId.ToString(), true, keepTransitionLock: true);
+                int nt = runToken;
+                // StartScript 的 ResetOverlays 会把遮罩 alpha 归 0；新 AVG 起播后再补反向过场。
+                if (eff == 2) await fx.RunBlindPublic(1500, false, true, color);
+                else await fx.FadeEffect(color, 1000, false);
+
+                if (myEpoch == changeAvgEpoch && nt == runToken)
+                    SetTransitionLock(false);     // 新剧本可以开始执行
+                else
+                    LogFn($"[op7] 反向过场期间剧本已再次切换（epoch={changeAvgEpoch} token={runToken}），不释放他人锁");
+            }
+            catch (Exception e)
+            {
+                LogFn($"[op7] ChangeAvg 异常：{e.GetType().Name}: {e.Message}（释放切换锁并终止）");
+                Debug.LogException(e);
+                // 只回收自己的锁：期间若已有新请求（epoch/token 变化），锁归它管。
+                if (myEpoch == changeAvgEpoch)
+                {
+                    SetTransitionLock(false);
+                    MarkScriptEnd("change-avg-error");
+                }
+            }
         }
 
         /* op65534 CgSettingOver：mAvgNowStep++ 后 DoSceneChangeEnd(false)。
@@ -1980,7 +2003,7 @@ namespace TkfmPlayer
                 case 61: AddBullet(args); break;
                 case 10: audio.PlayBgm(args[0]); break;
                 case 11: if (args[0] != 0) audio.PlaySfx($"se{args[0]}", 0.8f); break;
-                case 29: audio.SetSoundByPos(args[0], args.Length > 1 ? args[1] : 0, args.Length > 2 ? args[2] : 0); break;
+                case 29: audio.SetSoundByPos(args[0] - 1, args.Length > 1 ? args[1] : 0, args.Length > 2 ? args[2] : 0); break;
                 case 30:
                     if (!cgModeOpen) { LogFn("[voice3d] 非 CG 模式（mIsCgMode=false），跳过"); break; }
                     audio.PlayLoopVoice(args[0]); break;

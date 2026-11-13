@@ -149,6 +149,16 @@ namespace TkfmPlayer
                 actor.transChar.localScale = Vector3.one;
                 actor.SAnim = actor.Root.GetComponentInChildren<SkeletonAnimation>(true);
                 if (actor.SAnim != null && !actor.SAnim.valid) actor.SAnim.Initialize(true);
+                /* 【眼睛消失的真根因 2026-11-13】cb prefab 的 SkeletonAnimation._animationName 是
+                 * "Idle"，Initialize(true) 会立刻起播它。而 cb 的 Idle 带 AttachmentTimeline，
+                 * 关键帧对 Emo_01..N 全是 null → 每帧 state.Apply 把表情槽的附件摘成 null。
+                 * op3 ChangeEmo 只写 Slot.A（真值 @0x2860868 也从不 SetAttachment），
+                 * 于是我们刚装的附件活不过一帧：A=1 但 Attachment=null → 整张脸空白（眼睛消失）。
+                 * 真值 GSpineMgr.CreateSpineChar @0x2865D34 在建表情字典**之前**就
+                 * GSpineCharObj.PlayIdle(0,false) → SetAnimation(0, "AVG_Idle", loop:true)；
+                 * AVG_Idle 没有那条 AttachmentTimeline（281 个 cb 里只有 9 个碰 Emo 槽，
+                 * 且 3 个也是全 null，属数据本身），所以表情槽的附件能稳定保留。 */
+                PlayAvgIdleAtLoad(actor);
                 // GSpineCharObj.transModel（+0x68）：op32 Turn 的 set_localEulerAngles 落点。
                 // cb prefab 里是 SkeletonAnimation 所在的子节点；找不到就回退骨架节点本身。
                 actor.transModel = FindDeep(actor.Root.transform, "transModel")
@@ -600,6 +610,26 @@ namespace TkfmPlayer
             return 0;
         }
 
+        /* 装载期等价 GSpineMgr.CreateSpineChar @0x2865D34 的 GSpineCharObj.PlayIdle(0,false)。
+         * 必须在 Initialize(true)（会起播 prefab 的 "Idle"）之后调用，用 SetAnimation 覆盖 track0。
+         * 只选 AVG_Idle：真值 CHAR_IDLE_NAME 就是它；回退 "Idle" 会重新引入
+         * AttachmentTimeline 摘表情附件的问题，所以找不到就保持现状并告警。 */
+        void PlayAvgIdleAtLoad(CgActor a)
+        {
+            if (a?.SAnim?.skeleton?.Data == null) return;
+            var data = a.SAnim.skeleton.Data;
+            var anim = data.FindAnimation("AVG_Idle");
+            if (anim == null)
+            {
+                LogFn($"[actor] {a.assetName} 无 AVG_Idle（真值 CHAR_IDLE_NAME）；"
+                    + "保留 prefab 初始动画，表情附件可能被 Idle 的 AttachmentTimeline 清空");
+                return;
+            }
+            var e = a.SAnim.state.SetAnimation(0, anim.Name, true);
+            if (e != null) e.MixDuration = 0f;      // 装载期直接落到目标姿势，不要混合过渡
+            LogFn($"[actor] {a.assetName} 装载期起播 {anim.Name}（真值 PlayIdle(0)）");
+        }
+
         // GSpineCharObj.PlayAni @0x2861350：aniID>9 走 string.Format("Act_{0:D2}", aniID)；
         // <=9 走骨架自带的默认待机动画（元数据里同时存在 AVG_Idle / Idle / Idle_02 字面量）。
         static string FindAni(CgActor a, int aniID, bool allowDefault)
@@ -902,12 +932,12 @@ namespace TkfmPlayer
                     a.visible = false;
                     break;
                 case 3: // RtoLShow：SetPosScale(POS_ACTOR_HIDER=(2000,0)) → y 复位 0，从屏右滑入
-                    PlaceAndShow(a, OffscreenX, 0f, scaleX);
+                    PlaceAndShow(a, OffscreenX, 0f, scaleX, Vec.Of(px, py, 0));
                     StartFade(a, 0f, 1f, dur);
                     slideFrom = Vec.Of(OffscreenX, 0f, 0);
                     break;
                 case 4: // LtoRShow：同上，起点 = POS_ACTOR_HIDEL=(-2000,0)
-                    PlaceAndShow(a, -OffscreenX, 0f, scaleX);
+                    PlaceAndShow(a, -OffscreenX, 0f, scaleX, Vec.Of(px, py, 0));
                     StartFade(a, 0f, 1f, dur);
                     slideFrom = Vec.Of(-OffscreenX, 0f, 0);
                     break;
@@ -951,10 +981,15 @@ namespace TkfmPlayer
             return nextSec > 0 && !isGoNext ? nextSec * 1000.0 : 0;
         }
 
-        void PlaceAndShow(CgActor a, float px, float py, float scaleX)
+        /* oriPosOverride：真值 DoShowActor 的 kind1/3/4/7 都把**入参 position**（预设点）
+         * 写进 GSpineCharObj+0x78，即使 kind3/4 的显示起点是 POS_ACTOR_HIDER（屏外）。
+         * 旧实现在 kind3/4 里顺带把 oriPos 写成了屏外点，导致后续 op13 kind1/2 的
+         * "先回 oriPos 再补间"把角色瞬移出屏（全量语料 235 条 op13 紧跟 op2 kind3/4）。 */
+        void PlaceAndShow(CgActor a, float px, float py, float scaleX, Vec? oriPosOverride = null)
         {
             a.transChar.localPosition = new Vector3(px, py, 0);
-            a.oriPos = Vec.Of(px, py, 0);              // GSpineCharObj+0x78：DoShowActor 写入 showPos
+            // GSpineCharObj+0x78：DoShowActor 写入入参 position（不是屏外起点）
+            a.oriPos = oriPosOverride ?? Vec.Of(px, py, 0);
             a.transChar.localScale = new Vector3(scaleX, scaleX, 1f);   // SetPosScale：localPosition+localScale
             bool wasActive = a.Root.activeSelf;
             a.Root.SetActive(true);

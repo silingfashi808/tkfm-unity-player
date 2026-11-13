@@ -143,6 +143,10 @@ namespace TkfmPlayer
             if (!string.IsNullOrEmpty(ShotsDir)) Directory.CreateDirectory(ShotsDir);
 
             Log($"[boot] data root={Data.dataRoot}");
+            // Android 上把两个可投递落点都打出来：SAF 导入写内部、adb push 写外部，
+            // 只有一个是实际生效的（"导入了但没变化"全靠这两行区分）。
+            if (Application.platform == RuntimePlatform.Android)
+                Log($"[boot] roots {CgData.DescribeAndroidRoots()}");
             Log($"[boot] scripts={Data.pageScripts.Count} audio={Data.audioIndex.Count} text={Data.textData.Count} lang={Data.Lang} view={Stage.ViewW}x{Stage.ViewH}");
 
             if (!string.IsNullOrEmpty(ScriptId))
@@ -527,7 +531,8 @@ namespace TkfmPlayer
         void HandleScriptEnd(string kind)
         {
             bool failed = kind == "load-failed" || kind == "jump-failed"
-                       || kind == "change-avg-invalid" || kind == "error";
+                       || kind == "change-avg-invalid" || kind == "change-avg-error"
+                       || kind == "error";
             string sid = Runner != null ? Runner.scriptId : null;
             if (Runner?.Dialog != null)
             {

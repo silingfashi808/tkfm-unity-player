@@ -31,11 +31,20 @@ public static class TkfmPlayerApkBuild
 
     // 运行时 Shader.Find 名单：构建里 Shader.Find 只能命中 Always Included Shaders 表。
     //   Spine/Skeleton      —— CgPage.FixAllMaterialsInPlace / spine AtlasUtilities 的材质回退
+    //   Spine/Blend Modes/* —— CgPage.BlendVariantShaders：材质名带 SkeletonPMAScreen/Multiply/
+    //                          Additive 的混合槽必须换成对应 PMA 变体，否则 Screen（黑=中性）
+    //                          退化成 Normal，撒旦 h2 胸口黑环 / Light 层擦黑背景会复发。
+    //                          这三个 shader 只被 BlendModeMaterials 的 .mat 引用，那些 .mat 不进包，
+    //                          所以必须显式 AlwaysInclude —— 旧清单漏了它们，真机上 Shader.Find
+    //                          恒返回 null（产物级核实：APK 的任何 Data 资产都不含 "Skeleton PMA"）。
     //   Legacy Particles/*  —— CgParticles.FallbackShader（粒子 shader 不支持时的加色兜底）
     //   UI/Default          —— uGUI Text/Image（图鉴、设置弹窗、HUD、对白）
     static readonly string[] RuntimeShaders =
     {
         "Spine/Skeleton",
+        "Spine/Blend Modes/Skeleton PMA Screen",
+        "Spine/Blend Modes/Skeleton PMA Multiply",
+        "Spine/Blend Modes/Skeleton PMA Additive",
         "Legacy Shaders/Particles/Additive",
         "Particles/Standard Unlit",
         "UI/Default",
