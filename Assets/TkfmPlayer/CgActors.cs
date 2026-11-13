@@ -155,7 +155,7 @@ namespace TkfmPlayer
                  * （默认关），播放器与 CG 页同款语义：移除槽位覆盖，回落图集默认材质。
                  * 初始化时（Initialize(true)）OnEnable 已跑过一次，此处兜住装载期；显示期
                  * 的重新灌回在 Show()/op2 里再兜。 */
-                if (actor.SAnim != null) CgPage.RemoveCensorSlotMaterials(actor.SAnim, LogFn);
+                if (actor.SAnim != null) CgPage.ReapplyCensorStrip(actor.SAnim, stage, LogFn, actor.assetName);
             }
             LogFn($"[actor] mActorCharAy={list.Count}");
         }
@@ -528,6 +528,8 @@ namespace TkfmPlayer
                 sk.SetSkin(skin);
                 for (int i = 0; i < sk.Slots.Count; i++) SetupAttachment(a, i);
                 a.SAnim.state.Apply(sk);
+                // 【B2】换肤（Lv3 会装 Mosaic 网格）生效后统一重跑 censor 清理
+                CgPage.ReapplyCensorStrip(a.SAnim, stage, LogFn, a.assetName);
                 LogFn($"[op19] {a.assetName} skin={n}");
                 return 0;
             }
@@ -832,7 +834,7 @@ namespace TkfmPlayer
             a.Root.SetActive(true);
             /* 【D24 二次修】重新激活会触发 SkeletonRendererCustomMaterials.OnEnable 把
              * M_SpineChar_Mosaic 灌回 CustomSlotMaterials——每次显示后兜一遍（幂等）。 */
-            if (!wasActive && a.SAnim != null) CgPage.RemoveCensorSlotMaterials(a.SAnim, LogFn);
+            if (!wasActive && a.SAnim != null) CgPage.ReapplyCensorStrip(a.SAnim, stage, LogFn, a.assetName);
             a.visible = true;
         }
 
@@ -855,7 +857,7 @@ namespace TkfmPlayer
             if (a == null || a.Root == null) return;
             bool wasActive = a.Root.activeSelf;
             a.Root.SetActive(v);
-            if (v && !wasActive && a.SAnim != null) CgPage.RemoveCensorSlotMaterials(a.SAnim, LogFn);
+            if (v && !wasActive && a.SAnim != null) CgPage.ReapplyCensorStrip(a.SAnim, stage, LogFn, a.assetName);
             a.visible = v;
         }
 
@@ -877,7 +879,7 @@ namespace TkfmPlayer
             {
                 bool wasActive = list[k].Root.activeSelf;
                 list[k].Root.SetActive(true);
-                if (!wasActive && list[k].SAnim != null) CgPage.RemoveCensorSlotMaterials(list[k].SAnim, LogFn);
+                if (!wasActive && list[k].SAnim != null) CgPage.ReapplyCensorStrip(list[k].SAnim, stage, LogFn, list[k].assetName);
                 list[k].visible = true;
             }
         }

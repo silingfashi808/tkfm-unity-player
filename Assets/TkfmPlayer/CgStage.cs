@@ -24,8 +24,111 @@ namespace TkfmPlayer
         public CgCameraFx camFx;
 
         SpriteRenderer avgBgSprite, pageBgSprite, maskSprite;
+        Sprite avgBgSpriteRef;               // avgBgSprite 当前持有的程序创建 Sprite（ClearPngCache 前销毁）
         Sprite whiteSprite;
         readonly Dictionary<string, Texture2D> pngCache = new Dictionary<string, Texture2D>();
+
+        /* ---- 材质 ↔ Stage PNG 生命周期（F1，2026-11-12） --------------------------------
+         * FixAllMaterialsInPlace 是"就地"改共享材质（图集页/blend 表/renderer 共享同一对象），
+         * 因此共享材质会长期持有 Stage.LoadPng 创建的贴图。若图鉴清场只清 pngCache 字典，
+         * 贴图仍被材质引用 → 永不释放；下次又新建一张 → 长会话单调增长；而且 shader 已回退的
+         * 材质会被 FixAllMaterialsInPlace 的 isSupported 门槛跳过，永远用旧贴图。
+         * 修法：登记每个被就地回退的材质（材质 → 运行时 PNG 路径 / 原贴图 / 所属 pageDir）。
+         *   - 清场：把 mainTexture 还原成**原贴图**（bundle 资源，不销毁），标记 attached=false；
+         *   - 再装载：当前 pageDir 的登记材质即使 shader 已 supported 也重走回退/重绑，
+         *     由 LoadPng 重新解码并赋回；其它 pageDir 的登记材质不动（避免把历史页全量重载）。
+         * 只销毁 Stage 自己 LoadPng 创建的贴图；bundle 原贴图与 CgParticles.BlobTex 不碰。 */
+        sealed class PngBinding
+        {
+            public string path;
+            public string pageDir;
+            public Texture original;          // 首次替换前的 bundle 贴图（可能为 null）
+            public Texture bound;             // 当前绑定的 Stage PNG（清场后置 null）
+            public bool attached;
+        }
+        readonly Dictionary<Material, PngBinding> pngBindings = new Dictionary<Material, PngBinding>();
+
+        public int PngBindingCount { get { PrunePngBindings(); return pngBindings.Count; } }
+        public int PngAttachedCount
+        {
+            get
+            {
+                int n = 0;
+                foreach (var kv in pngBindings) if (kv.Value.attached && kv.Key != null) n++;
+                return n;
+            }
+        }
+
+        void PrunePngBindings()
+        {
+            var dead = new List<Material>();
+            foreach (var kv in pngBindings) if (kv.Key == null) dead.Add(kv.Key);
+            foreach (var m in dead) pngBindings.Remove(m);
+        }
+
+        public string GetPngBindingPath(Material m)
+        {
+            if (m == null) return null;
+            return pngBindings.TryGetValue(m, out var b) ? b.path : null;
+        }
+
+        /// <summary>该材质是否属于当前 pageDir 且处于"已清场待重绑"状态（Fix 的 isSupported 例外）。</summary>
+        public bool NeedsPngRebind(Material m, string pageDir)
+        {
+            if (m == null || !pngBindings.TryGetValue(m, out var b)) return false;
+            if (b.attached) return false;
+            bool sameDir = (string.IsNullOrEmpty(b.pageDir) && string.IsNullOrEmpty(pageDir))
+                        || b.pageDir == pageDir;
+            return sameDir;
+        }
+
+        public bool IsPngAttached(Material m)
+            => m != null && pngBindings.TryGetValue(m, out var b) && b.attached;
+
+        /// <summary>验收用：取一条登记材质（优先当前 attached 的），用于跨"装载-清场"周期检查重绑。</summary>
+        public bool TryGetFirstPngBinding(out Material mat, out string path, out bool attached)
+        {
+            PrunePngBindings();
+            foreach (var kv in pngBindings)
+            {
+                if (kv.Key == null) continue;
+                mat = kv.Key; path = kv.Value.path; attached = kv.Value.attached;
+                return true;
+            }
+            mat = null; path = null; attached = false;
+            return false;
+        }
+
+        /// <summary>首次登记时记住原贴图；后续重绑不覆盖 original。</summary>
+        public void BindMaterialPng(Material m, string path, Texture original, string pageDir, Texture2D tex)
+        {
+            if (m == null || tex == null) return;
+            if (!pngBindings.TryGetValue(m, out var b))
+            {
+                b = new PngBinding { original = original, pageDir = pageDir };
+                pngBindings[m] = b;
+            }
+            b.path = path;
+            b.bound = tex;
+            b.attached = true;
+            m.mainTexture = tex;
+        }
+
+        void UnbindAllMaterialPng()
+        {
+            PrunePngBindings();
+            foreach (var kv in pngBindings)
+            {
+                var m = kv.Key;
+                var b = kv.Value;
+                if (m == null) continue;
+                // 还原 bundle 原贴图（不属于 Stage，绝不销毁）；没有原贴图则置 null。
+                if (ReferenceEquals(m.mainTexture, b.bound) || b.bound == null)
+                    m.mainTexture = b.original;
+                b.bound = null;
+                b.attached = false;
+            }
+        }
 
         public int ViewW = 720, ViewH = 1600;
         public string DefaultAspect = "20:9";
@@ -339,7 +442,10 @@ namespace TkfmPlayer
                 LogFn($"[bg] 未导出 {name}（真值此时贴图为 null）");
                 return false;
             }
-            avgBgSprite.sprite = MakeSprite(tex);
+            var sp = MakeSprite(tex);
+            if (avgBgSpriteRef != null && avgBgSpriteRef != sp) DestroyNow(avgBgSpriteRef);
+            avgBgSpriteRef = sp;
+            avgBgSprite.sprite = sp;
             avgBgSprite.enabled = true;
             FitAvgBg();
             AvgBgLoaded = name;
@@ -351,6 +457,50 @@ namespace TkfmPlayer
         {
             if (avgBgSprite != null) avgBgSprite.enabled = false;
             AvgBgLoaded = null;
+        }
+
+        /* 【F1 图鉴加载批量清理】销毁 pngCache 里的直通贴图。
+         * 调用顺序必须由上层保证：先销毁/隐藏当前页与隐藏页（CgRunner.ReleaseForGallery），
+         * 再清 avg 背景 Sprite/材质，最后才到这里。
+         * 清场前先把登记材质的 mainTexture 还原成 bundle 原贴图并标记 attached=false，
+         * 这样 Stage PNG 没有任何材质引用，可以全部销毁；下一次装载同一 pageDir 时
+         * FixAllMaterialsInPlace 会因 NeedsPngRebind 重新 LoadPng + 绑回。
+         * 只销毁 Stage.LoadPng 创建的贴图；SharedBundles / bundle 原贴图 / BlobTex 不碰。 */
+        public (int destroyed, int kept) ClearPngCache()
+        {
+            // 程序创建的背景 Sprite 先断开对贴图的引用（Sprite 不是 Material，不在登记表里）。
+            if (avgBgSpriteRef != null) { DestroyNow(avgBgSpriteRef); avgBgSpriteRef = null; }
+            if (avgBgSprite != null) avgBgSprite.sprite = null;
+
+            UnbindAllMaterialPng();       // 材质改回原贴图，让下面可以真正释放 Stage PNG
+
+            int destroyed = 0;
+            foreach (var kv in pngCache)
+            {
+                var t = kv.Value;
+                if (t == null) continue;
+                DestroyNow(t);
+                destroyed++;
+            }
+            pngCache.Clear();
+            LogFn($"[cache] pngCache 清理：销毁 {destroyed}，材质绑定 {PngBindingCount} 条已解绑（下次按 pageDir 重绑）");
+            return (destroyed, 0);
+        }
+
+        public int PngCacheCount => pngCache.Count;
+
+        /// <summary>验收用：当前 Stage 持有的 PNG 贴图实例 ID（记录到 smoke JSON，证明每次清场归零）。</summary>
+        public int[] PngCacheInstanceIds()
+        {
+            var list = new List<int>(pngCache.Count);
+            foreach (var kv in pngCache) if (kv.Value != null) list.Add(kv.Value.GetInstanceID());
+            return list.ToArray();
+        }
+
+        static void DestroyNow(UnityEngine.Object o)
+        {
+            if (o == null) return;
+            if (Application.isPlaying) UnityEngine.Object.Destroy(o); else UnityEngine.Object.DestroyImmediate(o);
         }
 
         // 页背景：2026-11-08 起由 prefab 的 Background 节点直出（CgPage.SetupPageBackgrounds，

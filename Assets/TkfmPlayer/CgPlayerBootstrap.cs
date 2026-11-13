@@ -299,11 +299,12 @@ namespace TkfmPlayer
                 Stage.ApplyScreenFit(screenW, screenH);
                 Log($"[fit] screen={screenW}x{screenH} view={Stage.ViewW}x{Stage.ViewH} rect={Stage.Viewport}");
             }
-            float dt = Time.deltaTime;
-            if (Runner != null) CgCameraFx.ClockMs += dt * 1000.0 * Math.Max(0.0001, Runner.SpeedK);
+            bool frozen = Runner != null && Runner.Frozen;   // SKIP 确认：冻结时钟/动画/音频/推进
+            float dt = frozen ? 0f : Time.deltaTime;
+            if (Runner != null && !frozen) CgCameraFx.ClockMs += dt * 1000.0 * Math.Max(0.0001, Runner.SpeedK);
             double now = CgCameraFx.ClockMs;
 
-            if (CamFx != null && Stage != null)
+            if (!frozen && CamFx != null && Stage != null)
             {
                 bool dirty = CamFx.UpdateCamera(now);
                 dirty |= CamFx.UpdateMotion(now);
@@ -316,8 +317,11 @@ namespace TkfmPlayer
                 Runner?.actors.Update(now, dt);      // op17/63/66 角色层（spine 在 Play 模式自更新，这里只跑补间）
                 Stage.Page?.UpdateTsTween(now);
             }
-            Runner?.Tick(now);
-            Audio?.Tick(now);
+            if (!frozen)
+            {
+                Runner?.Tick(now);
+                Audio?.Tick(now);
+            }
 
             // CLI 抓帧钩子
             if (Headless && ShotAfterCmd > 0 && Runner != null && (Runner.pc - 1) >= ShotAfterCmd && ShotAfterCmd > 0 && !shotTaken)
@@ -326,6 +330,8 @@ namespace TkfmPlayer
                 TakeShot(ShotsDir, $"cmd{Runner.pc - 1}");
             }
             // 完成判定
+            if (!Headless && Runner != null && Runner.TryConsumeScriptEnd(out var endKind))
+                HandleScriptEnd(endKind);                       // 在 Execute 调用栈外清场并回图鉴
             if (Runner != null && Runner.EndKind != null && !Finished)
             {
                 Finished = true;
@@ -369,6 +375,12 @@ namespace TkfmPlayer
 
         void HandleInput(double now)
         {
+            // SKIP 确认弹窗期间：真正冻结输入（点击/长按/键盘全部不透传），只留 Esc = 取消。
+            if (Runner != null && Runner.Frozen)
+            {
+                if (Input.GetKeyDown(KeyCode.Escape)) Runner.CancelSkipConfirm();
+                return;
+            }
             // 预载窗口（点击预览图之后、进入 CG 之前）：loading 是全屏遮罩，
             // 期间不透传点击推进 / 快进 / 切剧本 / Esc，避免旧剧本误推进或并发预载。
             if (Loading != null && Loading.Visible) return;
@@ -460,7 +472,7 @@ namespace TkfmPlayer
                 RequestScript(Runner.scriptId);
             if (Input.GetKeyDown(KeyCode.A)) Runner?.ToggleAuto();
             if (Input.GetKeyDown(KeyCode.J) && Runner != null) Runner.Dialog?.OpenLog();
-            if (Input.GetKeyDown(KeyCode.X) && Runner != null) SkipScript();
+            if (Input.GetKeyDown(KeyCode.X) && Runner != null) Runner.RequestSkipConfirm();   // 与 SKIP 键同款确认
             if (Input.GetKeyDown(KeyCode.N) && Runner != null) StartNextScript();
             if (Input.GetKeyDown(KeyCode.B) && Runner != null) StartRandomScript();
             if (Input.GetKeyDown(KeyCode.L) && Runner != null)
@@ -471,7 +483,7 @@ namespace TkfmPlayer
             }
             if (Input.GetKeyDown(KeyCode.V)) CycleAspect();
             if (Input.GetKeyDown(KeyCode.S)) TakeShot(Path.GetTempPath(), "manual");
-            if (Input.GetKeyDown(KeyCode.H) && Runner != null) ShowHud = !ShowHud;
+            if (Input.GetKeyDown(KeyCode.H) && Runner != null) SetHudVisible(!ShowHud);
         }
 
         bool pressOnUi;
@@ -502,13 +514,43 @@ namespace TkfmPlayer
         public void SkipScript()
         {
             if (Runner == null || Headless) return;
-            if (Runner.Dialog != null && Runner.Dialog.LogVisible) Runner.Dialog.CloseLog();
+            // 确认后的落点：AbortScript 登记 skipped 终态；消费后统一清场回图鉴。
             Runner.AbortScript();
+            Runner.TryConsumeScriptEnd(out var kind);
+            HandleScriptEnd(kind ?? "skipped");
+        }
+
+        /* F1：播放终态（natural / fade-do-stop / skipped / load-failed / jump-failed /
+         * change-avg-invalid / error）的一次性收尾。由 Update 在 Execute 调用栈外消费
+         * TryConsumeScriptEnd 后进入，或由 SkipScript（确认跳过 / UI 线程）直接进入。
+         * 失败态不伪装成成功：日志与 Finished 都按实际 kind 记录，只是仍然回图鉴。 */
+        void HandleScriptEnd(string kind)
+        {
+            bool failed = kind == "load-failed" || kind == "jump-failed"
+                       || kind == "change-avg-invalid" || kind == "error";
+            string sid = Runner != null ? Runner.scriptId : null;
+            if (Runner?.Dialog != null)
+            {
+                Runner.Dialog.CloseLog();
+                Runner.Dialog.HideSkipConfirm();
+            }
+            Log($"[end] savg{sid} kind={kind}{(failed ? "（播放失败，仍返回图鉴）" : "")}");
+            if (failed) Debug.LogWarning($"[TKFM] [end] savg{sid} 播放失败 kind={kind}");
+            Runner?.ReleaseForGallery();      // 停声/释放页面与隐藏页/清 PNG 缓存（AssetBundle 缓存保留）
             ScriptId = null;
             AudioListener.pause = false;
             Finished = false;
-            if (Gallery != null && Gallery.Visible == false) Gallery.Open();
-            Log("[skip] 剧本已跳过并释放资源，回到图鉴");
+            if (Gallery != null) Gallery.Open();
+        }
+
+        /* B1：HUD 的唯一外部显隐入口（H 键 / 场景默认值同步）。隐藏时同时清空文字，
+         * 避免"字段 false 但上次内容还挂在 Canvas 上"。 */
+        public void SetHudVisible(bool v)
+        {
+            ShowHud = v;
+            if (Runner == null) return;
+            Runner.SetHudVisible(v);
+            if (v) UpdateHud();
         }
 
         // 默认关闭：HUD 是开发期调试叠层（savg 进度 / 相机 / fps / err），正式使用时会挡住画面。
@@ -544,7 +586,10 @@ namespace TkfmPlayer
 
         void UpdateHud()
         {
-            if (Runner == null || !ShowHud) return;
+            if (Runner == null) return;
+            // 同步显隐（含场景默认关闭/字段外部修改）；隐藏时 Runner 会清空文字并禁用对象。
+            Runner.SetHudVisible(ShowHud);
+            if (!ShowHud) return;
             var cam = CamFx.st;
             Runner.SetHud(
                 $"tkfm cg player (unity)\n" +

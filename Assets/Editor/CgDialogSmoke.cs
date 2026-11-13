@@ -262,9 +262,22 @@ public static class CgDialogSmoke
             dlg.CloseLog();
             runner.ToggleAuto();
 
-            // ============================================================ SKIP 跳过剧本
+            // ============================================================ SKIP 确认弹窗（F2）
             int genBefore = audio.Generation;
             dlg.SkipClickForTest();
+            Check("skip-confirm-opens", dlg.SkipConfirmVisible && skipCalls == 0,
+                  $"confirm={dlg.SkipConfirmVisible} calls={skipCalls}");
+            Check("skip-freezes-runner", runner.Frozen && Mathf.Approximately(Time.timeScale, 0f),
+                  $"frozen={runner.Frozen} timeScale={Time.timeScale}");
+            dlg.SkipClickForTest();       // 去重：重复点击不叠弹窗
+            Check("skip-confirm-dedup", dlg.SkipConfirmVisible && skipCalls == 0, skipCalls);
+            dlg.CancelSkipConfirmForTest();
+            Check("skip-cancel-restores", !dlg.SkipConfirmVisible && !runner.Frozen
+                  && skipCalls == 0 && Mathf.Approximately(Time.timeScale, 1f),
+                  $"confirm={dlg.SkipConfirmVisible} frozen={runner.Frozen} ts={Time.timeScale}");
+
+            dlg.SkipClickForTest();
+            dlg.ConfirmSkipForTest();     // 只有确认才 AbortScript / OnSkip
             Check("skip-handler-called", skipCalls == 1, skipCalls);
             Check("skip-stops-runner", !runner.running && runner.EndKind == "skipped",
                   $"running={runner.running} end={runner.EndKind}");
@@ -274,6 +287,19 @@ public static class CgDialogSmoke
             Check("skip-stops-audio", audio.Generation > genBefore, $"{genBefore} → {audio.Generation}");
             Check("skip-hides-dialog", !dlg.DialogVisible && !dlg.LogVisible, dlg.DialogVisible);
             Check("skip-clears-cmds", runner.cmds.Count == 0, runner.cmds.Count);
+
+            /* F1：终态通知一次性消费 + 回图鉴清场（PNG 缓存清空、AssetBundle 缓存保留）。 */
+            bool consumed = runner.TryConsumeScriptEnd(out var endKind);
+            Check("end-notify-once", consumed && endKind == "skipped",
+                  $"consumed={consumed} kind={endKind}");
+            Check("end-notify-consumed", !runner.TryConsumeScriptEnd(out _), "second consume");
+            int bundlesBefore = CgStage.SharedBundles.Count;
+            runner.ReleaseForGallery();
+            Check("release-clears-png", stage.PngCacheCount == 0 && stage.Page == null
+                  && !runner.IsPlaybackActive,
+                  $"png={stage.PngCacheCount} page={(stage.Page == null ? "null" : stage.Page.Meta.key)}");
+            Check("release-keeps-bundles", CgStage.SharedBundles.Count >= bundlesBefore,
+                  $"{bundlesBefore} → {CgStage.SharedBundles.Count}");
 
             /* 剧本边界（OnShow(true) @0x2174FD8 / 0x2175078）：SKIP 会 Hide()，
              * 再起一条剧本必须清掉隐藏态、按钮组恢复、对白框拉回原位。
@@ -287,6 +313,22 @@ public static class CgDialogSmoke
             Check("script-start-resets-hidden", !dlg.TalkHiddenByGesture && !dlg.TalkTweening
                   && dlg.ButtonsActive && Mathf.Abs(dlg.TalkPanelY - oriY) < 0.01f,
                   $"closed={dlg.TalkHiddenByGesture} y={dlg.TalkPanelY:F1} buttons={dlg.ButtonsActive}");
+
+            /* F1：自然耗尽也必须登记终态（不再依赖手动操作/Finished 兜底），且通知可一次性消费。 */
+            int endGuard = 0;
+            while (runner.EndKind == null && endGuard++ < 60000)
+            {
+                CgCameraFx.ClockMs += 100;
+                runner.Tick(CgCameraFx.ClockMs);
+                if (runner.awaitingAdvance) runner.Advance();
+            }
+            Check("end-success-kind", (runner.EndKind == "natural" || runner.EndKind == "fade-do-stop")
+                  && !runner.running,
+                  $"end={runner.EndKind} running={runner.running} guard={endGuard} pc={runner.pc}/{runner.cmds.Count}");
+            bool naturalConsumed = runner.TryConsumeScriptEnd(out var naturalKind);
+            Check("end-success-notify-once", naturalConsumed
+                  && (naturalKind == "natural" || naturalKind == "fade-do-stop"),
+                  $"consumed={naturalConsumed} kind={naturalKind}");
 
             // 恢复画布
             canvas.renderMode = prevMode;

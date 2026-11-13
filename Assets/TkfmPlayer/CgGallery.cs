@@ -1291,6 +1291,10 @@ namespace TkfmPlayer
         {
             if (root == null || chars.Count == 0) return;
             if (Visible) return;
+            /* 【F1】图鉴加载时的批量清理：只在**没有播放态**时做（播放结束/跳过/启动）。
+             * 播放中按 G/Esc 打开图鉴仍保持"暂停可恢复"的旧语义：页面实例和 pngCache
+             * 都留给 Close() 后继续播放；此时清场会破坏恢复。 */
+            if (runner != null && !runner.IsPlaybackActive) runner.ReleaseForGallery();
             runner?.SetFastForward(false);
             if (runner != null) runner.Paused = true;
             AudioListener.pause = true;

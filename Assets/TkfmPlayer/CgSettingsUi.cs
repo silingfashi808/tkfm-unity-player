@@ -6,8 +6,9 @@
 // Web 侧 src/settings.js 读同一份 skin.json，两端不各自维护配色与切片数值。
 //
 // 弹窗：宽 = 屏宽，高 = 80% 屏高（anchorMin.y=0.1 / anchorMax.y=0.9）。
-// 内容：5 条音轨 Slider（主音量/BGM/音效/角色声/环绕音效）、静音模式、回到图鉴、
+// 内容：5 条音轨 Slider（主音量/BGM/音效/角色声/环绕音效）、静音模式、
 //       取消/确定；改动即时作用于 CgAudioSys 的分轨音量总线。
+// F2（2026-11-12）：删除「回到图鉴」按钮及其 handler —— 播放结束由 F1 自动回图鉴。
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -30,7 +31,6 @@ namespace TkfmPlayer
         public bool SkinLoaded => skin != null;
         public int SpriteCount => spriteCache.Count;
         public int SliderCount => sliders.Count;
-        public Action BackToGalleryHandler;      // 默认由 CgPlayerBootstrap 指向 Gallery.Open()
 
         CgData data;
         CgAudioSys audio;
@@ -59,7 +59,6 @@ namespace TkfmPlayer
             data = d; audio = a; gallery = g; font = f;
             uiRoot = FindUiRoot();
             LoadSkin();
-            if (g != null && BackToGalleryHandler == null) BackToGalleryHandler = () => g.Open();
             BuildUi();
             LoadPrefs();
             SyncUi();
@@ -292,11 +291,9 @@ namespace TkfmPlayer
             muteText.text = "OFF";
             Stretch((RectTransform)muteText.transform);
 
-        // ---- 回图鉴 / 取消 / 确定：整枚「丝带」按钮，整图拉伸（= web 的 background-size:100% 100%）。
-        //      Sprite 的 m_Border（230/180）几乎等于整张图宽，做 9-slice 会把文字区压成 0，
-        //      这正是 web 第一版把「回到图鉴」挤成竖排的原因，两端统一走 Simple。
-        MakeSkinButton("BtnBack", content.transform, "apply", "回到图鉴", 84, 0,
-                       () => BackToGallery());
+        // ---- 取消 / 确定：整枚「丝带」按钮，整图拉伸（= web 的 background-size:100% 100%）。
+        //      Sprite 的 m_Border（230/180）几乎等于整张图宽，做 9-slice 会把文字区压成 0。
+        //      F2：原「回到图鉴」按钮已删除（播放结束由 F1 自动返回图鉴），只保留取消/确定。
         // 底部两键不用 HorizontalLayoutGroup：嵌套布局组首帧只算外层，子级会停在
         // RectTransform 默认的 100x100。这里按比例锚定，版式确定性更好。
         var bottom = new GameObject("Bottom", typeof(RectTransform));
@@ -532,12 +529,6 @@ namespace TkfmPlayer
         {
             if (audio != null) audio.SetMuted(m);
             SyncUi();
-        }
-        public void BackToGallery()
-        {
-            Close(false);
-            if (BackToGalleryHandler != null) BackToGalleryHandler();
-            else if (gallery != null) gallery.Open();
         }
 
         public void HideMenu(bool hidden) { if (menuGo != null) menuGo.SetActive(!hidden); }

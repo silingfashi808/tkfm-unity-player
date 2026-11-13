@@ -2,7 +2,7 @@
 //   Unity.exe -batchmode -projectPath D:/Unity/exp/p3895 \
 //     -executeMethod CgSettingsSmoke.Run -logFile out/settings_smoke.log
 // 不依赖 Play Mode：CgSettingsUi 的构建/开关/音量同步都是同步的，
-// 这里直接驱动 UI 并断言皮肤、布局、5 轨 Slider、静音、取消/确定、回到图鉴。
+// 这里直接驱动 UI 并断言皮肤、布局、5 轨 Slider、静音、取消/确定；F2 后不再有「回到图鉴」。
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -37,8 +37,6 @@ public static class CgSettingsSmoke
 
             host = new GameObject("CgSettingsSmoke");
             ui = host.AddComponent<CgSettingsUi>();
-            int backCalls = 0;
-            ui.BackToGalleryHandler = () => backCalls++;
             ui.Initialize(null, data, audio, null, CgPlayerBootstrap.LoadUiFont());
 
             Check("skin-loaded", ui.SkinLoaded, ui.SkinLoaded);
@@ -132,10 +130,14 @@ public static class CgSettingsSmoke
             Check("prefs-restored", Mathf.Abs(ui2.SliderValue(3) - 0.42f) < 1e-4f, ui2.SliderValue(3));
             UnityEngine.Object.DestroyImmediate(ui2Go);
 
-            // ---- 回到图鉴
-            ui.Open();
-            ui.BackToGallery();
-            Check("back-to-gallery", !ui.Visible && backCalls == 1, backCalls);
+            // ---- F2：删除「回到图鉴」按钮与 API（保存的音量/静音语义保持不变）
+            bool hasBackButton = false;
+            foreach (var t in ui.GetComponentsInChildren<Transform>(true))
+                if (t.name == "BtnBack") { hasBackButton = true; break; }
+            Check("no-back-to-gallery-button", !hasBackButton, hasBackButton);
+            Check("no-back-to-gallery-api",
+                  typeof(CgSettingsUi).GetMethod("BackToGallery") == null,
+                  typeof(CgSettingsUi).GetMethod("BackToGallery") != null);
 
             if (fails.Count == 0) result["result"] = "PASS";
             else { result["result"] = "FAIL"; result["fails"] = fails; }

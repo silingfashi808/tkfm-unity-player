@@ -45,8 +45,11 @@ namespace TkfmPlayer
             var page = new CgPage { Meta = meta, Root = go, Stage = stage, LogFn = stage.LogFn };
             page.DisableNonContentNodes();
             page.InitSkeleton();
-            page.DisableCensorSlotMaterials();
+            /* 非 censor 的 shader 回退仍走 FixAllMaterialsInPlace；censor/mosaic 的统一清理
+             * 统一走 ReapplyCensorStrip（CustomSlotMaterials + Mosaic 附件 + 实际子 Renderer
+             * / Separator 部件，且与 isSupported 解耦）。两条都就地改共享材质对象，顺序无关。 */
             page.FixAllMaterialsInPlace();
+            page.ReapplyCensorStrip();
             page.SetupPageBackgrounds();
             page.DisableTexturelessRenderers();
             return page;
@@ -80,6 +83,9 @@ namespace TkfmPlayer
 
         // 页背景四边形（SetupPageBackgrounds 启用的），供显隐切换/探针统计
         public readonly List<Renderer> PageBgRenderers = new List<Renderer>();
+        // 页背景四边形用的程序创建材质（TkfmPageBg_<tex>）。Destroy 时必须销毁：
+        // 它引用 pngCache 里的直通贴图，回图鉴清 pngCache 前要先断开这条引用。
+        public readonly List<Material> PageBgMaterials = new List<Material>();
 
         /* 页背景真值（2026-11-08 第二次修）：prefab 自带的 Background 节点回到 CG 相机世界。
          * 游戏结构 = 一个透视相机渲染 spine + 背景四边形（prefab 子节点，几何各页不同：
@@ -131,6 +137,7 @@ namespace TkfmPlayer
                 if (t.localPosition.z > 0f) mat.renderQueue = 2000;
                 r.sharedMaterial = mat;
                 PageBgRenderers.Add(r);
+                PageBgMaterials.Add(mat);
                 LogFn($"[bg] quad {n} tex={texName} {tex.width}x{tex.height} z={t.localPosition.z:F0} queue={mat.renderQueue}");
             }
         }
@@ -270,7 +277,15 @@ namespace TkfmPlayer
                 // censor / Pixelation 材质被下面原门槛跳过 → 像素化效果原样上屏（所有 CG 都有马赛克）。
                 // 编辑器 / MuMu 上该 shader 不 supported 才被换掉，马赛克是「顺带」消失的。
                 // 这里给 censor 材质开例外，强制走与编辑器相同的回退路径，不再受 isSupported 影响。
-                if (m.shader.isSupported && !censor) { skippedSupported++; continue; }
+                // 【F1 重绑】已登记且属于当前 pageDir 的材质即使 shader 已回退（isSupported）
+                // 也要重新走一次：清场把 Stage PNG 销毁并还原了原贴图，这里负责 LoadPng 重绑。
+                bool needsRebind = stage != null && stage.NeedsPngRebind(m, pageDir);
+                // 已登记但属于别的 pageDir、且已清场未重绑：本轮不要为它重新 LoadPng，
+                // 否则加载页 B 会顺带把页 A 的贴图全量解码回来（缓存清理失效）。
+                bool boundElsewhere = stage != null && stage.GetPngBindingPath(m) != null
+                                   && !stage.IsPngAttached(m) && !needsRebind;
+                if (boundElsewhere) { skippedSupported++; continue; }
+                if (m.shader.isSupported && !censor && !needsRebind) { skippedSupported++; continue; }
                 if (censor) log($"[mat] 强制回退 censor 材质 {m.name} shader={m.shader.name}");
                 // 【缓存污染防护 2026-11-07】粒子 bundle 走进程级缓存，其原始材质归
                 // CgParticles 专属回退管线管 —— 全局扫描若把它们就地换掉，下一趟
@@ -278,36 +293,7 @@ namespace TkfmPlayer
                 // 同会话第二次加载粒子时就会 ETC1 RGB 不透明渲染（黑区/白块）。
                 if (CgParticles.IsOriginalParticleMaterial(m)) continue;
 
-                // 混合模式变体 → 对应 PMA 混合 shader（保住 Screen/Multiply/Additive 语义）；
-                // 合成 PNG 是 straight RGBA，需开 _STRAIGHT_ALPHA_INPUT 让 frag 先 rgb*=a。
-                Shader target = fallback;
-                foreach (var (marker, shaderName) in BlendVariantShaders)
-                {
-                    if (m.name.IndexOf(marker, StringComparison.OrdinalIgnoreCase) < 0) continue;
-                    var s = Shader.Find(shaderName);
-                    if (s != null && s.isSupported) { target = s; blendCount++; }
-                    break;
-                }
-
-                Texture2D mt = null;
-                try { mt = m.mainTexture as Texture2D; } catch { mt = null; }
-                m.shader = target;
-                if (target != fallback) m.EnableKeyword("_STRAIGHT_ALPHA_INPUT");
-                if (mt != null)
-                {
-                    // 同名多版贴图：优先取本页分页目录（alpha_png/<prefab>/<tex>.png，仅冲突名存在），
-                    // 再回退平铺 alpha_png/<tex>.png。
-                    var tex = stage.LoadPng(stage.Data.AlphaPngPathIn(pageDir, mt.name))
-                            ?? stage.LoadPng(stage.Data.AlphaPngPath(mt.name));
-                    if (tex != null) { tex.name = mt.name; m.mainTexture = tex; }
-                    else if (mt.format == TextureFormat.ETC_RGB4 || mt.format == TextureFormat.ETC2_RGBA8)
-                        log($"[mat] {m.name} 无 straight PNG {mt.name}（保留 {mt.format}）");
-                }
-                if (m.IsKeywordEnabled("SPINE_ALPHA_TEXTURE")) m.DisableKeyword("SPINE_ALPHA_TEXTURE");
-                if (m.IsKeywordEnabled("_ALPHATEXTURE_ON")) m.DisableKeyword("_ALPHATEXTURE_ON");
-                if (target != fallback)
-                    log($"[mat] 混合变体 {m.name} -> {target.name}（_STRAIGHT_ALPHA_INPUT）");
-                fixedCount++;
+                if (ApplyFallbackInPlace(stage, log, pageDir, m, fallback, ref blendCount)) fixedCount++;
             }
             log($"[mat-diag] 汇总 scanned={scanned} supported跳过={skippedSupported} censor命中={censorSeen} "
                 + $"实际替换={fixedCount}（混合变体 x{blendCount}）");
@@ -316,6 +302,209 @@ namespace TkfmPlayer
         }
 
         public int FixAllMaterialsInPlace() => FixAllMaterialsInPlace(Stage, LogFn, Meta?.prefab);
+
+        /* 单个材质的回退落点（FixAllMaterialsInPlace / StripCensorMaterialsInPlace 共用）：
+         * 就地改共享材质对象（图集页/blend 表/renderer 共享同一对象），并换上 alpha_png 直通贴图。
+         * 返回值 = 是否真的改了 shader 或贴图（幂等：已回退且已绑直通 PNG 时返回 false，
+         * 避免每轮 reapply 重复打印/重复 LoadPng）。 */
+        static bool ApplyFallbackInPlace(CgStage stage, Action<string> log, string pageDir,
+                                         Material m, Shader fallback, ref int blendCount)
+        {
+            // 混合模式变体 → 对应 PMA 混合 shader（保住 Screen/Multiply/Additive 语义）；
+            // 合成 PNG 是 straight RGBA，需开 _STRAIGHT_ALPHA_INPUT 让 frag 先 rgb*=a。
+            Shader target = fallback;
+            bool isBlend = false;
+            foreach (var (marker, shaderName) in BlendVariantShaders)
+            {
+                if (m.name.IndexOf(marker, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                var s = Shader.Find(shaderName);
+                if (s != null && s.isSupported) { target = s; isBlend = true; }
+                break;
+            }
+
+            Texture2D mt = null;
+            try { mt = m.mainTexture as Texture2D; } catch { mt = null; }
+            /* 路径来源：已登记过 → 用登记路径（清场后 mainTexture 已还原成 bundle 原贴图，
+             * 名字可能仍可用，但登记路径包含本页分页目录信息，优先使用）；否则按原贴图名找
+             * alpha_png/<prefab>/<tex>.png → alpha_png/<tex>.png。 */
+            string pngPath = stage != null ? stage.GetPngBindingPath(m) : null;
+            if (pngPath == null && stage != null && mt != null)
+            {
+                var p1 = stage.Data.AlphaPngPathIn(pageDir, mt.name);
+                pngPath = System.IO.File.Exists(p1) ? p1 : stage.Data.AlphaPngPath(mt.name);
+                if (!System.IO.File.Exists(pngPath)) pngPath = null;
+            }
+            Texture2D bind = stage != null && pngPath != null ? stage.LoadPng(pngPath) : null;
+
+            bool shaderChanged = m.shader != target;
+            bool texChanged = bind != null && !ReferenceEquals(m.mainTexture, bind);
+            if (!shaderChanged && !texChanged) return false;
+
+            m.shader = target;
+            if (isBlend) { blendCount++; m.EnableKeyword("_STRAIGHT_ALPHA_INPUT"); }
+            if (bind != null)
+            {
+                bind.name = mt != null ? mt.name : System.IO.Path.GetFileNameWithoutExtension(pngPath);
+                // 首次登记记住 bundle 原贴图；清场时还原它、重绑时再赋回 Stage PNG。
+                stage.BindMaterialPng(m, pngPath, mt, pageDir, bind);
+            }
+            else if (mt != null && (mt.format == TextureFormat.ETC_RGB4 || mt.format == TextureFormat.ETC2_RGBA8))
+                log($"[mat] {m.name} 无 straight PNG {mt.name}（保留 {mt.format}）");
+            if (m.IsKeywordEnabled("SPINE_ALPHA_TEXTURE")) m.DisableKeyword("SPINE_ALPHA_TEXTURE");
+            if (m.IsKeywordEnabled("_ALPHATEXTURE_ON")) m.DisableKeyword("_ALPHATEXTURE_ON");
+            if (isBlend)
+                log($"[mat] 混合变体 {m.name} -> {target.name}（_STRAIGHT_ALPHA_INPUT）");
+            return true;
+        }
+
+        /* 【B2 防复发统一入口，2026-11-12】
+         * censor/mosaic 材质判定之外的**实际残留**口径：看 shader 是否仍是 Pixelation/Censor。
+         * 材质名/贴图名可能因为回退后仍保留 "Censor"/"Mosaic" 字样（贴图对象换成了同名直通 PNG），
+         * 那种情况不能算实际残留。 */
+        public static bool HasCensorShader(Material m)
+        {
+            if (m == null || m.shader == null) return false;
+            var sn = m.shader.name;
+            return sn.IndexOf("Pixelation", StringComparison.OrdinalIgnoreCase) >= 0
+                || sn.IndexOf("Censor", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /* 全局扫描所有已加载 Material，与 isSupported 解耦地强制回退 censor/mosaic 材质。
+         * 覆盖 atlas 默认页材质 / SkeletonDataAsset 材质表 / blendModeMaterials / renderer
+         * 直挂 submesh（真机 cg10011 的元凶）。保留 dmm 覆盖与非 censor 材质的既有逻辑，
+         * 不清 CustomMaterialOverride、不销毁骨架槽位。
+         * 幂等：已回退且已绑直通 PNG 的材质不会被重复替换/计数。
+         * 返回实际替换的材质数；-1 = 环境无 Spine/Skeleton（无法回退）。 */
+        public static int StripCensorMaterialsInPlace(CgStage stage, Action<string> log, string pageDir = null)
+        {
+            var fallback = Shader.Find("Spine/Skeleton");
+            if (fallback == null) { log("[mat] 无 Spine/Skeleton 可用，censor 清理跳过"); return -1; }
+            int seen = 0, replaced = 0, already = 0, blendCount = 0;
+            foreach (var m in Resources.FindObjectsOfTypeAll<Material>())
+            {
+                if (m == null || m.shader == null) continue;
+                if (!IsCensorMaterial(m)) continue;
+                if (CgParticles.IsOriginalParticleMaterial(m)) continue;
+                seen++;
+                if (!HasCensorShader(m)) { already++; continue; }
+                if (ApplyFallbackInPlace(stage, log, pageDir, m, fallback, ref blendCount))
+                {
+                    replaced++;
+                    log($"[mat] censor 统一清理 {m.name} shader -> {m.shader.name}");
+                }
+            }
+            log($"[mat] censor 全局清理：命中 {seen}，实际替换 {replaced}，已回退(名字保留) {already}"
+                + $"{(blendCount > 0 ? $"（混合变体 x{blendCount}）" : "")} pageDir={pageDir ?? "-"}");
+            return replaced;
+        }
+
+        // 页面/角色实际参与渲染的 Renderer：主 SkeletonAnimation renderer + 所有子 Renderer
+        // （含 SkeletonRenderSeparator 动态创建的 SkeletonPartsRenderer；它们是 skeleton 的子节点，
+        // 但也按 partsRenderers 显式补一遍，防止层级挂载变化时漏掉）。
+        static List<Renderer> CollectPageRenderers(SkeletonAnimation sa)
+        {
+            var list = new List<Renderer>();
+            if (sa == null) return list;
+            var seen = new HashSet<int>();
+            void Add(Renderer r)
+            {
+                if (r == null) return;
+                if (seen.Add(r.GetInstanceID())) list.Add(r);
+            }
+            foreach (var r in sa.GetComponentsInChildren<Renderer>(true)) Add(r);
+            foreach (var sep in sa.GetComponentsInChildren<SkeletonRenderSeparator>(true))
+                foreach (var pr in sep.partsRenderers)
+                    if (pr != null) Add(pr.MeshRenderer);
+            return list;
+        }
+
+        static int StripCensorRenderersInPlace(SkeletonAnimation sa, CgStage stage, Action<string> log,
+                                              string pageDir, ref int blendCount)
+        {
+            int replaced = 0;
+            var fallback = Shader.Find("Spine/Skeleton");
+            if (fallback == null) return 0;
+            foreach (var r in CollectPageRenderers(sa))
+            {
+                var ms = r.sharedMaterials;
+                if (ms == null) continue;
+                foreach (var m in ms)
+                {
+                    if (m == null || !IsCensorMaterial(m)) continue;
+                    if (CgParticles.IsOriginalParticleMaterial(m)) continue;
+                    // shader 已回退的命名 censor 材质不是实际残留，跳过（幂等）。
+                    if (!HasCensorShader(m)) continue;
+                    if (ApplyFallbackInPlace(stage, log, pageDir, m, fallback, ref blendCount))
+                    {
+                        replaced++;
+                        log($"[mat] censor 统一清理 renderer[{r.gameObject.name}] {m.name} shader -> {m.shader.name}");
+                    }
+                }
+            }
+            return replaced;
+        }
+
+        /* 【B2 防复发统一入口】页面/角色重新激活、SetSkin/CombineSkin、部件重建后统一重跑：
+         *   1) CustomSlotMaterials 摘除（OnEnable 会反复灌回）；
+         *   2) 明确 Mosaic/Censor 附件摘除（游戏默认关马赛克；只动 Attachment，不销毁槽位）；
+         *   3) 实际子 Renderer / Separator 部件上的 censor 材质就地回退；
+         *   4) 输出剩余**实际** Pixelation shader / Mosaic 覆盖统计并告警。
+         * 幂等；保留 dmm 的 CustomMaterialOverride、混合模式与 hardHidden。 */
+        public static int ReapplyCensorStrip(SkeletonAnimation sa, CgStage stage, Action<string> log,
+                                             string pageDir = null)
+        {
+            if (sa == null) return 0;
+            RemoveCensorSlotMaterials(sa, log);
+
+            int clearedAttachments = 0;
+            var sk = sa.Skeleton;
+            if (sk != null)
+            {
+                foreach (var s in sk.Slots)
+                {
+                    var att = s.Attachment;
+                    if (att == null) continue;
+                    var an = att.Name ?? "";
+                    bool censorAtt = an.IndexOf("mosaic", StringComparison.OrdinalIgnoreCase) >= 0
+                                  || an.IndexOf("censor", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!censorAtt) continue;
+                    // 只摘附件（可见性），保留槽位/其 Data 与编号表 —— 后续 op25 仍能正常操作。
+                    s.Attachment = null;
+                    clearedAttachments++;
+                }
+            }
+
+            int blendCount = 0;
+            int replaced = StripCensorRenderersInPlace(sa, stage, log, pageDir, ref blendCount);
+
+            int remainPixelation = 0, remainMosaic = 0, namedButFallback = 0, slots = 0;
+            foreach (var r in CollectPageRenderers(sa))
+            {
+                var ms = r.sharedMaterials;
+                if (ms == null) continue;
+                foreach (var m in ms)
+                {
+                    if (m == null || !IsCensorMaterial(m)) continue;
+                    slots++;
+                    if (HasCensorShader(m))
+                    {
+                        if (m.shader.name.IndexOf("Pixelation", StringComparison.OrdinalIgnoreCase) >= 0) remainPixelation++;
+                        if (m.mainTexture != null && m.mainTexture.name.IndexOf("Mosaic", StringComparison.OrdinalIgnoreCase) >= 0) remainMosaic++;
+                    }
+                    else namedButFallback++;
+                }
+            }
+
+            if (remainPixelation > 0 || remainMosaic > 0)
+                log($"[mat][WARN] censor 实际残留：Pixelation={remainPixelation} Mosaic={remainMosaic}"
+                    + $"（渲染槽 {slots}；页面 {pageDir ?? "-"}）");
+            else
+                log($"[mat] censor 统一清理完成：无实际残留（命名保留但 shader 已回退 {namedButFallback}"
+                    + $"，摘 Mosaic/Censor 附件 {clearedAttachments}，替换 {replaced}）");
+            return replaced;
+        }
+
+        public int ReapplyCensorStrip() => ReapplyCensorStrip(SAnim, Stage, LogFn, Meta?.prefab);
 
         // 兜底：材质回退后仍然没有任何贴图的 renderer（马赛克占位四边形等）一律关掉 ——
         // 正常 spine mesh / 背景四边形都有贴图；无贴图的就是"运行时才指派贴图"的节点。
@@ -451,6 +640,12 @@ namespace TkfmPlayer
         public void Destroy()
         {
             if (State != null) { State.Event -= OnSpineEvent; }
+            // 页背景材质是运行时 new 出来的，挂在 Root 的 renderer 上引用 pngCache 贴图；
+            // 回图鉴批量清缓存前必须先把这条引用断开并销毁材质。
+            foreach (var m in PageBgMaterials)
+                if (m != null) UnityEngine.Object.DestroyImmediate(m);
+            PageBgMaterials.Clear();
+            PageBgRenderers.Clear();
             // 【DestroyImmediate】无头泵帧不走 PlayerLoop，Destroy 永不落盘 → 换页后旧页面继续渲染
             if (Root != null) UnityEngine.Object.DestroyImmediate(Root);
             Root = null; SAnim = null; customSkin = null;
@@ -635,6 +830,8 @@ namespace TkfmPlayer
                 if (s != null) { s.Attachment = null; reNulled++; }
             }
             LogFn($"[skin] {name}（只装附件，alpha 保持不变；硬关复位附件 {reNulled} 个）");
+            // 换肤会把 Mosaic_* 网格/材质重新挂上（皮肤 Lv3 路径同款），统一兜一遍
+            ReapplyCensorStrip();
         }
 
         // 等价 spine-unity 的 Slot.SetToSetupAttachment()：只动 attachment 不动 color/alpha
@@ -719,6 +916,8 @@ namespace TkfmPlayer
             }
             if (customSkin != null) customSkin.Clear();
             LogFn($"[combine] apply {(has ? "（用组合皮肤）" : "（回落 default）")}，硬关复位 {restored} 个");
+            // op64/65 组合皮肤同样会重挂附件/材质，统一兜一遍
+            ReapplyCensorStrip();
         }
 
         // ------------------------------------------------------------ 探针

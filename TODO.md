@@ -2,7 +2,9 @@
 
 来源：真机详细实测反馈（Redmi Turbo 3 / 24069RA21C / 澎湃 OS 3 / Android 16 / SDK 36）。
 
-**本轮处理范围：只排查 B2「阴部马赛克」**；其余条目仅登记，待后续排期，不改动代码。
+**本轮处理范围（2026-11-12）：B1、B2 防复发统一入口、F1、F2**；B3/F3/F4 仅登记。
+本轮只做代码 + PC 侧 batchmode/无头验证，**未重新做真机或 MuMu 实机验收**；
+B2 的 2026-11-11 实机验收结论保持为历史记录，与本轮防复发代码验证分开看。
 
 ## 实测环境基线
 
@@ -20,13 +22,25 @@
 
 ### B1 HUD 信息没有成功被关闭
 - 现象：实机上 HUD 信息仍显示，未按预期关闭。
-- 状态：待查。
-- 备注：本轮不动。
+- 状态：**已实现（2026-11-12），待真机验收**。
+- 根因：`TkfmPlayer.unity` 序列化 `ShowHud: 1` 覆盖 CgPlayerBootstrap 字段默认 `false`；
+  `UpdateHud()` 在 `!ShowHud` 时直接 return，从不清已显示文字/对象；`CgRunner.BuildHud()` 默认激活。
+- 修复：
+  - 场景 `Assets/Scenes/TkfmPlayer.unity` 的 `ShowHud` 改为 `0`；
+  - `CgRunner.BuildHud()` 创建即 `SetActive(false)`；新增 `SetHudVisible(bool)` 唯一显隐入口
+    （隐藏时清空文字并禁用 Hud 对象，不碰对白框/Canvas）；
+  - `CgPlayerBootstrap.SetHudVisible(bool)` + `H` 键/`UpdateHud()` 同步调用；
+    `SetHud(string)` 仅在 `HudVisible` 时写文字。
+  - 代码：[CgRunner.cs:294](file:///D:/Unity/exp/p3895/Assets/TkfmPlayer/CgRunner.cs#L294)、
+    [CgRunner.cs:318](file:///D:/Unity/exp/p3895/Assets/TkfmPlayer/CgRunner.cs#L318)、
+    [CgPlayerBootstrap.cs:548](file:///D:/Unity/exp/p3895/Assets/TkfmPlayer/CgPlayerBootstrap.cs#L548)。
+- 验证：本轮仅静态检查场景值 + batchmode 编译通过；未上真机。
 
 ### B2 阴部出现马赛克（本轮排查）
 - 现象：**真机**播放 CG 时阴部出现马赛克；**编辑器与 MuMu 模拟器均无**。
 - 严重度：高（用户称「极其离谱」）。
-- 状态：**已修复，并通过用户实机验收（2026-11-11）**。
+- 状态：**2026-11-11 修复并通过用户实机验收（历史记录）；2026-11-12 补防复发统一入口，
+  PC 侧验证通过，真机待下一轮复验**。
 - 已知代码面：`CgPage.DisableNonContentNodes()` / `RemoveCensorSlotMaterials()` /
   `FixAllMaterialsInPlace()` / `DisableTexturelessRenderers()`；
   `CgRunner` 页面复用重跑、`CgActors` 角色激活重跑。
@@ -122,7 +136,7 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
 - 回归基线：至少在「真机 GLES3」「Unity 编辑器」「MuMu 模拟器」三处各看一页 CG，
   并核对启动日志里是否还有 `supported=True` 的 censor / Pixelation 材质残留。
 
-**2. 后续至少补两个函数防止复发（本轮未实现，待排期）**
+**2. 后续至少补两个函数防止复发，并从资源角度直接去除马赛克相关资源（2026-11-12 已实现）**
 
 - `CgPage.StripCensorMaterialsInPlace(stage, log, pageDir)`：把现在内联在
   `FixAllMaterialsInPlace` 的 censor 例外逻辑抽成独立、与 `isSupported` 解耦的
@@ -132,6 +146,31 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
   避免新增路径漏兜。D24 → 本次已是**第二次同类复发**，统一入口是必要的。
 - 配套自检：上述函数输出剩余 censor 材质数 / 剩余 `Pixelation` shader 数，
   任何环境出现 `censorRemain > 0` 即在启动日志报警。
+
+#### 防复发统一入口实施（2026-11-12，代码 + PC 无头验证；真机验收待下一轮）
+
+- `CgPage.StripCensorMaterialsInPlace(stage, log, pageDir)`：全局扫描已加载 `Material`，
+  按 `HasCensorShader()`（Pixelation/Censor shader）判定**实际残留**，与 `isSupported` 解耦；
+  已回退但名字/贴图仍含 censor/mosaic 的材质不计入实际残留、不重复替换。
+- `CgPage.ReapplyCensorStrip(sa, stage, log, pageDir)`：统一处理
+  `CustomSlotMaterials` → 明确 `Mosaic/Censor` 附件（只摘 Attachment、不销毁槽位）→
+  实际子 `Renderer` / `SkeletonRenderSeparator.partsRenderers` 材质回退 → 输出
+  `Pixelation/Mosaic` 实际残留统计并 `[mat][WARN]` 告警；幂等。
+- 调用点：`CgPage.Create`（替代原来的单次摘除）、`CgRunner.ShowPage` 的
+  `SetActive(true)+AttachPage` 之后、op16 两条复用重显示路径、`CgPage.SetSkin` /
+  `ApplyCombinedSkin`、`CgActors.Load` / `SetCharSkin` / `PlaceAndShow` / `SetVisible` / `ProbeShow`。
+  部件重建：`SkeletonRenderSeparator` 的 `partsRenderers` 在 GameObject 激活时（OnEnable）
+  创建/重挂，因此由激活后的 `ReapplyCensorStrip` 覆盖；工程内无运行期 `AddPartsRenderer`
+  路径，未额外挂常驻监听（代码注释已写明生命周期）。
+- 验证（PC）：
+  - 无头 savg10011 / savg11853：日志无 `censor 实际残留` 告警；11853 每次激活
+    `摘 Mosaic/Censor 附件 2`、`替换 0`（说明之前已就地回退、清理幂等）；
+  - `CgCacheSmoke`：3 轮同页装载/清场，`censor 实际残留` 告警 0；
+  - `CgPlayerProbe` 227 PASS / 0 FAIL。
+- **局限**：本轮未上真机，GLES3 上 `supported=True` 的 censor/Pixelation 分支未重新实测；
+  2026-11-11 的真机验收只覆盖“强制回退”修复本身。
+- 代码入口：[CgPage.cs:378](file:///D:/Unity/exp/p3895/Assets/TkfmPlayer/CgPage.cs#L378)（全局清理）、
+  [CgPage.cs:453](file:///D:/Unity/exp/p3895/Assets/TkfmPlayer/CgPage.cs#L453)（统一重跑/残留统计）。
 
 ### B3 音效播放逻辑可能有误，或音效缓存逻辑有误
 - 现象：实机音效播放/缓存行为可疑。部分 CG 的「抽插循环音效」出现后不消失，直到 CG 停止播放。
@@ -171,12 +210,57 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
 ### F1 剧本播放完毕后自动回到图鉴 + 图鉴加载时批量清理 CG 缓存
 - 播放结束后自动返回图鉴（不再依赖手动操作）。
 - 加载 CG 图鉴时对 `pngCache` / 页面缓存做**批量清理**（当前 `CgStage.pngCache` 只增不减，长会话 OOM 风险，见 `apk-player-final.md` §10.4）。
-- 状态：待实现。
+- 状态：**已实现（2026-11-12），PC 侧 smoke/无头验证通过，真机长会话待验**。
+- 实现：
+  - 终态一次性通知：`CgRunner.MarkScriptEnd(kind)` 登记 `(pendingEndKind, pendingEndToken)`，
+    `Bootstrap.Update` 用 `TryConsumeScriptEnd` 在 Execute 调用栈外消费；终态覆盖
+    `natural / fade-do-stop / skipped / load-failed / jump-failed / change-avg-invalid / error`，
+    成功/失败 kind 分开记录（失败日志 + Warning，不静默当成功），`running=false` 统一。
+  - `CgRunner.ReleaseForGallery()` 安全顺序：作废 token/在途过场 → 退出快进/等待/暂停/模态/确认冻结
+    → `ClearAudioCache` + `fx.ResetOverlays` → 释放当前页与隐藏页 → 清 avg 背景 Sprite/页背景材质
+    → 解绑材质对 Stage PNG 的引用并 `Destroy` PNG → `UnloadUnusedAssets`；**不清 `CgStage.SharedBundles`**。
+  - `CgStage` 新增材质↔PNG 登记（`BindMaterialPng` / `NeedsPngRebind` / `UnbindAllMaterialPng`）：
+    就地回退的共享材质记录 PNG 路径/pageDir/bundle 原贴图；清场时 `mainTexture` 还原原贴图并标记未绑定，
+    下一轮同 pageDir 装载即使 shader 已 supported 也会重新 `LoadPng` 重绑；不同 pageDir 的登记材质不会被顺带重载。
+  - 图鉴打开时仅在**无播放态**执行批量清理（`CgGallery.Open` → `!runner.IsPlaybackActive`）；
+    播放中按 G 打开图鉴仍保持“暂停可恢复”的旧语义。
+- 验证：
+  - 新增 `Assets/Editor/CgCacheSmoke.cs`：同一页 `cg10012` 连续 3 轮装载→清场→装载→清场；
+    `pngCache` 每轮 9→0、材质绑定 11 条 attached→0、全局 `Texture2D` 计数 107→98 且三轮不增长；
+    第二轮起材质 `mainTexture` 与 `LoadPng` 新实例一致（证明重绑），清场后不再引用旧 PNG。
+  - `CgDialogSmoke`：`end-success-kind`（10091 = fade-do-stop）、`end-success-notify-once`、
+    `release-clears-png`、`release-keeps-bundles` 全 PASS。
+  - 8 剧本无头批跑全部 exit 0 / endKind 正常；`check_script_unity.py` **55/55**；
+    web↔Unity 逐 pc 对账 **40/40 PASS**。
+- 局限：未做真机长会话/多次进出图鉴的实机 OOM 观察；未验证 120fps 下缓存行为（F3 未做）。
+- 代码入口：[CgRunner.cs:76](file:///D:/Unity/exp/p3895/Assets/TkfmPlayer/CgRunner.cs#L76)（终态登记）、
+  [CgRunner.cs:872](file:///D:/Unity/exp/p3895/Assets/TkfmPlayer/CgRunner.cs#L872)（清场）、
+  [CgStage.cs:469](file:///D:/Unity/exp/p3895/Assets/TkfmPlayer/CgStage.cs#L469)（PNG 解绑/销毁）、
+  [CgGallery.cs:1290](file:///D:/Unity/exp/p3895/Assets/TkfmPlayer/CgGallery.cs#L1290)（图鉴 Open 清理）、
+  [CgCacheSmoke.cs:1](file:///D:/Unity/exp/p3895/Assets/Editor/CgCacheSmoke.cs#L1)（3 轮装载/清场验证）。
 
 ### F2 删除「回到图鉴」按钮及对应逻辑；SKIP 新增确认弹窗
 - 删除现有「回到图鉴」按钮及其逻辑（与 F1 的自动返回配合）。
 - SKIP 点击后先弹确认框，确认才跳过，防误触。
-- 状态：待实现。
+- 状态：**已实现（2026-11-12），PC 侧 smoke 通过，真机手感待验**。
+- 实现：
+  - `CgSettingsUi` 删除 `BtnBack`、`BackToGalleryHandler` 字段/默认赋值、`BackToGallery()`；
+    保留 5 轨音量/静音/取消回滚/确定持久化语义。
+  - `CgDialogUi` 新增 SKIP 确认弹窗（全屏遮罩 + 丝带按钮，复用 `ui_btn_apply/cancel` 与 1242 设计宽）；
+    SKIP 按钮只发 `OnSkipRequest`，确认才 `OnSkipConfirmed`，取消 `OnSkipCancelled`。
+  - `CgRunner.RequestSkipConfirm()` 去重；`BeginConfirmModal/EndConfirmModal`：
+    冻结期间 `Frozen=true`、`Paused=true`、`Time.timeScale=0`、`AudioListener.pause=true`，
+    Bootstrap 停全局时钟/相机/特效/粒子/角色/音频并早退输入；进入时退出快进，取消后恢复
+    快进/自动/时钟/音频并重计自动等待；`Esc` = 取消。
+  - `X` 键与 SKIP 按钮统一走 `Runner.RequestSkipConfirm()`；确认后 `AbortScript` + F1 收尾回图鉴。
+- 验证：`CgDialogSmoke` 新增 `skip-confirm-opens / skip-freezes-runner / skip-confirm-dedup /
+  skip-cancel-restores / skip-handler-called` 等全 PASS；`CgSettingsSmoke` 新增
+  `no-back-to-gallery-button / no-back-to-gallery-api` 全 PASS，原音量/静音/取消/确定断言全 PASS。
+- 局限：未真机验证确认弹窗的点击区域/字体观感与长按快进手势互斥手感。
+- 代码入口：[CgDialogUi.cs:486](file:///D:/Unity/exp/p3895/Assets/TkfmPlayer/CgDialogUi.cs#L486)（确认弹窗）、
+  [CgRunner.cs:170](file:///D:/Unity/exp/p3895/Assets/TkfmPlayer/CgRunner.cs#L170)（去重/冻结入口）、
+  [CgRunner.cs:466](file:///D:/Unity/exp/p3895/Assets/TkfmPlayer/CgRunner.cs#L466)（冻结/恢复）、
+  [CgSettingsUi.cs:191](file:///D:/Unity/exp/p3895/Assets/TkfmPlayer/CgSettingsUi.cs#L191)（已删 BtnBack）。
 
 ### F3 提供帧率选择（30 / 60 / 120）
 - 30、60、120 fps 三档可选。
@@ -188,6 +272,31 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
 - 状态：待实现。
 
 ---
+
+## 本轮验证记录（2026-11-12，PC 侧）
+
+全部为 `D:/Unity/2022.3.62f2/Editor/Unity.exe -batchmode -projectPath D:/Unity/exp/p3895`，
+未构建/安装 APK，未做真机或 MuMu 实机验证。
+
+| 命令（executeMethod） | 结果 | 产物 |
+|---|---|---|
+| `CgSettingsSmoke.Run` | exit 0，ALL PASS（含 F2 删除按钮断言） | `out/settings_smoke.log`、`D:/Unity/exp/out/settings_smoke.json` |
+| `CgDialogSmoke.Run` | exit 0，ALL PASS（SKIP 确认/冻结/取消、终态一次性消费、ReleaseForGallery） | `out/dialog_smoke.log`、`D:/Unity/exp/out/dialog_smoke/smoke.json` |
+| `CgCacheSmoke.Run`（新增） | exit 0，ALL PASS（3 轮同页装载/清场；PNG 9→0、绑定 11→0、全局 Texture2D 107→98 不增长；重绑成功） | `out/cache_smoke.log`、`D:/Unity/exp/out/cache_smoke.json` |
+| `CgGallerySmoke.Run` | exit 0，ALL PASS | `out/gallery_smoke.log` |
+| `CgPlayerProbe.Run` | **227 PASS / 0 FAIL** | `out/probe_b1b2f1f2.log`、`D:/Unity/exp/out/probe/probe_b1b2f1f2.json` |
+| `CgPlayerCli.Run --scripts 10091,10282,11302,11761,12021,12071,11961,11912` | 8/8 exit 0、endKind 正常 | `out/cli_regress_b1b2f1f2.log`、`D:/Unity/exp/out/cli_regress_b1b2f1f2/*.json` |
+| `check_script_unity.py` | **55/55 PASS** | 同上 dump |
+| `compare_unity_baseline.py`（用新 dump 对既有 web baseline） | **40/40 PASS**（11302/11912 可见集差异为动画相位信息项） | 控制台输出 |
+| 无头 savg10011 / savg11853 | exit 0；`censor 实际残留` 0 次；11853 fade-do-stop pc350/350 | `out/cli_b2_10011_v2.log`、`out/cli_b2_11853.log` |
+
+静态检查：`Assets/Scenes/TkfmPlayer.unity` 序列化 `ShowHud: 0`。
+
+**实际局限 / 未做**：
+- B1/B2/F1/F2 的**真机**（GLES3 / 澎湃 OS 3）验收、MuMu 对照、长会话多次进出图鉴的实机内存观察均未在本轮执行。
+- B2 的 2026-11-11 实机验收仍是历史结论；本轮新增的是“防复发统一入口 + PC 侧幂等/残留统计”，不能当作新的真机通过记录。
+- F1 的图鉴批量清理依赖 `ReleaseForGallery` 的显式调用；若未来新增绕过 `CgGallery.Open`/`HandleScriptEnd` 的装载入口，需要同样调用。
+- F2 确认弹窗的观感/点击手感未做真机目视；本轮只用 UI 结构、状态与日志断言。
 
 ## 记录约定
 

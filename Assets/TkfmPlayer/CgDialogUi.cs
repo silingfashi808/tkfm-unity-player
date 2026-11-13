@@ -61,9 +61,12 @@ namespace TkfmPlayer
 
         public bool Headless { get; private set; }
         public bool LogVisible { get; private set; }
+        public bool SkipConfirmVisible { get; private set; }
         public Text BodyText { get; private set; }
         public Text SpeakerText { get; private set; }
-        public Action OnSkip;                 // CgPlayerBootstrap
+        public Action OnSkipRequest;          // SKIP 键 / X 键 → 先确认（CgRunner.RequestSkipConfirm）
+        public Action OnSkipConfirmed;        // 确认 → CgRunner.ConfirmSkip（→ Bootstrap.SkipScript）
+        public Action OnSkipCancelled;        // 取消 → CgRunner.CancelSkipConfirm（恢复现场）
         public Action OnLogOpen, OnLogClose; // CgRunner（暂停/恢复自动推进）
         public int LogCount => logEntries.Count;
         public int ButtonCount => buttons.Count;
@@ -106,11 +109,12 @@ namespace TkfmPlayer
         float designScale = 1f;
 
         RectTransform canvasRect, dialogRoot, logRoot, logDesignRoot, logViewport, logContent;
+        RectTransform skipConfirmRoot, skipDesignRoot;
         Image dialogBack, autoIcon, skipIcon, logIcon;
         Text logTitle, logCount, logEmpty;
         ScrollRect logScroll;
         Scrollbar logBar;
-        Sprite spBack, spAuto, spLog, spSkip, spVoice, spCancel, spWhite, spHandle;
+        Sprite spBack, spAuto, spLog, spSkip, spVoice, spCancel, spWhite, spHandle, spApply;
         Button closeButton;
 
         // ================================================================ 创建
@@ -171,6 +175,7 @@ namespace TkfmPlayer
             LoadSkin();
             BuildDialog();
             BuildLog();
+            BuildSkipConfirm();
             ApplyScale(true);
         }
 
@@ -199,6 +204,7 @@ namespace TkfmPlayer
             spVoice = LoadSprite("btnVoice", "ui_avg_btn_voice.png", Vector4.zero);
             spHandle = LoadSprite("scrollHandle", "ui_avg_scroll_handle.png", new Vector4(10, 10, 10, 10));
             spCancel = LoadSpriteRaw("ui_btn_cancel.png", Vector4.zero);
+            spApply = LoadSpriteRaw("ui_btn_apply.png", Vector4.zero);
             spWhite = LoadSpriteRaw("ui_bak_white.png", new Vector4(10, 10, 10, 10));
             if (spBack == null) spBack = MakeGradientSprite();
         }
@@ -357,7 +363,8 @@ namespace TkfmPlayer
 
         public Action OnAutoToggle;      // CgRunner.ToggleAuto
 
-        void SkipScript() { OnSkip?.Invoke(); }
+        // SKIP 图标点击 → 统一走确认（不直接终止）。X 键由 Bootstrap 调同一个 RequestSkipConfirm。
+        void SkipScript() { OnSkipRequest?.Invoke(); }
 
         // ================================================================ 日志面板
 
@@ -469,6 +476,96 @@ namespace TkfmPlayer
             logEmpty.text = "本剧本还没有已播放的台词";
 
             logRoot.gameObject.SetActive(false);
+        }
+
+        /* ---- SKIP 确认弹窗（F2）------------------------------------------------------
+         * 复用设置弹窗的丝带按钮（ui_btn_apply/cancel）与对白框名字色，按 1242 设计宽随
+         * designScale 缩放。全屏半透明遮罩 raycastTarget=true：既吞掉透传点击，也保证确认
+         * 期间点画面不会推进剧本。按钮只调 OnSkipConfirmed / OnSkipCancelled，冻结/恢复
+         * 由 CgRunner 负责。 */
+        void BuildSkipConfirm()
+        {
+            var mask = NewUi("SkipConfirm", canvasRect);
+            skipConfirmRoot = (RectTransform)mask.transform;
+            Stretch(skipConfirmRoot);
+            var mi = mask.AddComponent<Image>();
+            mi.color = new Color(0f, 0f, 0f, 0.62f);
+            mi.raycastTarget = true;
+
+            var design = NewUi("SkipDesign", skipConfirmRoot);
+            skipDesignRoot = (RectTransform)design.transform;
+            skipDesignRoot.anchorMin = skipDesignRoot.anchorMax = new Vector2(0.5f, 0.5f);
+            skipDesignRoot.pivot = new Vector2(0.5f, 0.5f);
+            skipDesignRoot.sizeDelta = new Vector2(DesignWidth, 1600f);
+            skipDesignRoot.anchoredPosition = Vector2.zero;
+
+            var panel = NewUi("Panel", skipDesignRoot);
+            var prt = (RectTransform)panel.transform;
+            prt.anchorMin = prt.anchorMax = new Vector2(0.5f, 0.5f);
+            prt.pivot = new Vector2(0.5f, 0.5f);
+            prt.sizeDelta = new Vector2(960f, 430f);
+            prt.anchoredPosition = Vector2.zero;
+            var pi = panel.AddComponent<Image>();
+            pi.sprite = spWhite;
+            pi.type = Image.Type.Sliced;
+            pi.color = new Color(0.12f, 0.11f, 0.16f, 0.98f);
+
+            var title = NewText("Title", prt, 44f, NameColor, TextAnchor.MiddleCenter,
+                                new Vector2(0f, 112f), new Vector2(880f, 70f), new Vector2(0.5f, 0.5f));
+            title.text = "跳过本段剧本？";
+            title.fontStyle = FontStyle.Bold;
+            var body = NewText("Body", prt, 30f, new Color(1f, 1f, 1f, 0.82f), TextAnchor.MiddleCenter,
+                               new Vector2(0f, 28f), new Vector2(840f, 90f), new Vector2(0.5f, 0.5f));
+            body.text = "将立即结束播放并返回 CG 图鉴。";
+
+            MakeConfirmButton("BtnCancel", prt, "取消", spCancel, new Vector2(-230f, -122f),
+                              () => OnSkipCancelled?.Invoke());
+            MakeConfirmButton("BtnConfirm", prt, "确认跳过", spApply ?? spCancel, new Vector2(230f, -122f),
+                              () => OnSkipConfirmed?.Invoke());
+
+            skipConfirmRoot.gameObject.SetActive(false);
+        }
+
+        GameObject MakeConfirmButton(string name, Transform parent, string label, Sprite sprite,
+                                     Vector2 pos, Action onClick)
+        {
+            var go = NewUi(name, parent);
+            var rt = (RectTransform)go.transform;
+            rt.anchorMin = rt.anchorMax = new Vector2(0.5f, 0.5f);
+            rt.pivot = new Vector2(0.5f, 0.5f);
+            rt.sizeDelta = new Vector2(300f, 84f);
+            rt.anchoredPosition = pos;
+            var img = go.AddComponent<Image>();
+            img.sprite = sprite;
+            img.type = Image.Type.Simple;      // 与设置弹窗的丝带按钮一致：整图拉伸
+            img.raycastTarget = true;
+            var btn = go.AddComponent<Button>();
+            btn.targetGraphic = img;
+            btn.onClick.AddListener(() => onClick());
+            var t = NewText("Text", rt, 30f, new Color(0.19f, 0.19f, 0.19f), TextAnchor.MiddleCenter,
+                            Vector2.zero, new Vector2(260f, 70f), new Vector2(0.5f, 0.5f),
+                            new Vector2(0.5f, 0.5f));
+            t.text = label;
+            return go;
+        }
+
+        public void ShowSkipConfirm()
+        {
+            if (Headless || skipConfirmRoot == null) return;
+            SkipConfirmVisible = true;
+            skipConfirmRoot.gameObject.SetActive(true);
+            SetButtonsActive(false);           // 确认期间不再响应对白框三键
+            Canvas.ForceUpdateCanvases();
+            Debug.Log("[TKFM] [dialog] skip confirm open");
+        }
+
+        public void HideSkipConfirm()
+        {
+            SkipConfirmVisible = false;
+            if (skipConfirmRoot != null) skipConfirmRoot.gameObject.SetActive(false);
+            // 没被手势隐藏时恢复三键（确认/取消都会回到原对白状态）
+            if (!talkClosed) SetButtonsActive(true);
+            Debug.Log("[TKFM] [dialog] skip confirm close");
         }
 
         public void AddLog(string speaker, string text, string voice)
@@ -625,6 +722,7 @@ namespace TkfmPlayer
         public void Hide()
         {
             if (Headless) return;
+            if (SkipConfirmVisible) HideSkipConfirm();
             CloseLog();
             if (dialogRoot != null) dialogRoot.gameObject.SetActive(false);
         }
@@ -786,6 +884,13 @@ namespace TkfmPlayer
                 logDesignRoot.localScale = new Vector3(s, s, 1f);
                 logDesignRoot.sizeDelta = new Vector2(DesignWidth, h / s);
             }
+            if (skipDesignRoot != null)
+            {
+                float h = canvasRect.rect.height;
+                if (h < 10f) h = stage != null ? stage.ViewH : 1600f;
+                skipDesignRoot.localScale = new Vector3(s, s, 1f);
+                skipDesignRoot.sizeDelta = new Vector2(DesignWidth, h / s);
+            }
         }
 
         // ================================================================ 工具
@@ -870,6 +975,8 @@ namespace TkfmPlayer
         public void RefreshLayoutForTest() => ApplyScale(true);
         public void AutoClickForTest() { ToggleAuto(); }
         public void SkipClickForTest() { SkipScript(); }
+        public void ConfirmSkipForTest() { if (OnSkipConfirmed != null) OnSkipConfirmed(); }
+        public void CancelSkipConfirmForTest() { if (OnSkipCancelled != null) OnSkipCancelled(); }
         public void LogClickForTest() { OpenLog(); }
         public Rect CanvasScreenRect()
         {

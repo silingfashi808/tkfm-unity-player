@@ -202,7 +202,7 @@ MonoBehaviour:
   ShotAfterCmd: 0
   MaxSeconds: 600
   FatalError: 
-  ShowHud: 1
+  ShowHud: 0
 --- !u!4 &1647879809
 Transform:
   m_ObjectHideFlags: 0

@@ -63,6 +63,47 @@ namespace TkfmPlayer
          * ChangeAvg 换剧本时重建）。ShowCGPic 的 push 写入（praAy[3]）只在 id 已在字典时执行。 */
         readonly HashSet<int> cgCreated = new HashSet<int>();
 
+        /* ---- 播放终态通知（F1）---------------------------------------------------------
+         * Execute 的调用栈里不能直接清场/切图鉴（会递归回到 StartScript/AbortScript，且旧协程
+         * 还压在栈上）。终态只登记一次 (pendingEndKind, pendingEndToken)，由 Bootstrap.Update
+         * 在同一 runToken 未被新播放取代时一次性消费，然后在 Execute 栈外做释放与回图鉴。
+         * 终态集合：natural / fade-do-stop / skipped / load-failed / jump-failed /
+         * change-avg-invalid / error —— 失败也通知，但保留各自的 kind，不静默当成功。 */
+        string pendingEndKind;
+        int pendingEndToken = -1;
+        public string PendingEndKind => pendingEndKind;
+
+        void MarkScriptEnd(string kind)
+        {
+            EndKind = kind;
+            running = false;
+            pendingEndKind = kind;
+            pendingEndToken = runToken;
+            LogFn($"[script] 终态 {kind}（pc={pc}/{cmds.Count}）");
+        }
+
+        /// <summary>一次性消费终态；播放代号已变（新剧本/预载接管）则丢弃旧通知。</summary>
+        public bool TryConsumeScriptEnd(out string kind)
+        {
+            kind = pendingEndKind;
+            bool ok = pendingEndKind != null && pendingEndToken == runToken;
+            pendingEndKind = null;
+            pendingEndToken = -1;
+            return ok;
+        }
+
+        public void ClearPendingEnd()
+        {
+            pendingEndKind = null;
+            pendingEndToken = -1;
+        }
+
+        /// <summary>是否仍有播放态（有页面/剧本指令/正在跑）——图鉴打开时据此决定是否释放缓存。</summary>
+        public bool IsPlaybackActive => running || stage.Page != null || cmds.Count > 0;
+
+        public bool IsReleasedForGallery { get; private set; }
+
+
         /* ---- 剧本级页面预载缓存（2026-11-09）------------------------------------------
          * 真值里 CG 是「进入 AVG 前由 Addressables 装好、mCgDic 常驻」，op16 只做显示/隐藏。
          * 旧实现把整页装载（AssetBundle.LoadFromMemory + LoadAllAssets + prefab Instantiate +
@@ -111,7 +152,10 @@ namespace TkfmPlayer
             if (Dialog != null) return;
             Dialog = CgDialogUi.Create(stage, data, audio, uiFont, Headless);
             Dialog.OnAutoToggle = ToggleAuto;
-            Dialog.OnSkip = () => OnSkip?.Invoke();
+            // SKIP / X 的统一落点：先弹确认（F2）。确认后才走 OnSkip（Bootstrap.SkipScript）。
+            Dialog.OnSkipRequest = RequestSkipConfirm;
+            Dialog.OnSkipConfirmed = ConfirmSkip;
+            Dialog.OnSkipCancelled = () => CancelSkipConfirm();
             Dialog.OnLogOpen = () => { typing?.Finish(true); SetModal(true); };
             Dialog.OnLogClose = () => SetModal(false);
             Dialog.SetAuto(autoMode);
@@ -120,6 +164,33 @@ namespace TkfmPlayer
 
         /// <summary>对白框 SKIP 键的落点（整段终止 + 释放资源 + 回图鉴），由 CgPlayerBootstrap 挂。</summary>
         public Action OnSkip;
+
+        /* ---------------- SKIP 确认（F2）：SKIP 按钮与 X 键共用 ---------------- */
+
+        public void RequestSkipConfirm()
+        {
+            if (Headless || Dialog == null) return;
+            if (Dialog.SkipConfirmVisible || Frozen) return;   // 去重：重复请求不再叠弹窗
+            BeginConfirmModal();
+            Dialog.ShowSkipConfirm();
+        }
+
+        public void ConfirmSkip()
+        {
+            if (Dialog != null) Dialog.HideSkipConfirm();
+            EndConfirmModal(cancelled: false);
+            LogFn("[skip] 已确认跳过");
+            OnSkip?.Invoke();
+        }
+
+        public bool CancelSkipConfirm()
+        {
+            if (Dialog == null || !Dialog.SkipConfirmVisible) return false;
+            Dialog.HideSkipConfirm();
+            EndConfirmModal(cancelled: true);
+            LogFn("[skip] 取消跳过，继续播放");
+            return true;
+        }
 
         // ================================================================ 时间与等待
 
@@ -141,6 +212,7 @@ namespace TkfmPlayer
         // 每帧推进（Bootstrap.Update / CLI Step 调用）
         public void Tick(double now)
         {
+            if (Frozen) return;   // 确认弹窗期间不推进 sleep/打字/自动
             // 1) 到点的 sleep
             for (int i = sleeps.Count - 1; i >= 0; i--)
             {
@@ -234,6 +306,21 @@ namespace TkfmPlayer
             hudText.fontSize = 20;
             hudText.supportRichText = false;
             hudText.raycastTarget = false;
+            // 场景/字段默认关闭（B1）：HUD 是开发期调试叠层，不能默认盖在正式画面上。
+            go.SetActive(false);
+        }
+
+        /* HUD 的唯一显隐入口（B1）：隐藏时同时清空文字并禁用对象，避免"字段关了但上一次
+         * 内容还挂在 Canvas 上"（旧 UpdateHud 在 !ShowHud 时直接 return，从不清已显示文字）。
+         * 只动 Hud 自己的 GameObject/Text，不碰对白框与 Canvas。 */
+        public bool HudVisible { get; private set; }
+
+        public void SetHudVisible(bool v)
+        {
+            HudVisible = v;
+            if (hudText == null) return;
+            hudText.gameObject.SetActive(v);
+            if (!v) hudText.text = "";
         }
 
         public void ShowDialog(string text)
@@ -264,7 +351,7 @@ namespace TkfmPlayer
             if (Dialog != null) Dialog.SetSpeaker(currentSpeaker);
         }
 
-        public void SetHud(string s) { if (hudText != null) hudText.text = s; }
+        public void SetHud(string s) { if (hudText != null && HudVisible) hudText.text = s; }
 
         // ================================================================ 推进门（点击推进）
 
@@ -311,6 +398,7 @@ namespace TkfmPlayer
         // 第一次点击：还在打字 → 补全（游戏 EndText）；已打完 → 进入下一句
         public void Advance()
         {
+            if (Frozen) return;              // SKIP 确认期间点击不推进
             if (transitionLock) return;      // ChangeAvg 过场期间点击不透传（真值 mIsLock）
             if (Modal) return;
             if (typing != null && !typing.done) { typing.Finish(true); return; }
@@ -364,6 +452,51 @@ namespace TkfmPlayer
         /* 模态窗口（已播放剧本面板）：打开时冻结推进 —— 快进退出、自动定时器清零，
          * 关闭时若仍停在同一句的推进门上就重新计时，避免一关就立刻跳过一句。 */
         public bool Modal { get; private set; }
+
+        /* ---- SKIP 确认弹窗冻结（F2）---------------------------------------------------
+         * 不能只靠 Paused/Modal：Paused 只在指令边界生效，正在 await 的 Sleep/相机/粒子仍在走。
+         * Frozen 期间 Bootstrap 不再推进全局时钟与各子系统，Time.timeScale 置 0、AudioListener
+         * 暂停，输入由 Bootstrap 早退挡住（透传点击也由确认遮罩吞掉）。进入时保存并退出快进，
+         * 取消后按之前状态恢复（快进/自动/时钟/音频），并重计自动等待。 */
+        public bool Frozen { get; private set; }
+        bool confirmPrevPaused, confirmPrevFf, confirmPrevAuto, confirmPrevModal;
+        float confirmPrevTimeScale = 1f;
+        bool confirmPrevAudioPause;
+
+        public void BeginConfirmModal()
+        {
+            if (Frozen) return;
+            Frozen = true;
+            confirmPrevPaused = Paused;
+            confirmPrevFf = fastForward;
+            confirmPrevAuto = autoMode;
+            confirmPrevModal = Modal;
+            confirmPrevTimeScale = Time.timeScale;
+            confirmPrevAudioPause = AudioListener.pause;
+            SetFastForward(false);            // 真值：确认期间先退出快进；auto 状态由 End 还原
+            autoTimerAt = -1;
+            Paused = true;                    // 指令边界也不许走
+            Time.timeScale = 0f;              // 冻结 spine/DOTween 等 scaled 动画
+            if (!Headless) AudioListener.pause = true;
+            LogFn($"[skip] 确认弹窗：冻结输入/时钟/音频（prevFf={confirmPrevFf} prevAuto={confirmPrevAuto}）");
+        }
+
+        /// <summary>退出冻结；cancelled=true 时恢复进入前的快进/自动/时钟/音频并重计自动等待。</summary>
+        public void EndConfirmModal(bool cancelled = true)
+        {
+            if (!Frozen) return;
+            Frozen = false;
+            Paused = confirmPrevPaused;
+            Modal = confirmPrevModal;
+            Time.timeScale = cancelled ? confirmPrevTimeScale : 1f;
+            if (!Headless) AudioListener.pause = confirmPrevAudioPause;
+            if (confirmPrevFf) SetFastForward(true);        // 恢复快进（内部会置 timeScale=10 与 auto）
+            else SetAutoMode(cancelled ? confirmPrevAuto : autoMode);
+            // 取消后重计自动等待（不看 Modal：Modal 已还原）
+            if (autoMode && awaitingAdvance && autoTimerAt < 0 && !Modal)
+                autoTimerAt = CgCameraFx.ClockMs + (fastForward ? FfAdvanceMs(1500) : 1500);
+            LogFn($"[skip] 确认弹窗关闭（{(cancelled ? "取消，恢复现场" : "确认跳过")} timeScale={Time.timeScale:F1} ff={fastForward} auto={autoMode}）");
+        }
 
         public void SetModal(bool v)
         {
@@ -530,6 +663,9 @@ namespace TkfmPlayer
         {
             runToken++;
             changeAvgEpoch++;              // 预载新剧本 = 放弃在途 op7 过场
+            ClearPendingEnd();
+            if (Frozen) EndConfirmModal(cancelled: true);
+            if (Dialog != null) Dialog.HideSkipConfirm();
             SetTransitionLock(false);
             running = false;
             EndKind = null;
@@ -558,6 +694,11 @@ namespace TkfmPlayer
              * 先释放会让旧 Execute 的 WaitTransition 看到旧 token 仍有效而多执行一条指令。 */
             runToken++;
             int token = runToken;
+            // 新播放接管：旧终态通知作废、退出回图鉴的"已释放"标记、关掉可能残留的确认弹窗。
+            ClearPendingEnd();
+            IsReleasedForGallery = false;
+            if (Frozen) EndConfirmModal(cancelled: true);
+            if (Dialog != null) Dialog.HideSkipConfirm();
             if (!keepTransitionLock)
             {
                 changeAvgEpoch++;
@@ -589,8 +730,8 @@ namespace TkfmPlayer
             catch (Exception e)
             {
                 LogFn($"[script] 读取失败 savg{sid}: {e.Message}");
-                EndKind = "load-failed";
                 Dialog.Hide();
+                MarkScriptEnd("load-failed");
                 return;
             }
             pc = 0;
@@ -640,7 +781,12 @@ namespace TkfmPlayer
 
             running = true;
             try { await Execute(token); }
-            catch (Exception e) { LogFn($"[error] {(e is OperationCanceledException ? "canceled" : e.ToString())}"); running = false; }
+            catch (Exception e)
+            {
+                LogFn($"[error] {(e is OperationCanceledException ? "canceled" : e.ToString())}");
+                if (token == runToken) MarkScriptEnd(e is OperationCanceledException ? "canceled" : "error");
+                else running = false;
+            }
         }
 
         public void ClearCg(bool keepPageCache = false)
@@ -682,7 +828,8 @@ namespace TkfmPlayer
             changeAvgEpoch++;              // 作废在途的 op7 反向过场
             SetTransitionLock(false);      // 释放等待中的新 Execute，避免卡死
             running = false;
-            EndKind = "skipped";
+            if (Frozen) EndConfirmModal(cancelled: false);
+            MarkScriptEnd("skipped");
             SetFastForward(false);
             SetModal(false);
             CancelAdvance();
@@ -711,6 +858,53 @@ namespace TkfmPlayer
         {
             foreach (var s in sleeps) s.tcs.TrySetResult(true);
             sleeps.Clear();
+        }
+
+        /* 【F1 回图鉴清场】播放终态/跳过后，在 Execute 调用栈外统一释放播放资源并清空 PNG 缓存。
+         * 安全顺序（与 CgStage.ClearPngCache 的契约一致）：
+         *   1) 作废旧播放代号/在途过场，阻止后续 op 与新预载；
+         *   2) 退出快进/等待/暂停/模态/确认冻结；
+         *   3) 停音频与效果（ClearAudioCache 递增 gen，作废在途异步加载）；
+         *   4) 释放当前页 + 隐藏页缓存（CgPage.Destroy 同时销毁页背景材质）；
+         *   5) 清 avg 背景 Sprite，解绑共享材质后销毁 pngCache（下次装载按登记路径重绑）；
+         *   6) UnloadUnusedAssets。
+         * **不清 CgStage.SharedBundles**（进程级 bundle 缓存，卸了同进程再也装不回来）。 */
+        public void ReleaseForGallery()
+        {
+            if (IsReleasedForGallery) return;
+            IsReleasedForGallery = true;
+            runToken++;
+            changeAvgEpoch++;
+            SetTransitionLock(false);
+            ClearPendingEnd();
+            if (Frozen) EndConfirmModal(cancelled: true);
+            running = false;
+            SetFastForward(false);
+            SetModal(false);
+            CancelAdvance();
+            CancelSleeps();
+            SetPaused(false);
+            if (Dialog != null)
+            {
+                Dialog.HideSkipConfirm();
+                Dialog.CloseLog();
+                Dialog.Hide();
+            }
+            try { audio.ClearAudioCache("回图鉴"); } catch (Exception e) { LogFn("[gallery] 停声异常: " + e.Message); }
+            fx.ResetOverlays();
+            particles.ReleaseAll();
+            actors.ReleaseAll();
+            ClearCg();                        // 当前页 Destroy + 隐藏页 ReleasePageCache
+            currentLineTextId = null;
+            currentLineRaw = null;
+            currentSpeaker = "";
+            cmds = new List<int[]>();
+            pc = 0;
+            scriptId = null;
+            EndKind = null;
+            stage.ClearPngCache();
+            if (!Headless) Resources.UnloadUnusedAssets();
+            LogFn("[gallery] 回图鉴清场完成（页面/角色/粒子/PNG 缓存已释放；AssetBundle 缓存保留）");
         }
 
         // ================================================================ op 名字表（dump 出的 EAvgEffType）
@@ -784,8 +978,7 @@ namespace TkfmPlayer
                          * 正常流里 mAvgNowStep == 表项 step，所以等价于跳到 args0。 */
                         if (!StepJump((int)Arg(args, 0), c[0]))
                         {
-                            running = false;
-                            EndKind = "jump-failed";
+                            MarkScriptEnd("jump-failed");
                             return;
                         }
                         break;
@@ -981,8 +1174,7 @@ namespace TkfmPlayer
                         LogFn("[script] fade-do-stop（op65535 = FadeDoStop，游戏里淡出并终止 AVG）");
                         ShowDialog("— 本段结束 —");
                         awaitingAdvance = false;
-                        running = false;
-                        EndKind = "fade-do-stop";
+                        MarkScriptEnd("fade-do-stop");
                         return;
                     default: break;
                 }
@@ -992,7 +1184,7 @@ namespace TkfmPlayer
                 LogFn("[script] end");
                 ShowDialog("— 本段剧本结束 —");
                 awaitingAdvance = false;
-                EndKind = "natural";
+                MarkScriptEnd("natural");
             }
         }
 
@@ -1162,9 +1354,10 @@ namespace TkfmPlayer
                     cgModeOpen = true;
                     actors.HideAll();
                     ApplyCgLoadCamera(args, inDict: true);
-                    /* 【D24 二次修】重新激活会让 SkeletonRendererCustomMaterials.OnEnable 把
-                     * M_CG_Mosaic 重新灌回 CustomSlotMaterials（不重跑就是阴部/阴茎黑块） */
-                    stage.Page.DisableCensorSlotMaterials();
+                    /* 【D24 二次修 + B2】重新激活会让 SkeletonRendererCustomMaterials.OnEnable 把
+                     * M_CG_Mosaic 重新灌回 CustomSlotMaterials；统一走 ReapplyCensorStrip
+                     * （槽位覆盖 + Mosaic 附件 + 实际 Renderer/Separator 部件）。 */
+                    CgPage.ReapplyCensorStrip(stage.Page.SAnim, stage, LogFn, stage.Page.Meta?.prefab);
                     LogFn($"[cg] 重新显示 cg{id}（机位照跑）");
                 }
                 return;
@@ -1188,8 +1381,8 @@ namespace TkfmPlayer
                 stage.SetWorldVisible(true);
                 actors.HideAll();                 // OpenCGMode(true) → 固定动作 HideAllActor
                 ApplyCgLoadCamera(args, inDict: true);
-                /* 【D24 二次修】同上：复用页面重新激活后马赛克槽位材质会被 OnEnable 灌回 */
-                stage.Page.DisableCensorSlotMaterials();
+                /* 【D24 二次修 + B2】同上：复用页面重新激活后用统一入口重跑清理 */
+                CgPage.ReapplyCensorStrip(stage.Page.SAnim, stage, LogFn, stage.Page.Meta?.prefab);
                 LogFn($"[cg] 重新显示 {key}（复用现有页面，不重置 Slot_nn）");
                 return;
             }
@@ -1264,6 +1457,9 @@ namespace TkfmPlayer
             page.LogFn = LogFn;   // SpineCgEvent 在 CreatePageIntoCache 里已挂一次，避免重复 +=
             stage.AttachPage(page);
             if (page.SAnim != null) page.SAnim.timeScale = 1;   // 速度走 animDt（dt×Speed），见 SetSpeedK 注释
+            /* 【B2】从 pageCache 取页后 SetActive(true) 会让 SkeletonRendererCustomMaterials.OnEnable
+             * 重新灌回马赛克覆盖，Separator 部件也可能重建 —— 页面真正激活后统一重跑清理。 */
+            CgPage.ReapplyCensorStrip(page.SAnim, stage, LogFn, meta.prefab);
             var b = stage.pageBounds;
             LogFn(b != null
                 ? $"[bounds] {key} {b.Value.size.x:F0}x{b.Value.size.y:F0} unit={0.01f * meta.nodeScale:F3}"
@@ -1485,8 +1681,7 @@ namespace TkfmPlayer
             if (avgId <= 0)
             {
                 LogFn($"[op7] ChangeAvg avgID={avgId} 无效，停止剧本");
-                running = false;
-                EndKind = "change-avg-invalid";
+                MarkScriptEnd("change-avg-invalid");
                 return;
             }
             int myEpoch = ++changeAvgEpoch;
