@@ -20,6 +20,8 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 | `Assets/TkfmPlayer/CgUpdateRuntimeProbe.cs` | 工具 | **L1/L2 真机验证探针**（`#if DEVELOPMENT_BUILD`，release 不编译）：启动后扫描 `ResolveDataRoot()/update_probe/*.zip`，自动跑 Plan/Apply + 页索引重建并写 `result.json`；用于在 MuMu/真机验证 IL2CPP 下 `System.IO.Compression`/`AssetBundle.LoadFromMemory` 可用性，无 zip 时静默返回 |
 | `Assets/TkfmPlayer/CgUpdateIndexer.cs` | 增量更新 **L2a 页索引**（2026-11-09） | 读更新包里 `cg<5位>_assets_all_*` 的 CG 页 bundle → `AssetBundle.LoadFromMemory` → 按 prefab 名做页 key → Spine `SkeletonDataAsset.GetSkeletonData` 取 animations/skins → 补进 `manifest.pages`。**关键口径**：`node_scale` = SkeletonAnimation 所在 "CG" 节点 localScale（不是 prefab 根，根恒为 1）；`skeleton_scale` 恒 0.01；bounds 要除以 `SkeletonDataAsset.scale`(0.01) 才是 PC 的像素口径。幂等（已有 key 跳过） |
 | `Assets/Editor/CgUpdateIndexerSmoke.cs` | 工具 | **L2a 冒烟**：新页 4 个（cg12161/62/71/72）+ **已有页 cg11061 重建回归**（node_scale=12、animations/skins 集合与 PC 完全一致）+ bounds 对齐 + 幂等，47 项全过 |
+| `Assets/TkfmPlayer/CgUpdateImportFlow.cs` | 数据包导入/更新 **L3 入口**（2026-11-14） | 首页设置页「游戏数据包 → 导入/更新」编排：SAF 选 zip（`TkfmTreePickerActivity` mode=zip）→ `Inspect` 分派（含 manifest.json = **完整包**解压备份换入 filesDir/playerdata；否则 = **更新包** Plan + Apply(landExtras) 合并进 ResolveDataRoot）→ L2a 补页索引（**主线程**）→ 结果页「重启生效」→ 清暂存。解包/解压在工作线程防 ANR（进度 volatile 快照轮询，long 计数用 `Volatile.Read`）。设计见 `D:/手游文件夹/tkfm/work/out/settings_import_2026-11-14.md` |
+| `Assets/Editor/CgUpdateImportSmoke.cs` | 工具 | **L3 冒烟（42 项，全临时目录自造数据，不依赖真机包）**：DetectTopPrefix 布局识别 / 更新包 extras 落地·manifest 改写·垃圾跳过·幂等 / 完整包解压换入·备份清理·幂等·根级布局 / 首页「游戏数据包」行 UI 与点击注入 |
 | `Assets/Editor/CgSettingsSmoke.cs` | 工具 | **设置弹窗 edit-mode 冒烟**：皮肤/面板 80% 高/5 轨 Slider/音量传播/静音/取消回滚/确定持久化/回到图鉴/9-slice 比例/按钮文字单行，并渲染 `out/settings_unity.png` 供人眼比对 |
 | `Assets/Editor/CgFfCameraAudit.cs` | 工具 | **快进一致性体检**：同一剧本分别按"正常自动播放"与"快进"跑完，逐指令记录状态并比对 —— 镜头不得新增"到不了目标"、结束时各子系统"还在动"的集合必须一致（相机补间/震动/运动视差、op12 色带·淡化·闪光、op33 遮罩、op61 弹幕、op23 倍速、角色补间、粒子补间）、opCounts 与指令序列与结构项（页面/动画/皮肤/op25 硬关/endKind）一致、最后一句正文不被截断、推进门确实被压缩、退出快进还原 auto。默认 8 个特征剧本 × 8 项 = 64 项 |
 | `Assets/Editor/CgDialogSmoke.cs` | 工具 | **对白框/已播放剧本/自动/跳过/下拉隐藏 edit-mode 冒烟（57 项）**：原版 sprite 与字体、1242 版式（正文宽/字号/换行行数/名字色）、说话人解析、三键行为、日志面板与模态冻结、SKIP 的资源卸载、**下拉隐藏状态机 14 项**（阈值 -200、0.2s 线性位移、auto/快进不强制显示、点击恢复不推进、剧本边界重置），并把画布钉成 720×1600 后渲染 `out/dialog_smoke/dialog_box.png`、`log_panel.png` 做像素断言 |
@@ -53,6 +55,9 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 | `CgSettingsUi.cs` | **设置弹窗 UI**（2026-11-05）：右上角菱形菜单键（`UIbtn_001`）+ 面板（宽=屏宽、高=80% 屏高）；5 条音轨 Slider 直连 `CgAudioSys` 分轨总线、静音、回到图鉴、确定/取消；皮肤读 `webPublic/ui/skin.json`（APK 读 `dataRoot/ui`） | **构建期必须置 `building=true`**：Canvas 首次布局会让 Slider 以 0 回调，不挡就把 5 轨音量全写成 0；面板/开关 9-slice 用 `pixelsPerUnitMultiplier=100k`；胶囊滑轨用「半圆+中段+半圆」三段拼（整张圆角图 9-slice 会压成楔形）；手柄/底部按钮用锚点、别用嵌套 LayoutGroup（首帧只算外层） |
 | `CgGallery.cs` | **CG 图鉴 UI**：读 `gallery.json`；底部角色条（点击选中）、上方 CG 宽卡（原生 `cgs<id>_<slot>` 512×128，点击 → **loading + 分帧预载协程 → `Runner.StartScript`**）、搜索 + 属性/稀有度/职业三组筛选；打开时 `Runner.Paused=true` + `AudioListener.pause=true` | 数据目录先找 `webPublic/gallery.json`（PC 开发时最新）再找 `dataRoot/gallery.json`；图片 LoadImage 缓存；列表重建用 `DestroyImmediate`（edit-mode 无帧尾）；**edit-mode 冒烟没有 PlayerLoop，协程不推进 → `Play()` 保留同步直通路** |
 | `CgLoadingUi.cs` | **加载中提示（2026-11-09，三修定案）**：复刻游戏 `UI_Loading/Bottom` —— 底部 210 高**半透明深灰→黑垂直渐变**（`UIbak_001` × `UIEffect.GradientColor` 真值合成）+ `UIicon_023` **绕 Y 轴 0↔180° PingPong 3D 翻转**（单程 0.8s、`unscaledDeltaTime`）+ `LOADING` 字样；全屏 Touchable 遮罩吞点击。素材由 `work/tools/export_ui_loading.py` 导出至 `public/ui/`（`ui_loading_icon.png` + `ui_loading_bottom.png` + `loading.json`） | **实拍录屏 3.00~3.75s（0.05s 抽帧 → `work/tmp/loading_frames/grid_icon.png`）确认：3.05s 图标压成竖细线(90°)、3.30s 展开成完整花纹(0/180°)，就是 Y 轴 3D 翻转。二修误改的 Z 轴 360° 转圈已撤销**。真正让动画看不见的是预载长同步帧使 `unscaledTime` 猛跳 → 现按帧钳制 dt≤0.05s + `PrepareScript` 每个装载步骤前后插 4 帧纯动画帧。底条漏乘 `GradientColor` 会退化成均匀白条。尺寸按设计宽 1242 换算（同 `CgDialogUi`）；`Show()/Hide()` 包住整个预载窗口且至少显示 0.55s，`Hide()` 必须在 `StartScript` 之后；edit-mode 下相位由 `TickForTest` / 反射推进 |
+| `AndroidDataImporter.cs` | **SAF 桥接**（tree/zip 双模式，2026-11-14）：拉起 `TkfmTreePickerActivity` + 轮询 STATE/DETAIL/DONE；zip 模式暂存 `<filesDir>/update_incoming.zip` | 禁止引用 UnityEditor；DONE 单位随模式（tree=文件数 / zip=字节）；`StagedZipPath` 与 Java 侧同用 `AndroidFilesDir()`，不要硬编码 |
+| `AndroidImportUi.cs` | 导入覆盖层（sortingOrder=10000，首次导入与设置页数据包流程共用） | 通用入口 `WaitForIntro(message, buttonText)`（Esc → `LastCancelled`）；进度用 `SetStatus` 叠加，进结果页会被清空 |
+| `CgHomeUi.cs` | **首页 + 内嵌设置子页**（2026-11-14）：三个大按钮 + 设置子页（4 轨音量 / F3 帧率 / F4 自动点击推进 / **「游戏数据包」导入/更新行**） | PlayerPrefs 键与 CgSettingsUi 字面量成套同步；不用嵌套 LayoutGroup（锚点比例定位）；数据行点击 → `PressDataImport`（注入 `OnDataImportRequested` 优先，冒烟拦截用；否则内置 `CgUpdateImportFlow.Run` 协程，`dataFlowRunning` 防重复） |
 
 ## 二、常用命令
 
@@ -65,6 +70,11 @@ Unity 2022.3.62f2 工程。两条主线：**TkfmPlayer（CG 播放器，已完�
 "D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
   -executeMethod CgSettingsSmoke.Run -logFile out/settings_smoke.log
 # 皮肤由工作区导出：python work/tools/export_ui_skin.py；再 export_unity.py 同步到 playerdata/ui
+
+# 数据包导入/更新冒烟（42 项：prefix 识别 / 更新包 extras / 完整包换入 / 首页行 UI；
+# 全临时目录自造数据，exit 0 = 全过，产物 work/out/settings_import_smoke/import_smoke.json）
+"D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
+  -executeMethod CgUpdateImportSmoke.Run -logFile out/update_import_smoke.log -quit
 
 # 快进↔镜头一致性回归（改 SetFastForward / 相机补间后必跑；exit 0 = 全过）
 "D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \

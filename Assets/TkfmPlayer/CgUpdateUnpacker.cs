@@ -56,6 +56,9 @@ namespace TkfmPlayer
         public List<string> Missing = new List<string>();
         public List<string> LandedCrc32 = new List<string>();
         public string ReportPath;
+        // 附加文件（landExtras=true 时）：bundle 以外的已知落点整树覆盖落地
+        public int ExtrasLanded;
+        public List<string> Extras = new List<string>();   // 相对 dataRoot 的路径（报告里最多记 50 条）
     }
 
     public static class CgUpdateUnpacker
@@ -64,6 +67,44 @@ namespace TkfmPlayer
         public const string REPORT = "update_report.json";
         private static readonly Regex HashSuffix =
             new Regex(@"_assets_all_[0-9a-fA-F]{32}\.bundle$", RegexOptions.Compiled);
+
+        // playerdata 布局里已知的落点名：extras 只往这些位置写，其余条目（打包器杂物、
+        // 根级散文件）跳过不落地 —— 「存到对应位置」的口径，不是"什么都拷"。
+        static readonly HashSet<string> KnownTopDirs =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            { "bundles", "scripts", "text", "audio", "gallery", "avgbg", "alpha_png", "ui", "particles" };
+        static readonly HashSet<string> KnownRootFiles =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            { "manifest.json", "gallery.json", "avgdata.json", "bundle_index.json", "filelistdata.txt" };
+
+        public static string NormalizeEntry(string name) => (name ?? "").Replace('\\', '/').TrimStart('/');
+
+        /// <summary>
+        /// 识别 zip 内部的目录布局：entries 是否整体挂在某个顶层目录下（如 "playerdata/"）。
+        /// 根级出现已知落点名（manifest.json / bundles/…）→ 无前缀；
+        /// 否则恰好只有一个顶层目录 → 该目录为前缀；再分不清 → ""（bundle 按文件名匹配不受影响）。
+        /// </summary>
+        public static string DetectTopPrefix(IEnumerable<string> entryNames)
+        {
+            var segs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var raw in entryNames ?? Enumerable.Empty<string>())
+            {
+                string n = NormalizeEntry(raw);
+                if (n.Length == 0) continue;
+                int slash = n.IndexOf('/');
+                if (slash < 0)
+                {
+                    // 根级已知文件 = zip 是从 playerdata 内部打的，无前缀
+                    if (KnownRootFiles.Contains(n)) return "";
+                    continue;
+                }
+                segs.Add(n.Substring(0, slash));
+            }
+            if (segs.Count == 0) return "";
+            foreach (var s in segs)
+                if (KnownTopDirs.Contains(s)) return "";   // 顶层就是 bundles/ 等已知目录
+            return segs.Count == 1 ? segs.First() + "/" : "";
+        }
 
         /// <summary>文件名 -> 逻辑名（去掉内容哈希），与 PC 侧 bundles.json 口径一致。</summary>
         public static string Logical(string name)
@@ -187,9 +228,15 @@ namespace TkfmPlayer
             return Regex.Replace(logical, @"_(sc|tc|jp|kr|en)(\.bundle)?$", "");
         }
 
-        /// <summary>落地合并 + 修旧 hash 引用 + 写报告。可重复调用（幂等）。</summary>
+        /// <summary>
+        /// 落地合并 + 修旧 hash 引用 + 写报告。可重复调用（幂等）。
+        /// landExtras=true（2026-11-14 设置页导入）：bundle 以外的已知落点
+        /// （scripts/ text/ audio/ gallery/ … gallery.json）整树覆盖落地；
+        /// bundles/ 只收 *.bundle（由上面的差集逻辑管），filelistdata.txt 仍走基线写回，
+        /// manifest.json 在更新分支里不出现（出现了就走完整导入，见 CgUpdateImportFlow）。
+        /// </summary>
         public static CgUpdateResult Apply(string zipPath, string dataRoot, CgUpdatePlan plan = null,
-                                           Action<string> log = null)
+                                           Action<string> log = null, bool landExtras = false)
         {
             var r = new CgUpdateResult { Ok = true };
             try
@@ -221,6 +268,8 @@ namespace TkfmPlayer
                         r.Added++;
                         log?.Invoke("[update] + " + name);
                     }
+
+                    if (landExtras) LandExtraFiles(zip, dataRoot, r, log);
                 }
 
                 foreach (var old in plan.Delete)
@@ -250,6 +299,8 @@ namespace TkfmPlayer
                     missing = r.Missing,
                     missingOutOfScopeTotal = plan.MissingOutOfScopeTotal,
                     landedCrc32 = r.LandedCrc32,
+                    extrasLanded = r.ExtrasLanded,
+                    extras = r.Extras.Take(50).ToList(),
                     note = "L1 只做解包合并与旧 hash 引用修复；L2 索引重建 / L3 图鉴图片见方案文档"
                 }).ToString(Newtonsoft.Json.Formatting.Indented));
             }
@@ -260,6 +311,46 @@ namespace TkfmPlayer
                 log?.Invoke("[update] ERROR " + e);
             }
             return r;
+        }
+
+        // 附加文件整树落地：相对路径去掉顶层前缀后，只认 playerdata 布局里的已知落点。
+        // 覆盖语义（同逻辑名新包替换旧文件的镜像：整文件覆盖）。垃圾段（.DS_Store、
+        // __MACOSX、点开头）一律跳过。
+        private static void LandExtraFiles(ZipArchive zip, string dataRoot, CgUpdateResult r, Action<string> log)
+        {
+            string prefix = DetectTopPrefix(zip.Entries.Select(e => e.FullName));
+            foreach (var entry in zip.Entries)
+            {
+                string rel = NormalizeEntry(entry.FullName);
+                if (rel.EndsWith("/")) continue;                     // 目录占位条目
+                if (rel.Length <= prefix.Length) continue;
+                if (prefix.Length > 0)
+                {
+                    if (!rel.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                    rel = rel.Substring(prefix.Length);
+                }
+                if (rel.Length == 0) continue;
+                if (rel.EndsWith(".bundle", StringComparison.OrdinalIgnoreCase)) continue;  // 差集逻辑已管
+                var segs = rel.Split('/');
+                bool junk = segs.Any(s => s.Length == 0 || s.StartsWith(".") || s.StartsWith("__MACOSX"));
+                string top = segs[0];
+                bool known = (KnownTopDirs.Contains(top) && top != "bundles")   // bundles/ 只收 bundle
+                             || KnownRootFiles.Contains(rel);
+                if (junk || !known || rel == FILE_LIST)   // filelistdata.txt 走基线写回，不双写
+                {
+                    log?.Invoke("[update] skip extra " + rel);
+                    continue;
+                }
+
+                string dst = Path.Combine(dataRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+                Directory.CreateDirectory(Path.GetDirectoryName(dst));
+                using (var s = entry.Open())
+                using (var f = new FileStream(dst, FileMode.Create, FileAccess.Write))
+                    s.CopyTo(f);
+                r.ExtrasLanded++;
+                if (r.Extras.Count < 50) r.Extras.Add(rel);
+                log?.Invoke("[update] * " + rel);
+            }
         }
 
         private static int PatchManifest(string path, Dictionary<string, string> rename)

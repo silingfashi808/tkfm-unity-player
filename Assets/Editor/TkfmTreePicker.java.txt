@@ -7,37 +7,71 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 
 /**
- * 透明 Activity：拉起系统内置的「选择文件夹」界面（ACTION_OPEN_DOCUMENT_TREE），
- * 拿到 tree URI 后用 ContentResolver 流式复制整棵文档树到 app 内部私有目录。
- * 不依赖 MANAGE_EXTERNAL_STORAGE，也不需要把 content:// 转成文件系统路径。
+ * 透明 Activity：两种系统文件选择模式，由启动 Intent 的 extra "mode" 决定。
+ *
+ * mode=tree（默认，首次数据导入）：
+ *   ACTION_OPEN_DOCUMENT_TREE 拿到 tree URI 后用 ContentResolver 流式复制整棵文档树
+ *   到 app 内部私有目录（playerdata.importing → 校验 manifest.json → playerdata）。
+ *   不依赖 MANAGE_EXTERNAL_STORAGE，也不需要把 content:// 转成文件系统路径。
+ *
+ * mode=zip（2026-11-14，设置页「导入/更新游戏包数据」）：
+ *   ACTION_OPEN_DOCUMENT 选单个 zip 文件，ContentResolver 流式复制到
+ *   <filesDir>/update_incoming.zip（先写 .part 再原子改名）。只搬运不解析——
+ *   解析/合并/换目录由 C# 侧 CgUpdateImportFlow 完成。
  *
  * 状态由静态字段暴露给 Unity C# 轮询（进程内共享）：
  *   STATE  idle | picking | copying | done | error | cancel
- *   DETAIL 进度 / 错误说明
- *   DONE   已复制文件数
+ *   DETAIL 进度 / 错误说明（zip 模式 = 文件名 + 已复制/总字节）
+ *   DONE   tree 模式 = 已复制文件数；zip 模式 = 已复制字节数（long，7GB 包不会溢出）
  */
 public class TkfmTreePickerActivity extends Activity {
 
     public static volatile String STATE = "idle";
     public static volatile String DETAIL = "";
-    public static volatile int DONE = 0;
+    public static volatile long DONE = 0;
 
     private static final int REQ_TREE = 7711;
+    private static final int REQ_ZIP = 7712;
+
+    private boolean zipMode = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Intent self = getIntent();
+        zipMode = self != null && "zip".equals(self.getStringExtra("mode"));
         STATE = "picking";
         DETAIL = "";
         DONE = 0;
-        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        Intent i = new Intent();
+        if (zipMode) {
+            // 选单个 zip 文件。setType("*/*") 兜底：部分文档提供方把 zip 标成
+            // application/octet-stream 甚至不标，只给 application/zip 会灰掉文件。
+            i.setAction(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("*/*");
+            i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                    "application/zip", "application/x-zip-compressed", "application/octet-stream"});
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            try {
+                startActivityForResult(i, REQ_ZIP);
+            } catch (Exception e) {
+                STATE = "error";
+                DETAIL = "无法打开系统文件选择器：" + e.getMessage();
+                finish();
+            }
+            return;
+        }
+        i.setAction(Intent.ACTION_OPEN_DOCUMENT_TREE);
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                 | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
                 | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
@@ -53,7 +87,23 @@ public class TkfmTreePickerActivity extends Activity {
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        if (req == REQ_TREE) {
+        if (req == REQ_ZIP) {
+            if (res == RESULT_OK && data != null && data.getData() != null) {
+                Uri uri = data.getData();
+                STATE = "copying";
+                final Context ctx = getApplicationContext();
+                final Uri u = uri;
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        doCopyZip(ctx, u);
+                    }
+                }).start();
+            } else {
+                STATE = "cancel";
+                DETAIL = "未选择文件";
+            }
+        } else if (req == REQ_TREE) {
             if (res == RESULT_OK && data != null && data.getData() != null) {
                 Uri tree = data.getData();
                 try {
@@ -77,6 +127,101 @@ public class TkfmTreePickerActivity extends Activity {
         }
         finish();
     }
+
+    // ------------------------------------------------------------ zip 模式：单文件流式复制
+
+    private static void doCopyZip(Context ctx, Uri uri) {
+        File tmp = new File(ctx.getFilesDir(), "update_incoming.part");
+        File target = new File(ctx.getFilesDir(), "update_incoming.zip");
+        try {
+            if (tmp.exists()) tmp.delete();
+            String name = queryName(ctx, uri);
+            long total = querySize(ctx, uri);
+            InputStream in = ctx.getContentResolver().openInputStream(uri);
+            if (in == null) {
+                throw new Exception("无法读取所选文件");
+            }
+            OutputStream out = new FileOutputStream(tmp);
+            try {
+                byte[] buf = new byte[65536];
+                long copied = 0;
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    copied += n;
+                    DONE = copied;
+                    DETAIL = (name == null ? "" : name) + " " + copied + "/" + total;
+                }
+            } finally {
+                try { in.close(); } catch (Exception ignored) { }
+                try { out.close(); } catch (Exception ignored) { }
+            }
+            // 魔数校验：不是 zip 就当场报错，别把 700MB 的错文件留给 C# 侧再失败。
+            if (!looksLikeZip(tmp)) {
+                tmp.delete();
+                STATE = "error";
+                DETAIL = "所选文件不是 zip 数据包（请选 .zip 文件）";
+                return;
+            }
+            if (target.exists()) target.delete();
+            if (!tmp.renameTo(target)) {
+                throw new Exception("重命名到 update_incoming.zip 失败");
+            }
+            STATE = "done";
+            DONE = target.length();
+            DETAIL = (name == null ? target.getName() : name) + " " + target.length();
+        } catch (Exception e) {
+            if (tmp.exists()) tmp.delete();
+            STATE = "error";
+            DETAIL = e.toString();
+        }
+    }
+
+    private static boolean looksLikeZip(File f) throws Exception {
+        FileInputStream in = new FileInputStream(f);
+        try {
+            byte[] h = new byte[4];
+            int got = 0;
+            while (got < 4) {
+                int n = in.read(h, got, 4 - got);
+                if (n < 0) break;
+                got += n;
+            }
+            // PK\x03\x04 = 常规 zip；PK\x05\x06 = 空包
+            return got >= 4 && h[0] == 'P' && h[1] == 'K'
+                    && ((h[2] == 3 && h[3] == 4) || (h[2] == 5 && h[3] == 6));
+        } finally {
+            try { in.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    private static String queryName(Context ctx, Uri uri) {
+        Cursor c = ctx.getContentResolver().query(uri, null, null, null, null);
+        if (c == null) return null;
+        try {
+            int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+            if (idx >= 0 && c.moveToFirst()) return c.getString(idx);
+        } catch (Exception ignored) {
+        } finally {
+            c.close();
+        }
+        return null;
+    }
+
+    private static long querySize(Context ctx, Uri uri) {
+        Cursor c = ctx.getContentResolver().query(uri, null, null, null, null);
+        if (c == null) return -1;
+        try {
+            int idx = c.getColumnIndex(OpenableColumns.SIZE);
+            if (idx >= 0 && c.moveToFirst() && !c.isNull(idx)) return c.getLong(idx);
+        } catch (Exception ignored) {
+        } finally {
+            c.close();
+        }
+        return -1;
+    }
+
+    // ------------------------------------------------------------ tree 模式：整目录复制（首次导入，原逻辑不动）
 
     private static void doCopy(Context ctx, Uri tree) {
         File tmp = new File(ctx.getFilesDir(), "playerdata.importing");

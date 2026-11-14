@@ -16,6 +16,11 @@
 //              持久化（见 OnFpsChanged / OnClickAdvanceChanged），打开子页时从
 //              PlayerPrefs 回填（音量行仍走 CgAudioSys + snapshot）。播放中的
 //              CgSettingsUi 弹窗是游戏复刻件，不加这两项。
+//   数据小节（2026-11-14）：「游戏数据包」行 —— label 左 + 右侧「导入/更新」丝带按钮
+//              （ui_btn_apply 整图拉伸，同首页大按钮做法）。点击 → PressDataImport：
+//              冒烟/外部注入走 OnDataImportRequested，运行时内置协程
+//              CgUpdateImportFlow.Run（系统文件选择器选 zip → 解包/换入 → 结果页，
+//              沿用首次导入的 SAF 链路与 AndroidImportUi 覆盖层）。
 //   角色鉴赏 → 未实现：Android 真机用系统 Toast（com.unity3d.player.UnityPlayer.currentActivity
 //              + android.widget.Toast，runOnUiThread + LENGTH_SHORT）；编辑器/PC 退化为
 //              本画布内的小横幅（白底圆角、深色字、1.6s 后 0.4s 淡出，unscaled time），
@@ -114,6 +119,12 @@ namespace TkfmPlayer
         /// </summary>
         public Action<bool> OnClickAdvanceChanged;
 
+        /// <summary>
+        /// 「导入/更新游戏数据包」入口的注入点（冒烟用 flag 拦截）。null 时 PressDataImport
+        /// 走内置协程 CgUpdateImportFlow.Run。
+        /// </summary>
+        public Action OnDataImportRequested;
+
         public int SliderCount => sliders.Count;
         public string TitleLabel => titleText != null ? titleText.text : "";
         public string ButtonLabel(int i) => i >= 0 && i < homeBtnTexts.Count ? homeBtnTexts[i].text : "";
@@ -130,6 +141,11 @@ namespace TkfmPlayer
             ? FpsChoices[fpsSelected] : -1;
         public bool ClickAdvancesUi => clickAdvOn;                  // 「自动时点击推进」的 UI 态
         public string ClickAdvToggleText => clickAdvText != null ? clickAdvText.text : "";
+
+        // ---- 数据小节验收接口（edit-mode 冒烟断言用）
+        public bool DataImportRowBuilt => dataImportText != null;
+        public string DataImportButtonLabel => dataImportText != null ? dataImportText.text : "";
+        public bool DataImportFlowRunning => dataFlowRunning;
 
         // 最近一次「未实现」提示的文案（Toast/横幅共用）；横幅当前透明度（edit-mode 冒烟断言用）
         public string ToastShownText { get; private set; }
@@ -156,6 +172,8 @@ namespace TkfmPlayer
         Text clickAdvText;
         bool clickAdvOn = true;                                     // 「自动时点击推进」UI 态（默认 ON）
         int fpsSelected = 1;                                        // FpsChoices 的索引（默认 60）
+        Text dataImportText;                                        // 数据小节：按钮文字
+        bool dataFlowRunning;                                       // 导入/更新流程进行中（防重复拉起）
 
         GameObject canvasGo, panelGo, settingsRoot, settingsPanelGo, rowsGo, playbackRowsGo, bannerGo;
         Text titleText, bannerText;
@@ -441,6 +459,10 @@ namespace TkfmPlayer
             NewFpsRow(playbackRowsGo.transform);
             NewClickAdvRow(playbackRowsGo.transform);
 
+            // ---- 数据小节：「游戏数据包」行（label 左 + 「导入/更新」按钮右），2026-11-14。
+            //      直接挂 content（单行，无需独立容器），与 CgSettingsUi 的静音行同款做法。
+            NewDataImportRow(content.transform);
+
             var sep = Panel("Sep", content.transform, C("lineTint", new Color(0.439f, 0.439f, 0.439f, 0.502f)));
             sep.GetComponent<Image>().raycastTarget = false;
             AddLayout(sep, 2);
@@ -622,6 +644,31 @@ namespace TkfmPlayer
                                    C("btnText", new Color(0.188f, 0.188f, 0.188f)), TextAnchor.MiddleCenter);
             clickAdvText.text = "ON";
             Stretch((RectTransform)clickAdvText.transform);
+        }
+
+        // 数据小节：「游戏数据包」行 —— label 左（同音轨行）+ 右侧「导入/更新」丝带按钮
+        // （ui_btn_apply 整图拉伸，尺寸/锚点同 F4 toggle 行的 220×64）。
+        void NewDataImportRow(Transform parent)
+        {
+            var row = NewRowBackground("DataPkg", parent);
+            var lab = NewText("Label", row.transform, font, 30,
+                              C("label", new Color(0.310f, 0.298f, 0.447f)), TextAnchor.MiddleLeft);
+            lab.text = "游戏数据包";
+            Anchor((RectTransform)lab.transform, new Vector2(0, 0), new Vector2(0, 1),
+                   new Vector2(0, 0.5f), new Vector2(190, 0), new Vector2(24, 0));
+
+            var mb = Panel("BtnDataImport", row.transform, Color.white);
+            var img = mb.GetComponent<Image>();
+            img.sprite = Get("apply"); img.type = Image.Type.Simple;   // 丝带整图拉伸，不做 9-slice
+            Anchor((RectTransform)mb.transform, new Vector2(1, 0.5f), new Vector2(1, 0.5f),
+                   new Vector2(1, 0.5f), new Vector2(220, 64), new Vector2(-24, 0));
+            var btn = mb.AddComponent<Button>();
+            btn.targetGraphic = img;
+            btn.onClick.AddListener(PressDataImport);
+            dataImportText = NewText("TextDataImport", mb.transform, font, 26,
+                                     C("btnText", new Color(0.188f, 0.188f, 0.188f)), TextAnchor.MiddleCenter);
+            dataImportText.text = "导入 / 更新";
+            Stretch((RectTransform)dataImportText.transform);
         }
 
         void BuildBanner()
@@ -818,6 +865,32 @@ namespace TkfmPlayer
                 clickAdvText.text = on ? "ON" : "OFF";
                 clickAdvText.color = on ? Color.white : C("btnText", new Color(0.188f, 0.188f, 0.188f));
             }
+        }
+
+        // ================================================================ 数据小节（导入/更新游戏包数据）
+
+        // 「导入/更新」按钮的统一落点（Button.onClick 与冒烟共用）：
+        // 注入了 OnDataImportRequested 就交给外部（冒烟拦截），否则起内置导入流程。
+        // 流程进行中不重复拉起（覆盖层全屏，正常点不到按钮，防的是脚本/连点）。
+        public void PressDataImport()
+        {
+            if (building) return;
+            Debug.Log("[TKFM] [home] 导入/更新游戏数据包");
+            if (OnDataImportRequested != null)
+            {
+                OnDataImportRequested();
+                return;
+            }
+            StartDataImportFlow();
+        }
+
+        void StartDataImportFlow()
+        {
+            if (IsHeadless || dataFlowRunning) return;
+            dataFlowRunning = true;
+            StartCoroutine(CgUpdateImportFlow.Run(data,
+                s => Debug.Log("[TKFM] [home] " + s),
+                () => dataFlowRunning = false));
         }
 
         // ================================================================ 角色鉴赏（未实现提示）
