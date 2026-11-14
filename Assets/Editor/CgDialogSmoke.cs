@@ -4,7 +4,9 @@
 // 覆盖：原版素材与字体、1242 设计基准（换行宽度 + 字号）、说话人解析、
 //       ▶ 自动、≡ 已播放剧本（开/关/模态/语音按钮）、SKIP 卸载回图鉴、渲染像素、
 //       下拉隐藏（UI_Avg 真值：-200 阈值 / 0.2s 线性位移 / auto+快进不强制显示 /
-//       点击恢复不推进 / 剧本边界重置），共 57 项。
+//       点击恢复不推进 / 剧本边界重置）、SKIP 弹窗 = CanvasSkipMsg 复刻（2026-11-14：
+//       入场动画 Recorded (4)/(3) 真值曲线 + 几何/素材/文字真值，12 项），共 79 项。
+//       （注：上一版头注释写"57 项"是陈旧口径，实际当时已有 67 条 Check。）
 // 退出码 0 = 全过；产物 out/dialog_smoke/dialog_box.png、log_panel.png。
 using System;
 using System.Collections.Generic;
@@ -271,6 +273,78 @@ public static class CgDialogSmoke
                   $"frozen={runner.Frozen} timeScale={Time.timeScale}");
             dlg.SkipClickForTest();       // 去重：重复点击不叠弹窗
             Check("skip-confirm-dedup", dlg.SkipConfirmVisible && skipCalls == 0, skipCalls);
+
+            /* ======================================================== CanvasSkipMsg 入场动画
+             * 真值：PlayableDirector UI_Avg/CanvasSkipMsg/Timeline/In 绑定共享 timeline UI_AVG_In 的
+             * AnimationTrack "Mask"/"Backgrount" → clip "Recorded (4)"/"(3)"（uis.bundle m_SceneBindings，
+             * 流式关键帧按 AssetStudio StreamedCurveKey 的三次多项式系数口径重建）：
+             * 暗幕 alpha 0→0.502 smoothstep 淡入(0.25s)、面板 scaleY 0→1.2(0.2s 过冲)→1.0(0.4s 收尾)。
+             * 运行时用 unscaledDeltaTime（Runner.Frozen 置 timeScale=0，见 CgDialogUi.StepSkipAnim 注释）；
+             * edit-mode 无 PlayerLoop，这里用 StepSkipAnimForTest 显式推进，风格同下拉隐藏 14 项。 */
+            Check("skip-anim-initial", Mathf.Abs(dlg.SkipMaskAlpha) < 1e-3f
+                  && Mathf.Abs(dlg.SkipPanelScaleY) < 1e-3f && dlg.SkipAnimPlaying && dlg.SkipAnimTime == 0f,
+                  $"a={dlg.SkipMaskAlpha:F3} sy={dlg.SkipPanelScaleY:F3}");
+            float animT0 = dlg.SkipAnimTime;
+            dlg.SkipClickForTest();       // 去重门不重置入场动画（对齐 SkipAvgClick 的 mIsLock）
+            Check("skip-anim-not-reset", dlg.SkipAnimTime == animT0 && dlg.SkipAnimPlaying, dlg.SkipAnimTime);
+            dlg.StepSkipAnimForTest(0.125f);
+            Check("skip-anim-mask-mid", dlg.SkipMaskAlpha > 0.2f && dlg.SkipMaskAlpha < 0.3f
+                  && dlg.SkipPanelScaleY > 0.85f && dlg.SkipPanelScaleY < 1.0f,
+                  $"a={dlg.SkipMaskAlpha:F3} sy={dlg.SkipPanelScaleY:F3}");
+            dlg.StepSkipAnimForTest(0.075f);   // t=0.2：面板过冲峰值 1.2
+            Check("skip-anim-panel-peak", Mathf.Abs(dlg.SkipPanelScaleY - 1.2f) < 0.02f
+                  && dlg.SkipMaskAlpha > 0.42f && dlg.SkipMaskAlpha < 0.48f,
+                  $"sy={dlg.SkipPanelScaleY:F3} a={dlg.SkipMaskAlpha:F3}");
+            dlg.StepSkipAnimForTest(0.05f);    // t=0.25：暗幕到位、面板回落中
+            Check("skip-anim-mask-end", Mathf.Abs(dlg.SkipMaskAlpha - 0.5019608f) < 0.003f
+                  && dlg.SkipPanelScaleY > 1.1f && dlg.SkipPanelScaleY < 1.2f,
+                  $"a={dlg.SkipMaskAlpha:F4} sy={dlg.SkipPanelScaleY:F3}");
+            dlg.StepSkipAnimForTest(0.15f);    // t=0.4：动画收尾，停在序列化静息值
+            Check("skip-anim-settled", Mathf.Abs(dlg.SkipPanelScaleY - 1f) < 0.01f
+                  && Mathf.Abs(dlg.SkipMaskAlpha - 0.5019608f) < 0.003f
+                  && !dlg.SkipAnimPlaying && dlg.SkipMaskBlocksRay,
+                  $"sy={dlg.SkipPanelScaleY:F3} a={dlg.SkipMaskAlpha:F4} ray={dlg.SkipMaskBlocksRay}");
+
+            /* 弹窗几何与素材真值：Background 横拉 × 800 高、按钮 416×108 @(∓275,126)、
+             * 取消/确定 = UIbtn_005/006（与设置弹窗底键同素材）、文字色 #4D4785/#4F4C72/#303030。 */
+            var panelRt = dlg.SkipPanelRect;
+            Check("skip-panel-geometry", panelRt != null
+                  && Mathf.Abs(panelRt.sizeDelta.y - 800f) < 0.5f
+                  && panelRt.anchorMin == new Vector2(0f, 0.5f) && panelRt.anchorMax == new Vector2(1f, 0.5f),
+                  panelRt != null ? panelRt.sizeDelta.ToString() : "null");
+            var closeRt = panelRt != null ? panelRt.Find("BtnClose") as RectTransform : null;
+            var okRt = panelRt != null ? panelRt.Find("BtnOk") as RectTransform : null;
+            Check("skip-btn-geometry", closeRt != null && okRt != null
+                  && Mathf.Abs(closeRt.sizeDelta.x - 416f) < 0.5f && Mathf.Abs(closeRt.sizeDelta.y - 108f) < 0.5f
+                  && Mathf.Abs(closeRt.anchoredPosition.x + 275f) < 0.5f
+                  && Mathf.Abs(closeRt.anchoredPosition.y - 126f) < 0.5f
+                  && Mathf.Abs(okRt.anchoredPosition.x - 275f) < 0.5f
+                  && Mathf.Abs(okRt.anchoredPosition.y - 126f) < 0.5f,
+                  $"close={closeRt?.anchoredPosition} ok={okRt?.anchoredPosition}");
+            Check("skip-btn-sprites", dlg.SkipCloseSprite != null && dlg.SkipCloseSprite.name == "ui_btn_cancel.png"
+                  && dlg.SkipOkSprite != null && dlg.SkipOkSprite.name == "ui_btn_apply.png",
+                  $"{(dlg.SkipCloseSprite != null ? dlg.SkipCloseSprite.name : "null")} / " +
+                  $"{(dlg.SkipOkSprite != null ? dlg.SkipOkSprite.name : "null")}");
+            var titleT = dlg.SkipTitleText;
+            Check("skip-title-truth", titleT != null && titleT.fontSize == 60
+                  && ColorUtility.ToHtmlStringRGB(titleT.color) == "4D4785" && titleT.text == "确认",
+                  titleT != null
+                      ? $"{titleT.text} {titleT.fontSize} {ColorUtility.ToHtmlStringRGB(titleT.color)}"
+                      : "null");
+            var bodyT = dlg.SkipBodyText;
+            Check("skip-body-truth", bodyT != null && bodyT.fontSize == 48
+                  && ColorUtility.ToHtmlStringRGB(bodyT.color) == "4F4C72"
+                  && Mathf.Abs(bodyT.lineSpacing - 1.35f) < 0.01f && bodyT.text == "要跳过本段剧情吗？",
+                  bodyT != null ? $"{bodyT.text} {bodyT.fontSize}" : "null");
+            var closeTxt = closeRt != null ? closeRt.Find("Text")?.GetComponent<Text>() : null;
+            var okTxt = okRt != null ? okRt.Find("Text")?.GetComponent<Text>() : null;
+            Check("skip-btn-text-truth", closeTxt != null && okTxt != null
+                  && closeTxt.fontSize == 48 && okTxt.fontSize == 48
+                  && ColorUtility.ToHtmlStringRGB(closeTxt.color) == "303030"
+                  && ColorUtility.ToHtmlStringRGB(okTxt.color) == "303030"
+                  && closeTxt.text == "取消" && okTxt.text == "确定",
+                  $"{(closeTxt != null ? closeTxt.text : "null")}/{(okTxt != null ? okTxt.text : "null")}");
+
             dlg.CancelSkipConfirmForTest();
             Check("skip-cancel-restores", !dlg.SkipConfirmVisible && !runner.Frozen
                   && skipCalls == 0 && Mathf.Approximately(Time.timeScale, 1f),

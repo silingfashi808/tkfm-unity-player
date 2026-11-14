@@ -1,11 +1,15 @@
 // 运行时入口：装配 数据/舞台/特效/音频/执行器，驱动全局时钟，处理交互输入。
 // 交互（编辑器 Play / PC player）：
 //   点击画面     推进一句 / 打字中先补全（点在对白框按钮等 UI 上时不推进）
-//   画面内下拉   超过 200px 隐藏剧本文本显示区域；隐藏态点击任意位置只重新显示、不推进
+//   画面内下拉   超过 200px 隐藏剧本文本显示区域（快进期间禁用）；隐藏态点击任意位置只重新显示、不推进
 //                （自动播放/快进不强制重新显示，音频/spine/粒子照常）
 //   长按 ≥1s     快进（松手退出）
 //   R 重播  A 自动  J 已播放剧本  X 跳过剧本  N 下一个剧本  B 随机剧本  L 切语言  V 切画幅  S 抓帧  H 收起 HUD
 //   G 图鉴  M 设置（右上角菱形键同效；弹窗内 Esc = 取消）
+//   首页（OpenGalleryOnStart=true 时以首页开场，不再自动开图鉴）：CG鉴赏 → 进图鉴、
+//             设置 → 首页内嵌 4 轨音量子页（Esc=取消）、角色鉴赏 → 未实现提示（Toast/横幅）。
+//             首页前台时输入整体不透传、Esc 无操作（不退出程序）；
+//             图鉴 Esc 且无剧本在手 = 回首页（播放中按 G 打开的图鉴 Esc 仍直接关闭回播放）
 //   对白框右下三个按钮 = ▶ 自动 / SKIP 跳过剧本 / ≡ 已播放剧本（原版 UI_Avg 的 BtnAuto/BtnSkip/BtnLog）
 // 无头批跑：Editor/CgPlayerCli.cs -executeMethod CgPlayerCli.Run（headless + dump JSON）。
 using System;
@@ -31,6 +35,7 @@ namespace TkfmPlayer
         public CgRunner Runner { get; private set; }
         public CgGallery Gallery { get; private set; }
         public CgSettingsUi Settings { get; private set; }
+        public CgHomeUi Home { get; private set; }   // 首页（OpenGalleryOnStart=false 时不建，恒为 null）
         public CgLoadingUi Loading { get; private set; }   // 原版 UI_Loading 底部旋转图标 + LOADING 提示
         public bool OpenGalleryOnStart = true;   // Play 模式先显示 CG 图鉴（编辑器菜单「播放指定剧本」会置 false）
 
@@ -136,7 +141,19 @@ namespace TkfmPlayer
                 Settings = settingsGo.AddComponent<CgSettingsUi>();
                 Settings.Initialize(this, Data, Audio, Gallery, font);
 
-                if (OpenGalleryOnStart) Gallery.Open();
+                if (OpenGalleryOnStart)
+                {
+                    // 首页开场（CG鉴赏/设置/角色鉴赏），不自动 Gallery.Open()；
+                    // 编辑器菜单「播放指定剧本」置 OpenGalleryOnStart=false，不建首页，行为与旧版一致。
+                    Home = CgHomeUi.Create(this, Data, Audio, font);
+                    Home.OnOpenGallery = () =>
+                    {
+                        Home.Hide();
+                        Gallery.Open();
+                        Settings.HideMenu(false);   // 菜单键联动照旧；图鉴在前台时 Update 每帧会再隐藏
+                    };
+                    Home.Show();
+                }
                 Settings.HideMenu(Gallery.Visible);
             }
 
@@ -346,9 +363,10 @@ namespace TkfmPlayer
                 Finished = true;
             }
 
-            // 图鉴在前台时隐藏菜单键；设置弹窗打开时由它自己管菜单键显隐
+            // 图鉴/首页在前台时隐藏菜单键（设置画布 1200 > 首页 1100，不隐藏就会浮在首页右上角）；
+            // 设置弹窗打开时由它自己管菜单键显隐
             if (!Headless && Settings != null && !Settings.Visible)
-                Settings.HideMenu(Gallery != null && Gallery.Visible);
+                Settings.HideMenu((Gallery != null && Gallery.Visible) || (Home != null && Home.Visible));
 
             // 交互输入
             if (!Headless) HandleInput(now);
@@ -379,30 +397,51 @@ namespace TkfmPlayer
 
         void HandleInput(double now)
         {
+            /* Android 返回键 = KeyCode.Escape：Unity 的约定是「本帧有脚本查询过 GetKeyDown(Escape)
+             * 即视为已处理」，未查询的帧走默认 onBackPressed = Activity finish()（应用直接退出）。
+             * 所以这里每帧无条件先查一次（消费掉），各分支再按语义使用 —— 否则首页/普通播放这种
+             * 没有 Escape 查询分支的帧，真机按返回就会退出应用。 */
+            bool escDown = Input.GetKeyDown(KeyCode.Escape);
+
             // SKIP 确认弹窗期间：真正冻结输入（点击/长按/键盘全部不透传），只留 Esc = 取消。
             if (Runner != null && Runner.Frozen)
             {
-                if (Input.GetKeyDown(KeyCode.Escape)) Runner.CancelSkipConfirm();
+                if (escDown) Runner.CancelSkipConfirm();
                 return;
             }
             // 预载窗口（点击预览图之后、进入 CG 之前）：loading 是全屏遮罩，
             // 期间不透传点击推进 / 快进 / 切剧本 / Esc，避免旧剧本误推进或并发预载。
             if (Loading != null && Loading.Visible) return;
 
+            // 首页在前台：输入整体不透传（点击推进/长按快进/快捷键全不吃）。
+            // Esc（返回键）无操作（已消费，不退出程序）；设置子页打开时 Esc = 取消（回滚音量 snapshot）。
+            if (Home != null && Home.Visible)
+            {
+                if (Home.SettingsVisible && escDown) Home.CancelSettings();
+                return;
+            }
+
             // 设置弹窗打开时：只允许 Esc 取消，点击推进/长按快进/其它键都不透传
             if (Settings != null && Settings.Visible)
             {
-                if (Input.GetKeyDown(KeyCode.Escape)) Settings.Close(true);
+                if (escDown) Settings.Close(true);
                 return;
             }
             if (Settings != null && Input.GetKeyDown(KeyCode.M)) { Settings.Toggle(); return; }
 
-            // 图鉴打开时：只允许 Esc 关闭，其余输入（点击推进/长按快进/R/A/N/L/V/S）都不透传
+            // 图鉴打开时：只允许 Esc 关闭，其余输入（点击推进/长按快进/R/A/N/L/V/S）都不透传。
+            // Android 返回键同此分支：无剧本在手（首页进图鉴/播放结束/跳过后）按返回 = 回首页。
             if (Gallery != null)
             {
                 if (Gallery.Visible)
                 {
-                    if (Input.GetKeyDown(KeyCode.Escape)) Gallery.Close();
+                    if (escDown)
+                    {
+                        Gallery.Close();
+                        // 无剧本在手（首页进图鉴/播放结束/跳过后）= 回首页；
+                        // 播放中按 G 打开的图鉴 Esc 仍是原行为，直接关闭回播放。
+                        if (Home != null && (Runner == null || Runner.scriptId == null)) Home.Show();
+                    }
                     return;
                 }
                 if (Input.GetKeyDown(KeyCode.G)) { Gallery.Open(); return; }
@@ -411,7 +450,7 @@ namespace TkfmPlayer
             // 已播放剧本面板（对白框 ≡）打开时：只留 Esc 关闭，推进/快进/其它键都不透传
             if (Runner != null && Runner.Dialog != null && Runner.Dialog.LogVisible)
             {
-                if (Input.GetKeyDown(KeyCode.Escape)) Runner.Dialog.CloseLog();
+                if (escDown) Runner.Dialog.CloseLog();
                 return;
             }
 
@@ -422,7 +461,9 @@ namespace TkfmPlayer
             {
                 pressAt = now;
                 pressOnUi = PointerOverUi();      // 按在对白框按钮/菜单键上 → 这次点击不算推进
-                gestureTracking = !pressOnUi;
+                // 快进在途（如上一次长按的松手被前台面板吞掉）不启动下拉跟踪；
+                // 快进结束后的下一次按下重新允许下拉。
+                gestureTracking = !pressOnUi && !(Runner != null && Runner.fastForward);
                 gestureBegun = false;
                 gestureMoved = false;
                 gestureStartY = gestureLastY = pointer.y;
@@ -431,7 +472,9 @@ namespace TkfmPlayer
              * （UI_Avg @0x2172C78 / 0x2172C9C），事件挂在全屏 BtnNext 上，所以画面内
              * 任意位置（含剧本文本显示区域）下拉都有效。累计的是屏幕像素 deltaY，
              * 越过 -200 触发；10px 起手死区对应 EventSystem.pixelDragThreshold。 */
-            if (gestureTracking && Input.GetMouseButton(0))
+            // 已跟踪的手势在快进开启后停止喂数：长按快进期间手指的轻微下移
+            // 不许累计进下拉，否则会误触"下拉隐藏对白框"。
+            if (gestureTracking && !(Runner != null && Runner.fastForward) && Input.GetMouseButton(0))
             {
                 float dy = pointer.y - gestureLastY;
                 gestureLastY = pointer.y;
@@ -453,6 +496,10 @@ namespace TkfmPlayer
             {
                 pressAt = -1;                       // 只触发一次
                 Runner?.SetFastForward(true);
+                // 快进触发这一拍顺手复位在途下拉手势。安全：松手时 if (Runner.fastForward)
+                // 分支只结束快进、不看手势标志；下次按下重新起手（对白框侧 BeginGestureDrag
+                // 也会把 dragDelta 清零，半途的微小累计不会漏进下一次手势）。
+                gestureTracking = gestureBegun = gestureMoved = false;
             }
             if (Input.GetMouseButtonUp(0))
             {
