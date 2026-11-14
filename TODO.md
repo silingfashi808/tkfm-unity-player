@@ -285,9 +285,20 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
   （复制了 AVG 设置面板，写同一份持久化）。
 - 状态：**已实现（2026-11-14，PC 侧验收）**。op30 → Track.Ambient、op31 → Track.Se、基数 1、
   滑条即时更新在途循环源、闪避速率对齐；CgPlayerProbe +11 项（239/239 PASS）。
-  **遗留 F5b（下一轮）**：空间化未复刻——游戏循环语音/Play3DVoice/CG 事件音效按角色或槽位
-  Transform 走 3D SoundBox（逐角色盒 + `mVoiceRollOff @0x2D0` 距离衰减），Unity 恒
-  `spatialBlend=0` 二维平铺；见 `work/player/docs/unity-vs-disasm-cg-playback.md` 差异表。
+
+### F5b 空间化音频（环绕音效 100%）
+- 状态：**已实现（2026-11-14，PC 侧验收）**。反汇编定案（`work/tools/disasm_spatial.py`
+  25 asm + `dump_cg_voicepos.py` 曲线提取）：
+  - 3D 挂点 = CG prefab `soundpos/Voice_XX` 节点（`transVoiceAy`，缺节点回退 transCG），
+    事件音效 = `SE_XX`（`soundPositionList`，越界静默）——**不是角色骨架**；
+  - 3D 参数 = SoundBox.Awake 真值：spatialBlend=1、min=0.2、max=1.0、
+    CustomRolloff(mVoiceRollOff = Voice_01 的 Com_HotTweenCurve[0]，关键帧
+    (0,1)/(0.25,1)/(1,0.5))；事件音效不设 RollOff；op31 恒 2D 不动；
+  - op30 升级逐角色槽（mLoopVoiceBoxDic 真值，多角色并发），闪避只压当前角色、句尾复原全部
+    （1.0/秒）；归一两处不同：Play3DVoice ≥10→-10、PlayLoopVoice <10→0，均照抄；
+  - listener 按行为真值实现：每帧平移到 CG 相机位置（AudioSys.UpdatePos，只写 position）；
+  - 残差：SoundBox 池化不复刻（可听等价）、stop 瞬时（真值 0.2s 淡停）、listener 组件挂点未定案。
+  验收：CgPlayerProbe **259/259**（F5b +20）、四套冒烟全绿、8 剧本 CLI + spec 55/55。
 
 ---
 
