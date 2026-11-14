@@ -1,5 +1,5 @@
 // 音频：BGM(op10) / 语音(op1) / 音效(op11、spine event) / 循环轨(op30/31) / 位置音登记表(op29)。
-// headless（无音频设备/无头验收）下不加载、不播放，语音时长用 manifest.audio 的实测值。
+// headless（无音频设备/无头验收）下不加载、不播放，语音时长用 manifest 实测值。
 // 【B3 2026-11-11】op29 是真值里的"登记表"（DoSetSoundByPos 只写 mSoundByPosDic），
 // 由 CG 骨架的动画事件 SE_0N 触发 → 随机取区间内一个音效播一次；不再是"开一条循环轨"。
 // 【F5 2026-11-14】循环轨音量链按反汇编真值对齐（work/out/disasm_loop_voice/）：
@@ -7,6 +7,13 @@
 // op31 循环音效走"音效"轨（=SEVol，不再用自造的 0.7 基数）；滑条改动经
 // SetVolume→ApplyAll 即时作用于在途循环源（对齐 UI_Avg.OnLoopVoiceChanged @0x21724dc
 // 遍历 mLoopVoiceBoxDic 逐盒 SpVol=新值×0.01 + ChangeVol 的即时性）。
+// 【F5b 2026-11-14】3D 空间化按反汇编真值落地（work/out/disasm_spatial/）：
+// 句语音 Play3DVoice / op30 PlayLoopVoice3D 挂到 CG 页角色槽 voiceTrans（Voice_XX 节点，
+// 缺节点回退 CG 根）、spatialBlend=1 + min=0.2/max=1.0 + CustomRolloff(mVoiceRollOff 曲线)；
+// op30 升级为逐角色槽（mLoopVoiceBoxDic 真值，多角色并发），闪避只压当前角色、句尾复原全部；
+// CG 事件音效 3D 挂 soundPositionList[posID]（SE_XX 节点，越界静默），基数 1 不设 RollOff；
+// op31 真值恒 2D（AudioSys.mSoundBox 根 + is3D=0）不动。listener 每帧平移到 CG 相机
+// 位置（AudioSys.UpdatePos 真值行为）。曲线与参数真值见类头 F5b 注释与 dump_cg_voicepos.py。
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -22,20 +29,89 @@ namespace TkfmPlayer
         public MonoBehaviour host;
         public bool Enabled = true;                  // false = headless
         public Action<string> LogFn = s => { };
+        // 【F5b】3D 语音挂点来源（CgRunner ctor 接线 = CgActors 实例；probe 可留 null 走 2D）。
+        // 真值链：Play3DVoice/PlayLoopVoice 用 mCgDic[mNowCgPicID].transVoiceAy[present].voiceTrans，
+        // CG 事件音效用 GSpineCGObj.soundPositionList[posID]（见 CgActors 三个查询入口的注释）。
+        public CgActors actors;
+        // 【F5b】listener 跟随：真值 UI_Avg.Update @0x21626ec 起（IsPlaying && mCgCameraTrans!=null）
+        // 每帧 AudioSys.UpdatePos(mCgCameraTrans.position)（@0x24f77bc → mTransRoot.set_position，
+        // 只写 position 不写旋转）——AudioSys rig（含 2D 盒子根）整体平移到 CG 相机位置，
+        // 3D 盒子（min=0.2/max=1）只有在 listener 跟着相机时才有正确的距离衰减。
+        // 组件挂点未反汇编到（AudioSys.Awake 只调 AudioListener.volume 静态属性，无 AddComponent），
+        // 按行为等价实现：Tick 里把场景中的 AudioListener 移到本 Transform 的位置。
+        public Transform ListenerFollow;
+        Transform listenerT;
 
         AudioSource bgmSource;
         int bgmId;
         readonly Dictionary<string, AudioClip> clipCache = new Dictionary<string, AudioClip>();
         readonly List<AudioSource> oneShots = new List<AudioSource>();
-        readonly Dictionary<string, AudioSource> loopSources = new Dictionary<string, AudioSource>();   // 'voice'(op30) / 'se'(op31)
+        readonly Dictionary<string, AudioSource> loopSources = new Dictionary<string, AudioSource>();   // 'se'(op31)。
+        // 【F5b】op30 循环人声不再进这个单槽字典——真值是逐角色字典
+        // mLoopVoiceBoxDic Dictionary<int,SoundBox>（UI_Avg+0x1A8），多角色可并发循环。
         // 每个循环槽的请求号：StopLoopInternal 递增 → 在途加载落地时比对不上就丢弃。
         // 真值的 SoundBox 是同步建好的对象（stop 作用在对象上、之后加载完成也只落在该对象），
         // 我们的轨是"加载完才建"，没有这个号就会把 stop 之后才落地的加载又播起来（B3 之一）。
         readonly Dictionary<string, int> loopReq = new Dictionary<string, int>();
+        // 【F5b】op30 逐角色循环人声槽（真值 mLoopVoiceBoxDic 的等价物；key = 归一 actorIdx）。
+        sealed class LoopVoiceSlot { public AudioSource src; public int req; public float duck = 1f; }
+        readonly Dictionary<int, LoopVoiceSlot> loopVoiceSlots = new Dictionary<int, LoopVoiceSlot>();
+        int voice3DNowActor;               // 真值 m3DVoiceNowActorIdx（UI_Avg+0xFC）：最近一次
+                                           // Play3DVoice 落位的角色；2D PlayVoice 不改写它（真值同）
+        // 句语音激活窗（ms 时钟，= Tick 的 now 口径）：起播时 lastTick + 时长×1000，
+        // StopVoiceBox 清零。真值 get_IsVoicePlaying @0x21621fc = mVoiceBox/m3DVoiceBox 的
+        // mIsPlaying(0x28)||IsLoading(0x5D)（快进时恒 false）——播放器用"窗口 + 音源实际在播"
+        // 的并集等价：加载窗口（IsLoading）由窗口覆盖，自然播完由 isPlaying 覆盖。
+        double voiceActiveUntil;
         double bgmFadeT0;
         double lastTick;
-        float loopVoiceDuck = 1f;          // op30 循环人声的闪避增益（FadeoutLoopVoice 的等价物）
         public const float BgmVol = 0.5f;
+
+        /* ---- F5b 3D 空间化参数（全部按反汇编定案，RVA 见注释）----
+         * SoundBox.Awake @0x24fa53c：AddComponent<AudioSource> 后
+         *   minDistance = 0.2（rodata 0xbe1a38，@0x24fa5e8 ldr s0,[x8,#0xa38]）、
+         *   maxDistance = 1.0（@0x24fa5fc fmov s0,#1.0）、playOnAwake=false；
+         * AudioSys.CreateSoundBox @0x24f648c..0x24f64a0：is3D ? 1.0 : 0.0 → set_SpatialFactor
+         *   （@0x24f6790 → mSound.spatialBlend）；
+         * SoundBox.SetCustomRollOff @0x24fadd8：curve!=null → rolloffMode=Custom(2)（@0x24fadf4
+         *   mov w1,#2 → AudioSource.set_rolloffMode）+ SetCustomCurve(CustomRolloff=0, curve)
+         *   （@0x24fae1c）；curve==null → rolloffMode=Logarithmic(0)。
+         * 只有句语音（Play3DVoice @0x216d55c）和 op30 循环人声（PlayLoopVoice @0x216c1f4）
+         * 会 SetCustomRollOff(mVoiceRollOff)；CG 事件音效（OnCgEvent @0x2170674）不设。
+         * mVoiceRollOff 曲线真值 = CG prefab soundpos/Voice_01 上 Com_HotTweenCurve
+         * .mTweenEaseCurveAy[0]（CreateSpineCG 尾段 @0x2866c70 GetComponent → 数组[0] →
+         * GSpineCGObj.voiceRollOff(0x80)；ShowCGPic @0x216e604 复制到 UI_Avg.mVoiceRollOff(0x2D0)）。
+         * 实测（work/tools/dump_cg_voicepos.py，cg00011/cg10011 一致，weightedMode=None）：
+         *   t=0.00 v=1.0（in=0 out=0）
+         *   t=0.25 v=1.0（in=0 out=-1.81940758228302）
+         *   t=1.00 v=0.5（in=0 out=0）
+         * 即：距 0.2~0.25u 满音量，之后向 1u 处衰减到 0.5（配合 maxDistance=1，1u 外按
+         * CustomRolloff 曲线外推/Clamp）。 */
+        static AnimationCurve voiceRollOffCurve;
+        public static AnimationCurve VoiceRollOffCurve
+        {
+            get
+            {
+                if (voiceRollOffCurve == null)
+                {
+                    voiceRollOffCurve = new AnimationCurve(
+                        new Keyframe(0.00f, 1.0f, 0f, 0f),
+                        new Keyframe(0.25f, 1.0f, 0f, -1.81940758228302f),
+                        new Keyframe(1.00f, 0.5f, 0f, 0f));
+                }
+                return voiceRollOffCurve;
+            }
+        }
+
+        /// <summary>TransformUtil.SetParentReset @0x2593f54 的等价：换父并把局部变换归零
+        /// （真值 GetIndependentSoundBox 内部与 Play3DVoice/PlayLoopVoice 的复用路径都走它）。</summary>
+        static void SetParentReset(Transform t, Transform parent)
+        {
+            t.SetParent(parent, false);
+            t.localPosition = Vector3.zero;
+            t.localRotation = Quaternion.identity;
+            t.localScale = Vector3.one;
+        }
 
         /* ---- op29 的音效登记表（真值 UI_Avg.mSoundByPosDic，字段 0x2C0）----
          * op29 DoSetSoundByPos(posID, idS, idE) @0x216bdac **只登记不发声**：
@@ -182,11 +258,14 @@ namespace TkfmPlayer
             if (rel == null) { LogFn($"[voice] 缺少 {name}"); return 0; }
             float dur = data.DurationOf(rel);
             LogFn($"[voice] {rel}");
-            if (!Enabled || SpeedMode)
+            if (SpeedMode)
             {
-                if (SpeedMode) LogFn("[voice] 快进中不出声（真值 PlayVoice 的 mGoSpeedMode 早退）");
-                return dur;
+                LogFn("[voice] 快进中不出声（真值 PlayVoice 的 mGoSpeedMode 早退）");
+                return dur;                               // 快进不记任何状态（真值同）
             }
+            // 激活窗记账必须先于 !Enabled 早退——headless 也要推进闪避状态机（F5b 探针断言依赖）
+            voiceActiveUntil = lastTick + dur * 1000.0;   // 真值 PlayVoice 尾随 FadeoutLoopVoice（@0x216d6ac）
+            if (!Enabled) return dur;
             int g = gen;
             int req = ++voiceReq2D;
             host.StartCoroutine(LoadClip(rel, clip =>
@@ -201,22 +280,42 @@ namespace TkfmPlayer
             return dur;
         }
 
-        /// <summary>真值 Play3DVoice：CG 模式下的句语音走 3D 槽（m3DVoiceBox）。
-        /// 播放器不做空间化（没有角色位置的音频 rig），只保留"独立单槽 + 被 StopVoiceBox 掐掉"的语义。</summary>
-        public float PlayVoice3D(string name)
+        /// <summary>
+        /// 真值 Play3DVoice(voiceID, actorIdx) @0x216d3a0：CG 模式下的句语音走 3D 槽（m3DVoiceBox）。
+        /// 【F5b 3D 化】盒子挂点 = mCgDic[mNowCgPicID].transVoiceAy[present].voiceTrans：
+        ///   - actorIdx 归一 @0x216d44c（subs w8,w21,#10; csel w21,w21,w8,lt）：<c>&gt;=10 → -10</c>，
+        ///     &lt;10 保持（与 CgRunner.ResolveSpeaker 的 -10 号段约定一致）；
+        ///   - @0x216d4a0 CheckIdxInAyRange(transVoiceAy, idx)：越界 → actorPresent=0（回退 0 号）；
+        ///     真值数组恒 ≥1 项（transCG 回退）所以不会越界崩（len==0 才会 0x1fc67c8 崩）；
+        ///   - 盒子新建 → SoundBoxPool.GetIndependentSoundBox(voiceTrans) + SetCustomRollOff(mVoiceRollOff)
+        ///     （@0x216d538/0x216d55c）；复用 → TransformUtil.SetParentReset(盒.SoundTransform, voiceTrans)
+        ///     （@0x216d5d4）——我们把"加载完才建"的槽按同样规则：每次起播都换挂到当前角色的 voiceTrans；
+        ///   - AudioSys.PlaySound_3(box, voiceID, is3D=1)（@0x216d5fc）；
+        ///   - 记 m3DVoiceNowActorIdx=present（@0x216d600）→ 尾随 FadeoutLoopVoice（@0x216d618），
+        ///     闪避只压该角色的 op30 循环盒（见 Tick）。
+        /// 没有 CG rig（actors=null / 无页）→ 退回 2D 起播（真值不会走到这——3D 分支要求 CG 已创建；
+        /// 我们保留防御性回退，语义差异见交付报告）。
+        /// </summary>
+        public float PlayVoice3D(string name, int actorIdx = 0)
         {
             string rel = data.ResolveVoice(name);
             if (rel == null) { LogFn($"[voice3d] 缺少 {name}"); return 0; }
             float dur = data.DurationOf(rel);
-            LogFn($"[voice3d] {rel}");
-            if (!Enabled || SpeedMode) return dur;
+            if (SpeedMode) return dur;    // 真值 mGoSpeedMode 早退（0x216d424），不记任何状态
+            int present = actors != null ? actors.ResolveCgVoicePresent(actorIdx) : 0;
+            Transform at = actors != null ? actors.ResolveCgVoiceTransform(present) : null;
+            voice3DNowActor = present;    // m3DVoiceNowActorIdx @0xfc（2D PlayVoice 不改写，真值同）
+            LogFn($"[voice3d] {rel} actor={present}{(at != null ? " 3D" : " （无 CG rig → 2D 回退）")}");
+            // 激活窗记账先于 !Enabled 早退（同 PlayVoice：headless 也要推进闪避状态机）
+            voiceActiveUntil = lastTick + dur * 1000.0;   // 真值 Play3DVoice 尾随 FadeoutLoopVoice（@0x216d618）
+            if (!Enabled) return dur;
             int g = gen;
             int req = ++voiceReq3D;
             host.StartCoroutine(LoadClip(rel, clip =>
             {
                 if (clip == null || g != gen || req != voiceReq3D) return;
                 StopSlot(ref voice3DSource);
-                voice3DSource = NewSource(1f, false, Track.Voice);
+                voice3DSource = NewSource(1f, false, Track.Voice, is3D: at != null, parent: at, rollOff: true);
                 voice3DSource.clip = clip;
                 voice3DSource.Play();
                 VoiceStartCount++;
@@ -231,6 +330,7 @@ namespace TkfmPlayer
         {
             voiceReq2D++;
             voiceReq3D++;
+            voiceActiveUntil = 0;    // 句语音被掐 → 激活窗关闭（真值 IsVoicePlaying 随槽清空转 false）
             bool any = voiceSource != null || voice3DSource != null;
             StopSlot(ref voiceSource);
             StopSlot(ref voice3DSource);
@@ -300,9 +400,15 @@ namespace TkfmPlayer
 
         /// <summary>
         /// CG 骨架事件（`.../SE_0N` → posID = N-1，见 GSpineCGObj.OnEvent @0x2865150）：
-        /// 查登记表 → 命中就随机取一个 id **播一次**（真值 AudioSys.PlaySound_2 @0x24f6ff4）；
-        /// 没登记 → 不响（真值 OnCgEvent @0x2170674 直接 return）。
-        /// 真值还把 SoundBox 摆到槽位 Transform 上（3D）；播放器没有音频 rig，按 2D 一次性播。
+        /// 【F5b 真值链】OnEvent 先查 GSpineCGObj.soundPositionList（soundpos/SE_01..SE_10，
+        /// 只收存在的节点）越界 → **直接 return 不发声**（@0x28651f8，含"没登记 op29"以外的
+        /// 静默情形）；命中 → onEventFunc(posID, soundPositionList[posID]) → UI_Avg.OnCgEvent
+        /// @0x2170674 → 查 mSoundByPosDic（没登记 → return）→ 随机取一个 id →
+        /// AudioSys.PlaySound_2(id, **is3D=1**, parent=soundPositionList[posID]) @0x24f6ff4
+        /// → CreateSoundBox：base vol = SEVol（IsVoice 为假，@0x24f6438 get_SEVol），
+        /// SpatialFactor=1，**不设 SetCustomRollOff**（Logarithmic 默认衰减）。
+        /// 播放器：登记命中且 rig 里有对应 SE 节点 → 3D 一次性播（基数 1，Se 轨）；
+        /// 无 rig（无 CG 页 / 页里没有 SE_0(posID+1) 节点）→ 按真值静默记 miss。
         /// </summary>
         public void PlayCgEventSound(int posID, string evtName = null)
         {
@@ -311,11 +417,37 @@ namespace TkfmPlayer
                 EventSoundMiss++;   // 未登记 = 本该静音，不刷日志（语料里绝大多数事件都没登记）
                 return;
             }
+            Transform at = actors != null ? actors.ResolveCgSeTransform(posID) : null;
+            if (at == null)
+            {
+                // 真值：soundPositionList 无该槽位（页里没 SE_0(posID+1) 节点）→ OnEvent 直接 return
+                EventSoundMiss++;
+                return;
+            }
             int id = PickSoundByPos(posID);
             if (id < 1) { EventSoundMiss++; return; }
             EventSoundHit++;
-            LogFn($"[spine-event] {evtName} → posID={posID} → se{id}（区间 se{ps.idS}..se{ps.idE} 随机，一次性）");
-            PlaySfx($"se{id}", 0.8f);
+            LogFn($"[spine-event] {evtName} → posID={posID} → se{id} 3D（区间 se{ps.idS}..se{ps.idE} 随机，一次性，{at.name}）");
+            PlaySfx3D($"se{id}", at);
+        }
+
+        /// <summary>3D 一次性音效（真值 AudioSys.PlaySound_2(is3D=1, parentTrans) 的对应物）：
+        /// 基数 1（真值 PlayLoadedSound 默认 vol=1，音量链 = SEVol × master × FadeFactor，走 Se 轨）、
+        /// spatialBlend=1、min/max = SoundBox.Awake 真值 0.2/1.0、不设自定义 RollOff。</summary>
+        public void PlaySfx3D(string name, Transform at)
+        {
+            string rel = data.ResolveSfx(name);
+            if (rel == null) { LogFn($"[sfx3d] 缺少 {name}"); return; }
+            if (!Enabled || at == null) return;
+            int g = gen;
+            host.StartCoroutine(LoadClip(rel, clip =>
+            {
+                if (clip == null || g != gen) return;
+                var src = NewSource(1f, false, Track.Se, is3D: true, parent: at, rollOff: false);
+                src.clip = clip;
+                src.Play();
+                host.StartCoroutine(DestroyAfter(src, clip.length + 0.1f));
+            }));
         }
 
         public int EventSoundHit { get; private set; }
@@ -374,29 +506,105 @@ namespace TkfmPlayer
         // ------------------------------------------------- op30 / op31 循环轨
         /* 真值把"循环"做成一条 SoundBox（对象先建、clip 后到），stop 直接作用在对象上；
          * 我们的轨是"加载完才建 AudioSource"，必须靠 loopReq 请求号把在途加载作废，
-         * 否则 stop 落在加载窗口里会被丢掉、加载完成又把循环起来（B3 的次要成因）。 */
+         * 否则 stop 落在加载窗口里会被丢掉、加载完成又把循环起来（B3 的次要成因）。
+         * 【F5b】op31 仍是单轨 'se'（真值就是 mLoopSoundBoxList[layer] 单盒、恒 2D，
+         * 见 PlayLoopSound 注释）；op30 升级为逐角色槽 loopVoiceSlots（真值
+         * mLoopVoiceBoxDic Dictionary<int,SoundBox>），请求号同理逐槽一份。 */
 
-        /// <summary>op30 PlayLoopVoice3D(voiceID, actorIdx)：真值 @0x216bf14。
-        /// voiceID &gt;= 100001 → 起播 3D 循环人声；其余（含 0）→ **淡停**当前循环人声
-        /// （<c>SoundBox.FadeStop</c> @0x216c100），不是"播 se&lt;voiceID&gt;"。
+        /// <summary>op30 PlayLoopVoice3D(voiceID, actorIdx)：真值 @0x216bf14，**逐角色字典**
+        /// （mLoopVoiceBoxDic Dictionary&lt;int,SoundBox&gt;，多角色可并发循环）。
+        /// voiceID &gt;= 100001 → 在该角色槽上起播 3D 循环人声；其余（含 0）→ **淡停该角色**的
+        /// 循环人声（<c>SoundBox.FadeStop</c> @0x216c100，TryGetValue(actorPresent) 命中才停），
+        /// 不是"播 se&lt;voiceID&gt;"。
         ///
         /// 【F5 音量真值】轨 = **Ambient（环绕音效滑条）**，基数 1：
         /// 真值置 UseSpVol=true（@0x216c20c `strb w8(=1),[x22,#0x5f]`）、
         /// SpVol = GPlayerPrefs.get_AvgLoopVol（@0x216c210 `bl 0x285b040`；@0x216c214
         /// `str s0,[x22,#0x60]`，持久化键 "LoopVoiceVol"=环绕音效滑条×GConst.DIV_100(0.01)），
-        /// get_RealVol @0x24fa4a8 对 UseSpVol 盒子只取 SpVol——**不含角色声（Voice）分量**，
-        /// 最终 = AvgLoopVol × AudioSys.mMainVolume × FadeFactor。</summary>
-        public void PlayLoopVoice(int id)
+        /// get_RealVol @0x24fa4a8 对 UseSpVol 盒子只取 SpVol——**不受角色声滑条影响**，
+        /// 最终 = AvgLoopVol × AudioSys.mMainVolume × FadeFactor。
+        ///
+        /// 【F5b 3D 化/槽位真值】actorIdx 归一 @0x216bfc0（subs w8,w21,#0xa; csel w21,wzr,w8,lt）：
+        /// <c>&lt;10 → 0，&gt;=10 → -10</c>（与 Play3DVoice 的归一不同：这里 &lt;10 全并到 0 号）。
+        /// 挂点 = transVoiceAy[present].voiceTrans（Contains 越界回退 0 同 Play3DVoice）；
+        /// 新槽：GetIndependentSoundBox + SetCustomRollOff(mVoiceRollOff) + TargetFadeFactor=-10(LOCK)
+        /// （@0x216c218 fmov s0,#-10 → 新盒从满音量起）；复用：SetParentReset 换挂 + Loop(true)
+        /// + PlaySound_3(is3D=1)，不再重设 RollOff/SpVol（@0x216c11c..0x216c190）。
+        /// </summary>
+        public void PlayLoopVoice(int id, int actorIdx = 0)
         {
+            int idx = actorIdx < 10 ? 0 : actorIdx - 10;    // 真值归一 @0x216bfc0
             if (id < 100001)
             {
-                StopLoopInternal("voice");
-                LogFn($"[loop-voice] stop（id={id} < 100001，真值走 FadeStop）");
+                // 真值 @0x216c0b4..0x216c104：TryGetValue(idx) 命中才 FadeStop（0.2s 淡停，
+                // @0x24faeac DOTween → 0 + stop 回调）+ mCheckVoice=0；未命中无事发生
+                StopLoopVoiceSlot(idx, $"id={id} < 100001");
                 return;
             }
             var r = data.ResolveVoice($"se{id}");
             if (r == null) { LogFn($"[loop-voice] se{id} 无音频文件"); return; }
-            PlayLoopInternal("voice", r);
+            PlayLoopVoiceInternal(idx, r);
+        }
+
+        /// <summary>op30 的逐角色槽实现（真值 mLoopVoiceBoxDic + GetIndependentSoundBox 工厂）。</summary>
+        void PlayLoopVoiceInternal(int idx, string rel)
+        {
+            if (!loopVoiceSlots.TryGetValue(idx, out var slot))
+            {
+                slot = new LoopVoiceSlot();
+                loopVoiceSlots[idx] = slot;
+            }
+            slot.req++;                       // 顶掉同角色在途加载（真值复用同对象，我们是重建）
+            if (!Enabled)
+            {
+                LogFn($"[loop-voice] (headless 记账: {rel} actor={idx})");
+                return;
+            }
+            int g = gen;
+            int req = slot.req;
+            host.StartCoroutine(LoadClip(rel, clip =>
+            {
+                if (clip == null || g != gen || slot.req != req) return;
+                if (slot.src != null)         // 同角色槽只留一条音源
+                {
+                    slot.src.Stop();
+                    Forget(slot.src);
+                    UnityEngine.Object.Destroy(slot.src.gameObject);
+                    slot.src = null;
+                }
+                // 基数恒 1：真值 UseSpVol 分支只取 SpVol（=AvgLoopVol，已体现在 Ambient 轨）；
+                // 且 PlaySound @0x24f682c 每次 str 1.0 → FadeFactor 复位，无内建衰减系数。
+                var src = NewSource(1f, true, Track.Ambient, is3D: true,
+                    parent: actors != null ? actors.ResolveCgVoiceTransform(idx) : null, rollOff: true);
+                src.clip = clip;
+                slot.duck = 1f;               // 新盒 TargetFadeFactor=-10 LOCK（0x216c218）= 满音量起；
+                                              // 复用路径不重设（沿用槽上残留的 duck 值），真值同
+                SetFade(src, slot.duck);
+                src.Play();
+                slot.src = src;
+            }));
+        }
+
+        /// <summary>op30 停单角色循环人声（真值 FadeStop @0x216c100 的收口：我们的源是
+        /// "加载完才建"，先 bump req 作废在途加载再杀现存源）。无槽时也记一条 stop——
+        /// 探针 D14 用日志存在性检测 op30 是否过了 mIsCgMode 门。</summary>
+        void StopLoopVoiceSlot(int idx, string why)
+        {
+            if (!loopVoiceSlots.TryGetValue(idx, out var slot))
+            {
+                LogFn($"[loop-voice] stop actor={idx}（{why}，真值 FadeStop @0x216c100；无槽）");
+                return;
+            }
+            slot.req++;
+            if (slot.src != null)
+            {
+                slot.src.Stop();
+                Forget(slot.src);
+                UnityEngine.Object.Destroy(slot.src.gameObject);
+                slot.src = null;
+            }
+            loopVoiceSlots.Remove(idx);
+            LogFn($"[loop-voice] stop actor={idx}（{why}，真值 FadeStop @0x216c100）");
         }
 
         /// <summary>op31 PlayLoopSound(soundID, layer)：真值 @0x216c298。
@@ -410,7 +618,13 @@ namespace TkfmPlayer
         /// （soundID&lt;100000 → GFunction.IsVoice @0x267a524 为假），mVol 由
         /// Sound observable 实时喂 SEVol（SoundBox.OnSEVol @0x24fb2fc `str s0,[x0,#0x2c]`）。
         /// 即 op31 音量 = SEVol × master × FadeFactor——**不挂环绕音效轨**
-        /// （web main.js 的 0.7 基数 + ambient 轨都是自造，游戏无此系数）。</summary>
+        /// （web main.js 的 0.7 基数 + ambient 轨都是自造，游戏无此系数）。
+        ///
+        /// 【F5b 空间真值】op31 **不做 3D**：新盒 GetIndependentSoundBox(x21) 的 x21 是
+        /// AudioSys.mSoundBox（@0x216c418 `ldr x21,[x0,#0x40]`——AudioSys 的 2D 盒子根，
+        /// Awake 里挂在 AudioSys 自己 GO 下），且 PlaySound_3(box, id, **is3D=0**)
+        /// （@0x216c4ec `mov w3, wzr` → SpatialFactor=0）。也不 SetCustomRollOff。
+        /// 所以 op31 保持 2D 单轨不动。</summary>
         public void PlayLoopSound(int id)
         {
             if (id < 1)
@@ -424,8 +638,9 @@ namespace TkfmPlayer
             PlayLoopInternal("se", r);
         }
 
-        /// <summary>循环槽 → 分轨映射（F5 真值）："voice"(op30 循环人声) → Ambient(环绕音效)，
-        /// "se"(op31 循环音效) → Se(音效)。见 PlayLoopVoice/PlayLoopSound 的 RVA 注释。</summary>
+        /// <summary>循环槽 → 分轨映射（F5 真值）：op31 "se" → Se(音效)；op30 循环人声已改为
+        /// 逐角色槽（loopVoiceSlots，恒挂 Ambient），不再走字符串 key 的单轨。
+        /// 保留 "voice"→Ambient 映射供探针对账。</summary>
         public static Track LoopTrackOf(string key) => key == "voice" ? Track.Ambient : Track.Se;
 
         void PlayLoopInternal(string key, string rel)
@@ -440,12 +655,10 @@ namespace TkfmPlayer
                 if (CurrentReq(key) != req) return;
                 StopLoopInternal(key, bumpReq: false);   // 同一槽只留一条音源
                 // 基数恒 1：真值 SoundBox 基数只有 UseSpVol?SpVol:mVol 两档（get_RealVol
-                // @0x24fa4a8），op30 的"环绕音效"已体现在 Ambient 轨、op31 的"音效"已在 Se 轨；
+                // @0x24fa4a8），op31 的"音效"已在 Se 轨；
                 // 且 PlaySound @0x24f682c 每次 str 1.0 → FadeFactor(0x34) 复位，无内建衰减系数。
                 var src = NewSource(1f, true, LoopTrackOf(key));
                 src.clip = clip;
-                if (key == "voice") loopVoiceDuck = 1f;  // 新循环人声从满音量起（真值 PlaySound 会把 FadeFactor 复位 1）
-                ApplyDuck(key, src);
                 src.Play();
                 loopSources[key] = src;
             }));
@@ -466,22 +679,27 @@ namespace TkfmPlayer
             loopSources.Remove(key);
         }
 
-        /// <summary>
-        /// 真值 UI_Avg.FadeoutLoopVoice @0x216d8f0：起播句语音时把 op30 循环人声
-        /// <c>TargetFadeFactor = 0</c>（淡到静音）；句语音结束后由 <c>UI_Avg.Update</c> 复原 1。
-        /// 播放器没有逐角色槽（真值按 m3DVoiceNowActorIdx 只压当前角色），单轨上做同样的闪避。
-        /// </summary>
-        void ApplyDuck(string key, AudioSource src)
-        {
-            if (key == "voice") SetFade(src, loopVoiceDuck);
-        }
-
         public void StopAllLoops()
         {
             // 含"只有在途加载、还没建音源"的槽（只靠 loopReq 记得住），否则它会在 stop 之后落地又响起来
             var keys = new HashSet<string>(loopSources.Keys);
             foreach (var k in loopReq.Keys) keys.Add(k);
             foreach (var k in keys) StopLoopInternal(k);
+            // F5b：逐角色循环人声槽一并停（真值 DoStop @0x216f854 起遍历 mLoopVoiceBoxDic
+            // 逐盒停/回收）；静默清理（不刷 stop 日志，剧本边界不该吵）
+            foreach (var kv in new List<int>(loopVoiceSlots.Keys))
+            {
+                var slot = loopVoiceSlots[kv];
+                slot.req++;
+                if (slot.src != null)
+                {
+                    slot.src.Stop();
+                    Forget(slot.src);
+                    UnityEngine.Object.Destroy(slot.src.gameObject);
+                    slot.src = null;
+                }
+            }
+            loopVoiceSlots.Clear();
         }
 
         /// <summary>缓存 clip 条数（观测/探针用；headless/NoAudio 下恒为 0）。</summary>
@@ -500,7 +718,6 @@ namespace TkfmPlayer
             StopVoiceBox();
             // 真值 UI_Avg.DoStop 会 mSoundByPosDic.Clear()（0x216f744）——剧本边界不继承上一条的登记
             soundByPos.Clear();
-            loopVoiceDuck = 1f;
             foreach (var r in new List<LiveSource>(live))
             {
                 if (r.src == null) continue;
@@ -536,13 +753,35 @@ namespace TkfmPlayer
 
         // ------------------------------------------------- 基建
 
-        AudioSource NewSource(float vol, bool loop, Track track)
+        AudioSource NewSource(float vol, bool loop, Track track,
+                              bool is3D = false, Transform parent = null, bool rollOff = false)
         {
             var go = new GameObject("audio");
             var src = go.AddComponent<AudioSource>();
             src.playOnAwake = false;
             src.loop = loop;
             src.spatialBlend = 0f;
+            if (is3D)
+            {
+                /* F5b 3D 参数（真值 SoundBox.Awake @0x24fa53c / CreateSoundBox @0x24f648c /
+                 * SetCustomRollOff @0x24fadd8，详见类头注释）：
+                 * spatialBlend=1（is3D fcsel）、minDistance=0.2（rodata 0xbe1a38）、
+                 * maxDistance=1.0；rollOff=true 时 rolloffMode=Custom + SetCustomCurve
+                 * (CustomRolloff, mVoiceRollOff 曲线)——只有句语音与 op30 循环人声设
+                 * （真值 Play3DVoice @0x216d55c / PlayLoopVoice @0x216c1f4），事件音效不设。
+                 * 挂点用 SetParentReset（真值 GetIndependentSoundBox 内部与复用路径 @0x2593f54
+                 * 都是"换父+复位"一次挂上——Voice_01 节点在游戏里常挂 BoneFollower 跟嘴/头骨，
+                 * 我们不做逐帧跟随，靠父节点自身移动，与真值行为一致且最稳）。 */
+                src.spatialBlend = 1f;
+                src.minDistance = 0.2f;
+                src.maxDistance = 1f;
+                if (rollOff)
+                {
+                    src.rolloffMode = AudioRolloffMode.Custom;
+                    src.SetCustomCurve(AudioSourceCurveType.CustomRolloff, VoiceRollOffCurve);
+                }
+                if (parent != null) SetParentReset(src.transform, parent);
+            }
             var rec = new LiveSource { src = src, track = (int)track, baseVol = vol };
             live.Add(rec);
             Apply(rec);          // 初始音量 = base × 当前分轨增益
@@ -563,22 +802,43 @@ namespace TkfmPlayer
             double dtMs = lastTick > 0 ? Math.Max(0, now - lastTick) : 0;
             lastTick = now;
 
-            // op30 循环人声闪避：句语音在播 → 压到 0，语音播完 → 复原 1。
-            // 真值是 FadeoutLoopVoice @0x216d8f0（起播时置 TargetFadeFactor=0，只压当前角色槽）
-            // + UI_Avg.Update @0x2162910（!IsVoicePlaying 时对全部循环人声槽置 1）；
-            // SoundBox.UpdateTargetFadeVol @0x24fa860 每帧 mFadeFactor ± GData.mTimeDeltaTime
-            // （@GData+0xe78 → 每秒 1.0 的线性逼近），到位后 mTargetFadeFactor=-10 锁存。
-            // 这里用同一速率（1.0/秒）线性逼近同一效果。
-            if (loopSources.TryGetValue("voice", out var lv) && lv != null)
+            // 【F5b】op30 循环人声闪避 —— 逐角色（真值语义）：
+            //   FadeoutLoopVoice @0x216d8f0（Play3DVoice/PlayVoice 尾随调用）：把
+            //   mLoopVoiceBoxDic[m3DVoiceNowActorIdx] 置 TargetFadeFactor=0（只压当前角色，
+            //   且只压 mIsPlaying!=0 的盒子）；mCheckVoice = GData.mGameSec（0x438 置哨兵）。
+            //   UI_Avg.Update @0x21627e8 起：句语音还在播 → 重复压当前角色盒；!IsVoicePlaying
+            //   → 对字典里**全部**盒子置 TargetFadeFactor=1（复原），mCheckVoice=0。
+            //   SoundBox.UpdateTargetFadeVol @0x24fa860 每帧 mFadeFactor ± GData.mTimeDeltaTime
+            //   （≈1.0/秒线性逼近），到位后 mTargetFadeFactor=-10 锁存。
+            // 这里用同一速率（1.0/秒）线性逼近：talking 时只压 voice3DNowActor 槽，句尾全部复原。
+            // headless（无音源）也推进槽上的 duck 记账，探针可断言该状态机。
+            bool talking = !SpeedMode
+                        && ((voiceSource != null && voiceSource.isPlaying)
+                            || (voice3DSource != null && voice3DSource.isPlaying)
+                            || now < voiceActiveUntil);
+            foreach (var kv in loopVoiceSlots)
             {
-                bool talking = (voiceSource != null && voiceSource.isPlaying)
-                            || (voice3DSource != null && voice3DSource.isPlaying);
-                float target = talking ? 0f : 1f;
-                if (Mathf.Abs(loopVoiceDuck - target) > 0.0001f)
+                var slot = kv.Value;
+                float target = talking && kv.Key == voice3DNowActor ? 0f : 1f;
+                if (Mathf.Abs(slot.duck - target) > 0.0001f)
                 {
-                    loopVoiceDuck = Mathf.MoveTowards(loopVoiceDuck, target, (float)(dtMs / 1000.0));
-                    SetFade(lv, loopVoiceDuck);
+                    slot.duck = Mathf.MoveTowards(slot.duck, target, (float)(dtMs / 1000.0));
+                    if (slot.src != null) SetFade(slot.src, slot.duck);
                 }
+            }
+
+            // 【F5b】listener 跟随（真值 AudioSys.UpdatePos @0x24f77bc：CG 模式下每帧
+            // mTransRoot.position = CG 相机 position，只写 position 不写旋转）。
+            // 挂点未反汇编到组件（Awake 只调 AudioListener.volume 静态属性），按行为等价：
+            // 场景里的 AudioListener 平移到 ListenerFollow 的位置。headless 不查（无 listener）。
+            if (Enabled && ListenerFollow != null)
+            {
+                if (listenerT == null)
+                {
+                    var l = UnityEngine.Object.FindObjectOfType<AudioListener>();
+                    listenerT = l != null ? l.transform : null;
+                }
+                if (listenerT != null) listenerT.position = ListenerFollow.position;
             }
 
             if (bgmSource != null && bgmId == 0 && bgmFadeT0 > 0)
@@ -595,6 +855,21 @@ namespace TkfmPlayer
                 }
             }
         }
+
+        /// <summary>逐角色循环槽观测（探针用）：槽号集合。</summary>
+        public int[] LoopVoiceActors { get { var a = new int[loopVoiceSlots.Keys.Count]; loopVoiceSlots.Keys.CopyTo(a, 0); return a; } }
+
+        /// <summary>逐角色循环槽观测（探针用）：该角色槽的闪避增益（0..1；无槽返回 -1）。</summary>
+        public float LoopVoiceDuckOf(int actorIdx) => loopVoiceSlots.TryGetValue(actorIdx, out var s) ? s.duck : -1f;
+
+        /// <summary>逐角色循环槽观测（探针用）：该角色槽是否有音源在播。</summary>
+        public bool LoopVoicePlaying(int actorIdx) => loopVoiceSlots.TryGetValue(actorIdx, out var s) && s.src != null;
+
+        /// <summary>最近一次 Play3DVoice 落位的角色（真值 m3DVoiceNowActorIdx，探针用）。</summary>
+        public int Voice3DNowActor => voice3DNowActor;
+
+        /// <summary>listener 跟随缓存（探针用；找不到场景 AudioListener 时为 null）。</summary>
+        public Transform CachedListener => listenerT;
 
         public (int id, string file, bool playing, float vol) BgmState()
             => (bgmId, bgmSource != null && bgmSource.clip != null ? bgmSource.clip.name : "",

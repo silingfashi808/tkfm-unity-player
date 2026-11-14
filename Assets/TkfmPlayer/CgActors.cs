@@ -317,6 +317,122 @@ namespace TkfmPlayer
             return int.TryParse(name.Substring(j, i - j), out int v) ? v : -1;
         }
 
+        /* ================================================================
+         * F5b（2026-11-14）3D 空间化音频：当前 CG 页的语音/音效挂点查询。
+         *
+         * 真值（disasm_spatial/）：
+         *   GSpineCGObj.transVoiceAy(0x70) = TCG3DVoice[]{ voiceObj(0x0), voiceTrans(0x8) }，
+         *     长度 = max(actorNum,1)，actorNum = mAvgData.actorAy.Length（CreateCgItem @0x21705f8
+         *     读 [mAvgData.field_0x20+0x18] 的数组长度传给 CreateSpineCG）。
+         *     GSpineMgr.CreateSpineCG @0x2866b30 起：i=1..len 找 soundpos/Voice_{i:D2} 子节点；
+         *     找到 → {voiceObj=节点GO, voiceTrans=节点transform}；找不到 → 回退
+         *     {voiceObj=cgObj.gObj, voiceTrans=cgObj.transCG}（CG 根，@0x286664b4/0x286664e4
+         *     的字段地址存 sp+0x10/sp+8，缺失时 0x2866c00/0x2866c34 解引用取出）。
+         *   GSpineCGObj.soundPositionList(0x78) = List<Transform>：CreateSpineCG @0x2866a04 起
+         *     i=1..10 找 soundpos/SE_{i:D2}，**只收找到的**（cg00011 实测有 SE_01/SE_02）。
+         *   消费端：
+         *     Play3DVoice @0x216d3a0 / PlayLoopVoice @0x216bf14 → transVoiceAy[present].voiceTrans
+         *       （present = 归一 idx，越界回退 0，见各调用点注释）
+         *     GSpineCGObj.OnEvent @0x2865150：posID = GetIdFromName("SE_0N")-1，
+         *       CheckIdxInAyRange(soundPositionList,posID) 越界 → 直接 return（不发声）；
+         *       命中 → onEventFunc(posID, soundPositionList[posID]) → UI_Avg.OnCgEvent
+         *       @0x2170674 → AudioSys.PlaySound_2(id, is3D=1, parent=该 Transform)。
+         *
+         * 播放器对应物：CG prefab 由 CgPage 实例化（Root GameObject），本类不持有 CG 页，
+         * 按名字在当前页 Root 下找 soundpos → Voice_XX/SE_XX（FindDeep 与游戏的
+         * FindChildGameObjectByName 同为"按名找后代"）。Probe 可用 NowCgRoot 覆盖页根。 */
+        sealed class CgVoiceRig
+        {
+            public Transform[] voiceAy;          // transVoiceAy 等价（含 transCG 回退，长度>=1）
+            public List<Transform> seAy = new List<Transform>();   // soundPositionList 等价
+        }
+
+        Transform nowCgRootForProbe;             // 探针覆盖值
+        bool nowCgRootOverridden;                // 探针置过 true 后连 null 都尊重（强制"无 CG 页"）
+        readonly Dictionary<Transform, CgVoiceRig> voiceRigCache = new Dictionary<Transform, CgVoiceRig>();
+
+        /// <summary>当前 CG 页根（transCG 等价）。生产 = stage.Page.Root；探针可覆盖
+        /// （置 null = 强制按"无 CG 页"处理，供退回 2D 的断言用）。</summary>
+        public Transform NowCgRoot
+        {
+            get => nowCgRootOverridden ? nowCgRootForProbe : stage?.Page?.Root?.transform;
+            set { nowCgRootForProbe = value; nowCgRootOverridden = true; }
+        }
+
+        /// <summary>
+        /// 真值 actorNum = 当前剧本 avgdata actors 数（CgRunner ctor 接线：GetScriptExtra(scriptId)）。
+        /// transVoiceAy 长度 = max(actorNum, 1)（CreateSpineCG @0x2866aec csinc）。
+        /// </summary>
+        public Func<int> NowCgActorCountProvider;
+        public int NowCgActorCountFallback = 1;
+
+        CgVoiceRig VoiceRig()
+        {
+            var root = NowCgRoot;
+            if (root == null) return null;
+            if (voiceRigCache.TryGetValue(root, out var rig) && rig != null)
+            {
+                // 页根还活着就复用；销毁后（Unity 假 null）按 key 重建
+                if (rig.voiceAy != null && rig.voiceAy.Length > 0 && rig.voiceAy[0] != null) return rig;
+                voiceRigCache.Remove(root);
+            }
+            int n = NowCgActorCountProvider != null ? NowCgActorCountProvider() : NowCgActorCountFallback;
+            if (n < 1) n = 1;
+            rig = new CgVoiceRig { voiceAy = new Transform[n] };
+            var soundpos = FindDeep(root, "soundpos");
+            for (int i = 1; i <= n; i++)
+            {
+                // 真值：缺 Voice_XX 节点 → voiceTrans 回退 CG 根（transCG），永不空
+                var node = soundpos != null ? FindDeep(soundpos, $"Voice_{i:00}") : null;
+                rig.voiceAy[i - 1] = node != null ? node : root;
+            }
+            for (int i = 1; i <= 10; i++)          // 真值 0x2866ad8 cmp w20,#0xb：i=1..10
+            {
+                var node = soundpos != null ? FindDeep(soundpos, $"SE_{i:00}") : null;
+                if (node != null) rig.seAy.Add(node);
+            }
+            voiceRigCache[root] = rig;
+            return rig;
+        }
+
+        /// <summary>
+        /// Play3DVoice @0x216d44c 的归一：actorIdx&gt;=10 → -10，&lt;10 保持；
+        /// 随后 @0x216d4a0 CheckIdxInAyRange(transVoiceAy, idx)：越界 → actorPresent=0（回退 0 号）。
+        /// 真值 len==0 时会走到 0x1fc67c8 抛异常崩游戏——我们 rig 恒有 ≥1 项（transCG 回退），
+        /// 与"游戏内 CG 已创建则永不崩"的行为一致。
+        /// </summary>
+        public int ResolveCgVoicePresent(int actorIdx)
+        {
+            int idx = actorIdx >= 10 ? actorIdx - 10 : actorIdx;
+            var rig = VoiceRig();
+            if (rig == null || rig.voiceAy == null || rig.voiceAy.Length == 0) return 0;
+            if (idx < 0 || idx >= rig.voiceAy.Length) idx = 0;
+            return idx;
+        }
+
+        /// <summary>
+        /// 归一后的 presentIdx（或 PlayLoopVoice 的槽号）→ 语音挂点 Transform。
+        /// 找不到（无 CG 页 / rig 空）→ null，调用方退回 2D。
+        /// </summary>
+        public Transform ResolveCgVoiceTransform(int presentIdx)
+        {
+            var rig = VoiceRig();
+            if (rig == null || rig.voiceAy == null || rig.voiceAy.Length == 0) return null;
+            if (presentIdx < 0 || presentIdx >= rig.voiceAy.Length) presentIdx = 0;
+            return rig.voiceAy[presentIdx];
+        }
+
+        /// <summary>
+        /// CG 事件音效挂点（soundPositionList[posID]）。越界（含无 CG 页 / 没有任何 SE 节点）→ null，
+        /// 调用方按真值静默（GSpineCGObj.OnEvent @0x28651f8 越界直接 return）。
+        /// </summary>
+        public Transform ResolveCgSeTransform(int posID)
+        {
+            var rig = VoiceRig();
+            if (rig == null || posID < 0 || posID >= rig.seAy.Count) return null;
+            return rig.seAy[posID];
+        }
+
         // CheckIdxInAyRange 等价：op 的 actorIdx 都要 -10（docs §5.8）
         CgActor InRange(int actorIdx)
         {

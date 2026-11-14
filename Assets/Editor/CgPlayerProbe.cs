@@ -619,8 +619,8 @@ public static class CgPlayerProbe
             var vol = 0.8f;   // 模拟一条 OneShot 基数（不影响真值断言，只看乘积结构）
             var miNew = typeof(CgAudioSys).GetMethod("NewSource",
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-            var amb = (AudioSource)miNew.Invoke(a5, new object[] { vol, true, CgAudioSys.Track.Ambient });
-            var se = (AudioSource)miNew.Invoke(a5, new object[] { vol, true, CgAudioSys.Track.Se });
+            var amb = (AudioSource)miNew.Invoke(a5, new object[] { vol, true, CgAudioSys.Track.Ambient, false, null, false });
+            var se = (AudioSource)miNew.Invoke(a5, new object[] { vol, true, CgAudioSys.Track.Se, false, null, false });
 
             Check("F5 循环轨映射：op30(voice)→Ambient(环绕音效)、op31(se)→Se(音效)",
                 CgAudioSys.LoopTrackOf("voice") == CgAudioSys.Track.Ambient
@@ -659,33 +659,37 @@ public static class CgPlayerProbe
                 $"amb={amb.volume:F4} se={se.volume:F4}");
             a5.SetMuted(false);
 
-            // 闪避：loopVoiceDuck 是独立乘数（FadeoutLoopVoice 的 FadeFactor 因子），
-            // 与轨增益共存；恢复速率 = 1.0/秒（UpdateTargetFadeVol ± mTimeDeltaTime）。
-            var fDuck = typeof(CgAudioSys).GetField("loopVoiceDuck",
-                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-            var fLoops = typeof(CgAudioSys).GetField("loopSources",
+            // 闪避（F5b 起逐角色槽 loopVoiceSlots，真值 mLoopVoiceBoxDic Dictionary<int,SoundBox>）：
+            // 闪避增益是独立乘数（FadeoutLoopVoice 的 FadeFactor 因子），与轨增益共存；
+            // 恢复速率 = 1.0/秒（UpdateTargetFadeVol ± mTimeDeltaTime）。反射注入 0 号槽
+            //（挂真实 AudioSource，LoopVoiceSlot 是私有嵌套类只能反射构造），
+            // 体积断言 fade × master × 环绕音效 的乘积结构。
+            var fSlots = typeof(CgAudioSys).GetField("loopVoiceSlots",
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
             var fVoice = typeof(CgAudioSys).GetField("voiceSource",
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-            var loops = (Dictionary<string, AudioSource>)fLoops.GetValue(a5);
-            loops["voice"] = amb;                     // 注入"voice"槽（Tick 的闪避目标）
+            var slots = (System.Collections.IDictionary)fSlots.GetValue(a5);   // Dictionary<int, LoopVoiceSlot>
+            var slotType = fSlots.FieldType.GetGenericArguments()[1];           // 私有嵌套 LoopVoiceSlot
             fVoice.SetValue(a5, null);                // 无句语音 → 复原方向（真值 IsVoicePlaying=false）
             a5.SetVolume((int)CgAudioSys.Track.Master, 1f);
             a5.SetVolume((int)CgAudioSys.Track.Se, 1f);
-            fDuck.SetValue(a5, 0.25f);                // 闪避中（真值 FadeFactor ∈ [0,1]）
+            var slot0 = System.Activator.CreateInstance(slotType);
+            slotType.GetField("src").SetValue(slot0, amb);
+            slotType.GetField("duck").SetValue(slot0, 0.25f);   // 闪避中（真值 FadeFactor ∈ [0,1]）
+            slots[0] = slot0;
             a5.Tick(1000);
             Check("F5 闪避与轨增益共存（fade × master × 环绕音效）",
                 MathF.Abs(amb.volume - vol * 0.25f * 0.3f) < 1e-4f, $"amb={amb.volume:F4}");
             a5.Tick(1500);                            // +0.5s @ 1.0/s → duck=0.75
             Check("F5 闪避恢复速率 1.0/秒（真值 mTimeDeltaTime 步进）",
-                MathF.Abs((float)fDuck.GetValue(a5) - 0.75f) < 1e-3f,
-                $"duck={(float)fDuck.GetValue(a5):F4}");
+                MathF.Abs((float)slotType.GetField("duck").GetValue(slot0) - 0.75f) < 1e-3f,
+                $"duck={(float)slotType.GetField("duck").GetValue(slot0):F4}");
             a5.Tick(3000);                            // +1.5s → 已到 1 并锁存
             Check("F5 闪避复原到 1（TargetFadeFactor=-10 锁存语义）",
-                MathF.Abs((float)fDuck.GetValue(a5) - 1f) < 1e-3f
+                MathF.Abs((float)slotType.GetField("duck").GetValue(slot0) - 1f) < 1e-3f
                 && MathF.Abs(amb.volume - vol * 1f * 0.3f) < 1e-4f,
-                $"duck={(float)fDuck.GetValue(a5):F4} amb={amb.volume:F4}");
-            loops.Remove("voice");
+                $"duck={(float)slotType.GetField("duck").GetValue(slot0):F4} amb={amb.volume:F4}");
+            slots.Remove(0);
         }
 
         // ---------------- op51–55/62 粒子（docs §5.7，Unity 复刻的 per-op 断言）
@@ -1114,11 +1118,23 @@ public static class CgPlayerProbe
                   $"hit={a29.EventSoundHit} live={a29.LiveCount}");
 
             // 事件名取号：真值 StringUtil.GetIdFromName(name, 1) 取**最后一段** '_' 后 TryParse
-            a29.SetSoundByPos(1, 1957, 1960);
-            a29.PlayCgEventSound(1, "Sound/VirginaJJ_Wet/SE_02");
-            Check("B3 登记后事件命中 → 走一次性 PlaySfx（不建循环轨、不留常驻音源）",
-                  a29.EventSoundHit == hitBefore + 1 && a29.LiveCount == 0,
-                  $"hit={a29.EventSoundHit} live={a29.LiveCount}");
+            /* 【F5b】真值事件命中还要求 GSpineCGObj.soundPositionList[posID] 存在
+             * （GSpineCGObj.OnEvent @0x28651f8 越界直接 return，根本不进 OnCgEvent）。
+             * 给 a29 一个最小 rig（soundpos/SE_01+SE_02 的合成层级）让 posID=1 可命中。 */
+            {
+                var b3Root = new GameObject("probeB3Cg");
+                var b3Sp = new GameObject("soundpos"); b3Sp.transform.SetParent(b3Root.transform, false);
+                var b3Se1 = new GameObject("SE_01"); b3Se1.transform.SetParent(b3Sp.transform, false);
+                var b3Se2 = new GameObject("SE_02"); b3Se2.transform.SetParent(b3Sp.transform, false);
+                a29.actors = new CgActors(s2.Stage, s2.Stage.UiRoot) { LogFn = _ => { } };
+                a29.actors.NowCgRoot = b3Root.transform;
+                a29.SetSoundByPos(1, 1957, 1960);
+                a29.PlayCgEventSound(1, "Sound/VirginaJJ_Wet/SE_02");
+                Check("B3 登记后事件命中 → 走一次性 PlaySfx（不建循环轨、不留常驻音源）",
+                      a29.EventSoundHit == hitBefore + 1 && a29.LiveCount == 0,
+                      $"hit={a29.EventSoundHit} live={a29.LiveCount}");
+                a29.actors = null;     // 摘掉 rig，后续 F5b 块用独立的音频系统
+            }
 
             /* 【端到端 args→登记键】真值 op29 块 @0x216392c 有 `sub w1,w8,#1`：
              * 剧本 args[0] 是 1 基槽位号，posID 必须减 1 才与事件侧 GetIdFromName(...)-1 对齐。
@@ -1165,6 +1181,135 @@ public static class CgPlayerProbe
             int cleared2 = cAudio.ClearAudioCache("probe-2");
             Check("D33 重复批量清幂等", cleared2 == 0 && cAudio.Generation == g0 + 2,
                   $"cleared2={cleared2} gen={cAudio.Generation}");
+        }
+
+        // ---------------- F5b（2026-11-14）3D 空间化音频 = 游戏反汇编真值
+        // 产物 work/out/disasm_spatial/（disasm_spatial.py）+ 曲线提取 dump_cg_voicepos.py：
+        //   SoundBox.Awake @0x24fa53c：minDistance=0.2（rodata 0xbe1a38）、maxDistance=1.0；
+        //   AudioSys.CreateSoundBox @0x24f648c：is3D fcsel → SpatialFactor 1/0 → spatialBlend；
+        //   SoundBox.SetCustomRollOff @0x24fadd8：rolloffMode=Custom + SetCustomCurve(CustomRolloff)；
+        //   Play3DVoice @0x216d3a0 / PlayLoopVoice @0x216bf14：挂 transVoiceAy[present].voiceTrans
+        //     （Voice_XX 节点，缺节点回退 CG 根）+ SetCustomRollOff(mVoiceRollOff)；
+        //   GSpineCGObj.OnEvent @0x2865150 → OnCgEvent @0x2170674 → PlaySound_2(is3D=1,
+        //     soundPositionList[posID])：事件音效 3D、不设 RollOff、基数 1（SEVol 走 Se 轨）；
+        //   op31 PlayLoopSound @0x216c418/0x216c4ec：GetIndependentSoundBox(AudioSys.mSoundBox)
+        //     + PlaySound_3(is3D=0) → 恒 2D；闪避 FadeoutLoopVoice @0x216d8f0 只压
+        //     m3DVoiceNowActorIdx 槽、UI_Avg.Update @0x21627e8 句尾复原全部（1.0/秒）。
+        {
+            var a3 = new CgAudioSys(s.Data, null) { Enabled = false, LogFn = _ => { } };
+            var mi = typeof(CgAudioSys).GetMethod("NewSource",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            var parent3d = new GameObject("probeVoiceParent").transform;
+
+            // 1) 3D 参数与挂点（NewSource is3D 分支）
+            var src3d = (AudioSource)mi.Invoke(a3, new object[] { 1f, false, CgAudioSys.Track.Voice, true, parent3d, true });
+            Check("F5b spatialBlend=1（CreateSoundBox @0x24f649c fcsel → set_SpatialFactor）",
+                  Mathf.Abs(src3d.spatialBlend - 1f) < 1e-5f, $"blend={src3d.spatialBlend}");
+            Check("F5b minDistance=0.2（SoundBox.Awake @0x24fa5e8，rodata 0xbe1a38）",
+                  Mathf.Abs(src3d.minDistance - 0.2f) < 1e-5f, $"min={src3d.minDistance}");
+            Check("F5b maxDistance=1.0（SoundBox.Awake @0x24fa5fc）",
+                  Mathf.Abs(src3d.maxDistance - 1f) < 1e-5f, $"max={src3d.maxDistance}");
+            Check("F5b rolloffMode=Custom（SetCustomRollOff @0x24fadf4 mov w1,#2）",
+                  src3d.rolloffMode == AudioRolloffMode.Custom, $"mode={src3d.rolloffMode}");
+            var curve = src3d.GetCustomCurve(AudioSourceCurveType.CustomRolloff);
+            Check("F5b CustomRolloff 曲线 = Voice_01 Com_HotTweenCurve.mTweenEaseCurveAy[0] 真值",
+                  curve != null && curve.length == 3
+                  && Mathf.Abs(curve[0].time - 0f) < 1e-5f && Mathf.Abs(curve[0].value - 1f) < 1e-5f
+                  && Mathf.Abs(curve[1].time - 0.25f) < 1e-5f && Mathf.Abs(curve[1].value - 1f) < 1e-5f
+                  && Mathf.Abs(curve[1].outTangent - (-1.81940758228302f)) < 1e-4f
+                  && Mathf.Abs(curve[2].time - 1f) < 1e-5f && Mathf.Abs(curve[2].value - 0.5f) < 1e-5f,
+                  $"keys={curve?.length} v=({curve?[0].value},{curve?[1].value},{curve?[2].value}) out1={curve?[1].outTangent}");
+            Check("F5b 盒子 SetParentReset 挂 voiceTrans（@0x2593f54：换父+局部归零）",
+                  src3d.transform.parent == parent3d && src3d.transform.localPosition == Vector3.zero
+                  && src3d.transform.localRotation == Quaternion.identity
+                  && src3d.transform.localScale == Vector3.one,
+                  $"parent={src3d.transform.parent?.name} pos={src3d.transform.localPosition}");
+            var src2d = (AudioSource)mi.Invoke(a3, new object[] { 1f, false, CgAudioSys.Track.Se, false, null, false });
+            Check("F5b 2D 源不碰空间参数（op31/普通音效路径）",
+                  Mathf.Abs(src2d.spatialBlend - 0f) < 1e-5f && src2d.rolloffMode != AudioRolloffMode.Custom,
+                  $"blend={src2d.spatialBlend} mode={src2d.rolloffMode}");
+
+            // 2) CgActors rig：Voice_XX 查找 + 缺节点回退 CG 根 + 归一/回退 0
+            var rigRoot = new GameObject("probeF5bCg");
+            var rigSp = new GameObject("soundpos"); rigSp.transform.SetParent(rigRoot.transform, false);
+            var rigV1 = new GameObject("Voice_01"); rigV1.transform.SetParent(rigSp.transform, false);
+            var rigV2 = new GameObject("Voice_02"); rigV2.transform.SetParent(rigSp.transform, false);
+            var rigSe1 = new GameObject("SE_01"); rigSe1.transform.SetParent(rigSp.transform, false);
+            var rigSe2 = new GameObject("SE_02"); rigSe2.transform.SetParent(rigSp.transform, false);
+            var fa = new CgActors(s2.Stage, s2.Stage.UiRoot) { LogFn = _ => { } };
+            fa.NowCgRoot = rigRoot.transform;             // 探针覆盖（生产走 stage.Page.Root）
+            fa.NowCgActorCountFallback = 4;               // 真值 actorNum（4 > 现有 2 个 Voice 节点：
+                                                          //   槽 0..3，Voice_03/04 缺节点 → 回退 CG 根）
+            Check("F5b Voice_01/02 命中、Voice_03 缺节点回退 CG 根（CreateSpineCG @0x2866bf4）",
+                  fa.ResolveCgVoiceTransform(0) == rigV1.transform
+                  && fa.ResolveCgVoiceTransform(1) == rigV2.transform
+                  && fa.ResolveCgVoiceTransform(2) == rigRoot.transform,
+                  $"v0={fa.ResolveCgVoiceTransform(0)?.name} v1={fa.ResolveCgVoiceTransform(1)?.name} v2={fa.ResolveCgVoiceTransform(2)?.name}");
+            Check("F5b Play3DVoice 归一 @0x216d44c（>=10→-10、<10 保持）",
+                  fa.ResolveCgVoicePresent(11) == 1 && fa.ResolveCgVoicePresent(10) == 0
+                  && fa.ResolveCgVoicePresent(3) == 3,
+                  $"11→{fa.ResolveCgVoicePresent(11)} 10→{fa.ResolveCgVoicePresent(10)} 3→{fa.ResolveCgVoicePresent(3)}");
+            Check("F5b Play3DVoice 越界回退 0 号（@0x216d4a0 CheckIdxInAyRange：15-10=5 越界→0）",
+                  fa.ResolveCgVoicePresent(15) == 0, $"15→{fa.ResolveCgVoicePresent(15)}");
+            Check("F5b 无 CG rig → null（调用方退回 2D）",
+                  new CgActors(s2.Stage, s2.Stage.UiRoot) { LogFn = _ => { }, NowCgRoot = null }.ResolveCgVoiceTransform(0) == null,
+                  "no-page → null");
+
+            // 3) op30 逐角色槽（headless 记账路径）+ 闪避状态机
+            a3.PlayLoopVoice(100166, 0);      // <10 → 0 号槽（se100166 = voice/se100166_jp.mp3 已导出）
+            a3.PlayLoopVoice(100166, 11);     // 11-10=1 → 1 号槽
+            a3.PlayLoopVoice(100166, 3);      // op30 归一 @0x216bfc0：<10 → 0（并入 0 号槽）
+            var actors3 = new HashSet<int>(a3.LoopVoiceActors);
+            Check("F5b op30 逐角色字典（mLoopVoiceBoxDic）：<10→0、>=10→-10",
+                  actors3.SetEquals(new[] { 0, 1 }), $"slots=[{string.Join(",", a3.LoopVoiceActors.OrderBy(x => x))}]");
+            a3.PlayLoopVoice(0, 11);          // id<100001 → 只停 1 号槽（op30 归一 <10→0：
+                                              //   要寻址 1 号槽必须传 >=10，11-10=1；TryGetValue 命中才 FadeStop）
+            actors3 = new HashSet<int>(a3.LoopVoiceActors);
+            Check("F5b op30 id<100001 只停当前角色槽", actors3.SetEquals(new[] { 0 }),
+                  $"slots=[{string.Join(",", a3.LoopVoiceActors.OrderBy(x => x))}]");
+            a3.Tick(1000);                    // 起"句语音窗"（se1953 = 26.958s，窗口够长）
+            float dur3 = a3.PlayVoice3D("se1953", 11);   // headless 记账：voice3DNowActor=0（无 rig→回退 0）
+            Check("F5b headless PlayVoice3D 返回时长且记 m3DVoiceNowActorIdx",
+                  dur3 > 20f && a3.Voice3DNowActor == 0, $"dur={dur3:F2} actor={a3.Voice3DNowActor}");
+            a3.Tick(1500);                    // 窗内 0.5s：0 号槽 duck → 0.5，1 号槽（已停不存在）
+            Check("F5b 闪避只压当前角色（FadeoutLoopVoice @0x216d8f0）",
+                  Mathf.Abs(a3.LoopVoiceDuckOf(0) - 0.5f) < 0.06f,
+                  $"duck0={a3.LoopVoiceDuckOf(0):F3}");
+            a3.PlayLoopVoice(100166, 11);     // 句语音播放中给 1 号起新循环（op30 归一 <10→0，须传 11）：
+                                              // 真值新盒 TargetFadeFactor=-10 满音量起
+            a3.Tick(2000);
+            Check("F5b 说话中新建他角色槽满音量（真值 LOCK @0x216c218）",
+                  a3.LoopVoiceDuckOf(1) == 1f, $"duck1={a3.LoopVoiceDuckOf(1):F3}");
+            a3.StopVoiceBox();                // 句尾
+            a3.Tick(3100);
+            Check("F5b 句尾复原全部（UI_Avg.Update @0x21628f0 逐盒置 1）",
+                  Mathf.Abs(a3.LoopVoiceDuckOf(0) - 1f) < 1e-4f && Mathf.Abs(a3.LoopVoiceDuckOf(1) - 1f) < 1e-4f,
+                  $"duck0={a3.LoopVoiceDuckOf(0):F3} duck1={a3.LoopVoiceDuckOf(1):F3}");
+            a3.StopEverything();
+            Check("F5b StopEverything 清全部逐角色槽（DoStop 遍历 mLoopVoiceBoxDic）",
+                  a3.LoopVoiceActors.Length == 0,
+                  $"slots={a3.LoopVoiceActors.Length}");
+
+            // 4) CG 事件音效走 rig：命中 3D、越界静默（真值 OnEvent @0x28651f8 先查 soundPositionList）
+            a3.actors = fa;
+            a3.SetSoundByPos(0, 1957, 1960);
+            int missBefore = a3.EventSoundMiss;
+            a3.PlayCgEventSound(0, "SE_01");          // posID 0 → SE_01 命中
+            a3.PlayCgEventSound(5, "SE_06");          // soundPositionList 只有 2 项 → 越界静默
+            Check("F5b 事件音效 rig 命中 + 越界静默（不发声、不留常驻源）",
+                  a3.EventSoundMiss == missBefore + 1 && a3.EventSoundHit > 0 && a3.LiveCount == 0,
+                  $"miss={a3.EventSoundMiss} hit={a3.EventSoundHit} live={a3.LiveCount}");
+            a3.actors = null;
+
+            // 5) listener 跟随（AudioSys.UpdatePos @0x24f77bc：只平移 position 不写旋转）
+            var followT = new GameObject("probeFfCam").transform;
+            followT.position = new Vector3(3f, 4f, 5f);
+            a3.ListenerFollow = followT;
+            a3.Tick(4000);
+            var lis = a3.CachedListener;
+            Check("F5b listener 跟随 CG 相机位置（探针场景无 AudioListener 时记 no-op）",
+                  lis == null || (lis.position - followT.position).magnitude < 1e-4f,
+                  $"lis={lis?.position.ToString() ?? "null"}");
         }
 
         // ---------------- 背景节点接回相机世界（savg10301 / cg10301 黑块回归，2026-11-08 二次修）

@@ -92,7 +92,8 @@ public static class CgSettingsSmoke
             if (newSource != null)
             {
                 fake = (AudioSource)newSource.Invoke(audio,
-                    new object[] { 0.8f, false, CgAudioSys.Track.Se });
+                    // F5b 起签名 6 参（is3D/parent/rollOff），反射不吃默认参数必须给全
+                    new object[] { 0.8f, false, CgAudioSys.Track.Se, false, null, false });
                 Check("live-source-initial", fake != null && Mathf.Abs(fake.volume - 0.8f) < 1e-4f,
                       fake != null ? fake.volume : -1f);
             }

@@ -146,6 +146,16 @@ namespace TkfmPlayer
             particles = new CgParticles(stage, data.ParticleBundleFiles()) { LogFn = s => LogFn(s) };
             actors = new CgActors(stage, stage.UiRoot) { LogFn = s => LogFn(s) };
             fx.actors = actors;                 // op12 mode20 写 mActorParentTrans（docs §5.3）
+            // F5b 3D 空间化音频接线：语音挂点来源 + 当前剧本 actorAy 长度（真值 transVoiceAy
+            // 的 actorNum = mAvgData.actorAy.Length，CreateCgItem @0x21705f8）+ listener 跟随
+            // CG 相机（真值 UI_Avg.Update 每帧 AudioSys.UpdatePos(mCgCameraTrans.position)）。
+            audio.actors = actors;
+            audio.ListenerFollow = stage.cgCamera != null ? stage.cgCamera.transform : null;
+            actors.NowCgActorCountProvider = () =>
+            {
+                var ay = data.GetScriptExtra(scriptId)?.actors;
+                return ay?.Length ?? 0;
+            };
             fx.ClearTalkText = ClearTalkText;
             // 对白 UI 延后到第一次使用时建：Headless 是构造后由调用方（Bootstrap / 无头会话）
             // 用对象初始化器置的，构造期读到的一律是 false，会把原版贴图/画布也建进批跑。
@@ -1061,9 +1071,10 @@ namespace TkfmPlayer
                     case 11: if (args.Length > 0 && args[0] != 0) audio.PlaySfx($"se{args[0]}", 0.8f); break;
                     case 30:
                         /* D14（docs §10.1）：op30 外层有 mIsCgMode 门 —— 非 CG 模式直接跳过。
-                         * 语料 0 条，补齐真值。 */
+                         * 语料 0 条，补齐真值。args[1] = actorIdx（PlayLoopVoice3D 第二参），
+                         * 真值归一 @0x216bfc0（<10→0、>=10→-10）在 CgAudioSys.PlayLoopVoice 里。 */
                         if (!cgModeOpen) { LogFn("[voice3d] 非 CG 模式（mIsCgMode=false），跳过"); break; }
-                        audio.PlayLoopVoice(args.Length > 0 ? args[0] : 0); break;
+                        audio.PlayLoopVoice(args.Length > 0 ? args[0] : 0, (int)Arg(args, 1)); break;
                     case 31: audio.PlayLoopSound(args.Length > 0 ? args[0] : 0); break;
                     /* B3（docs §B3）：op29 DoSetSoundByPos(posID, idS, idE) @0x216bdac **只登记不发声**：
                      *   idS<1 → 删表项，否则 mSoundByPosDic[posID] = TPosSound(idS,idE)。
@@ -1312,7 +1323,9 @@ namespace TkfmPlayer
                 audio.StopVoiceBox();                 // 真值两条出声分支都先掐掉上一条人声
                 voiceName = voiceKind == Voice3D && soundID >= 100001 ? $"se{soundID}" : $"se{textId}";
                 if (data.ResolveVoice(voiceName) == null) voiceName = null;
-                else voiceDur = voiceKind == Voice2D ? audio.PlayVoice(voiceName) : audio.PlayVoice3D(voiceName);
+                // F5b：Play3DVoice(voiceID, actorIdx) @0x216d3a0 带 actorIdx（DoTalk args[0] 原值，
+                // 归一/回退 0 的语义在 Play3DVoice/CgActors 里，真值 @0x216d44c/@0x216d4a0）
+                else voiceDur = voiceKind == Voice2D ? audio.PlayVoice(voiceName) : audio.PlayVoice3D(voiceName, actorIdx);
             }
             // 已播放剧本（CanvasLog）：一句一条，带说话人与可重播的语音
             Dialog.AddLog(speaker, text, voiceName);
@@ -2034,7 +2047,7 @@ namespace TkfmPlayer
                 case 29: audio.SetSoundByPos(args[0] - 1, args.Length > 1 ? args[1] : 0, args.Length > 2 ? args[2] : 0); break;
                 case 30:
                     if (!cgModeOpen) { LogFn("[voice3d] 非 CG 模式（mIsCgMode=false），跳过"); break; }
-                    audio.PlayLoopVoice(args[0]); break;
+                    audio.PlayLoopVoice(args[0], args.Length > 1 ? args[1] : 0); break;
                 case 31: audio.PlayLoopSound(args[0]); break;
                 case 2:
                     if (args.Length < 3) { LogFn($"[op2] argc={args.Length} < 3，跳过"); return -1d; }
