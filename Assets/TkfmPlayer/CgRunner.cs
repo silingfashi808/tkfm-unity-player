@@ -36,6 +36,10 @@ namespace TkfmPlayer
         public const float FfTimeScale = 10f;
         public bool Headless;                       // 无头验收：不等点击、不用音频设备
         public float SpeedK = 1f;                   // 时钟加速（CLI --speed）
+        /* F4：自动播放时点击是否仍推进剧本（默认允许 = 与原版行为一致）。Bootstrap 从
+         * PlayerPrefs（CgHomeUi.PrefClickAdv = "tkfm.cg.player.v1.clickAdv"）注入。
+         * 门在 Advance() 的补全分支之后 —— 见那里的注释与 AdvanceByAutoTimer 的绕行说明。 */
+        public bool ClickAdvancesInAuto = true;
 
         // ---- 剧本状态
         public List<int[]> cmds = new List<int[]>();
@@ -230,7 +234,7 @@ namespace TkfmPlayer
             if (autoMode && awaitingAdvance && autoTimerAt >= 0 && now >= autoTimerAt)
             {
                 autoTimerAt = -1;
-                Advance();
+                AdvanceByAutoTimer();   // 绕过 F4 的点击门 —— 自动推进是 auto 自身的行为，见 Advance 注释
             }
         }
 
@@ -402,7 +406,31 @@ namespace TkfmPlayer
             if (transitionLock) return;      // ChangeAvg 过场期间点击不透传（真值 mIsLock）
             if (Modal) return;
             if (typing != null && !typing.done) { typing.Finish(true); return; }
+            /* F4「自动时点击推进」门：Auto 播放中点击是否仍推进可配置（默认允许）。
+             * 只挡这条外部点击入口；Tick 的自动定时器走 AdvanceByAutoTimer 绕过本门，
+             * 否则 ClickAdvancesInAuto=false 时自动模式会把自己拦死在推进门上。
+             * 快进长按（SetFastForward）不是点击推进；下拉隐藏态的 RestoreTalkByClick
+             * 在 Bootstrap 里就提前返回 —— 两者都不经过这里。 */
+            if (autoMode && !ClickAdvancesInAuto) return;
             if (!awaitingAdvance) return;
+            CompleteAdvance();
+        }
+
+        // Tick 自动定时器到点的推进入口：与 Advance 同一套守卫，但绕过 F4 的点击门
+        //（自动推进是 auto 模式自身的行为，不受「自动时点击推进」开关约束）。
+        void AdvanceByAutoTimer()
+        {
+            if (Frozen) return;
+            if (transitionLock) return;
+            if (Modal) return;
+            if (typing != null && !typing.done) { typing.Finish(true); return; }
+            if (!awaitingAdvance) return;
+            CompleteAdvance();
+        }
+
+        // 推进门之后的公共尾部：清等待标志、放行 advanceTcs（点击与自动定时器两条路径共用）。
+        void CompleteAdvance()
+        {
             awaitingAdvance = false;
             autoTimerAt = -1;
             var t = advanceTcs;

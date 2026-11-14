@@ -3,6 +3,7 @@
 //     -executeMethod CgHomeSmoke.Run -logFile out/home_smoke.log
 // 不依赖 Play Mode：CgHomeUi 的构建/显隐/设置子页都是同步的，直接驱动并断言
 // 首页 3 按钮 + 标题、OpenGallery 回调、设置子页 4 轨（音量即时生效/确定持久化/取消回滚）、
+// 播放小节（F3 帧率三段按钮 / F4 自动时点击推进：回调、持久化、新实例回填、Runner 推进门）、
 // 角色鉴赏的「未实现」横幅、Headless 不建画布。
 // edit-mode 没有 PlayerLoop：布局断言靠 Canvas.ForceUpdateCanvases（CgHomeUi 内部已做），
 // 横幅相位用 TickToastForTest 显式推进，销毁一律 DestroyImmediate（同 CgGallerySmoke）。
@@ -31,10 +32,13 @@ public static class CgHomeSmoke
         GameObject bootGo = null, boot2Go = null;
         CgHeadlessSession session = null;
         CgGallery gallery = null;
-        CgHomeUi home = null, home2 = null, homeHeadless = null;
+        CgHomeUi home = null, home2 = null, home3 = null, homeHeadless = null;
         try
         {
             CgSettingsUi.ClearPrefs();   // 键集合与 CgHomeUi 写入的完全一致（tkfm.cg.settings.v1.*）
+            // F3/F4 的键不在 ClearPrefs 里，单独清（上次冒烟可能留下 120/OFF）：
+            PlayerPrefs.DeleteKey(CgHomeUi.PrefFps);
+            PlayerPrefs.DeleteKey(CgHomeUi.PrefClickAdv);
             var data = new CgData();
             data.LoadManifest();
             var audio = new CgAudioSys(data, null) { Enabled = false };
@@ -143,6 +147,90 @@ public static class CgHomeSmoke
             Check("close-settings-page", !home.SettingsVisible && Mathf.Abs(audio.VolumeOf(1) - 0.23f) < 1e-4f,
                   home.SettingsVisible);
 
+            // ================================================================ F3/F4 播放小节
+            // ---- F3-1) 帧率三段按钮存在（30/60/120）且默认选中 60（键已清，走默认值）
+            home.OpenSettingsPage();
+            Check("fps-buttons-exist", home.FpsButtonCount == 3
+                  && home.FpsButtonLabel(0) == "30" && home.FpsButtonLabel(1) == "60"
+                  && home.FpsButtonLabel(2) == "120",
+                  $"{home.FpsButtonCount}:{home.FpsButtonLabel(0)}/{home.FpsButtonLabel(1)}/{home.FpsButtonLabel(2)}");
+            Check("fps-default-60", home.FpsSelectedValue == 60, home.FpsSelectedValue);
+
+            // ---- F3-2) 点 120 → OnFpsChanged 回调收到 120（回调注入捕获；
+            //      不真断言 Application.targetFrameRate —— edit-mode 改全局状态会污染别的冒烟）
+            int fpsGot = -1;
+            home.OnFpsChanged = v => fpsGot = v;
+            home.PressFpsButton(2);
+            Check("fps-click-120-callback", fpsGot == 120, fpsGot);
+            Check("fps-selected-after-click", home.FpsSelectedValue == 120, home.FpsSelectedValue);
+
+            // ---- F3-3) 帧率持久化：走 Bootstrap 的真实回调实现（SetTargetFps）。
+            //      它会真改 QualitySettings.vSyncCount / Application.targetFrameRate，
+            //      先记录、断言后还原，避免污染其它冒烟。
+            int oldVsync = QualitySettings.vSyncCount, oldTfr = Application.targetFrameRate;
+            boot.SetTargetFps(120);
+            Check("fps-pref-persisted", PlayerPrefs.HasKey(CgHomeUi.PrefFps)
+                  && PlayerPrefs.GetInt(CgHomeUi.PrefFps, -1) == 120, PlayerPrefs.GetInt(CgHomeUi.PrefFps, -1));
+
+            // ---- F4-1) 点击推进开关默认 ON（toggle 文字 ON，与 Bootstrap 未注入时的初始态一致）
+            Check("clickadv-default-on", home.ClickAdvancesUi && home.ClickAdvToggleText == "ON",
+                  $"{home.ClickAdvancesUi}/{home.ClickAdvToggleText}");
+
+            // ---- F4-2) 切 OFF → OnClickAdvanceChanged 回调收到 false + UI 变 OFF；再切回 ON 还原
+            bool advGot = true;
+            home.OnClickAdvanceChanged = v => advGot = v;
+            home.PressClickAdvToggle();
+            Check("clickadv-off-callback", advGot == false && !home.ClickAdvancesUi
+                  && home.ClickAdvToggleText == "OFF",
+                  $"{advGot}/{home.ClickAdvancesUi}/{home.ClickAdvToggleText}");
+            home.PressClickAdvToggle();
+            Check("clickadv-back-on", advGot && home.ClickAdvancesUi, $"{advGot}/{home.ClickAdvancesUi}");
+
+            // ---- F4-3) 持久化（真实落点 = Bootstrap.SetClickAdvancesInAuto；此处 boot.Runner
+            //      为 null —— edit-mode 不跑 Start，方法须允许只持久化不写 Runner）
+            boot.SetClickAdvancesInAuto(false);
+            Check("clickadv-pref-persisted", PlayerPrefs.HasKey(CgHomeUi.PrefClickAdv)
+                  && PlayerPrefs.GetInt(CgHomeUi.PrefClickAdv, -1) == 0,
+                  PlayerPrefs.GetInt(CgHomeUi.PrefClickAdv, -1));
+            QualitySettings.vSyncCount = oldVsync;   // 还原 edit-mode 全局帧率状态（防污染其它冒烟）
+            Application.targetFrameRate = oldTfr;
+
+            // ---- F4-4) 新实例读取回填：键里已有 fps=120 / clickAdv=0，重建 Home 应原样回填
+            home3 = CgHomeUi.Create(boot, data, audio, CgPlayerBootstrap.LoadUiFont());
+            home3.Show();
+            home3.OpenSettingsPage();
+            Check("fps-refill-new-instance", home3.FpsSelectedValue == 120, home3.FpsSelectedValue);
+            Check("clickadv-refill-new-instance", !home3.ClickAdvancesUi && home3.ClickAdvToggleText == "OFF",
+                  $"{home3.ClickAdvancesUi}/{home3.ClickAdvToggleText}");
+
+            // ---- F4-5) Runner 推进门：autoMode + ClickAdvancesInAuto=false 时点击 Advance
+            //      不推进（awaitingAdvance 保持）；=true 时推进；且 Tick 的自动定时器路径
+            //      不受开关影响（否则 ClickAdvancesInAuto=false 时 auto 会卡死在推进门上）。
+            //      用无头会话的 Runner（装配齐全），只手工摆/还原推进门状态，不跑剧本。
+            var rr = session.Runner;
+            bool svAuto = rr.autoMode, svClick = rr.ClickAdvancesInAuto,
+                 svHeadless = rr.Headless, svAwait = rr.awaitingAdvance;
+            rr.Headless = false;               // Advance 本身不看 Headless，仅防其它路径误入无头分支
+            rr.autoMode = true;
+            rr.ClickAdvancesInAuto = false;
+            rr.awaitingAdvance = true;         // 手工摆到推进门上（edit-mode 无剧本协程在跑）
+            rr.Advance();
+            Check("runner-gate-blocks-click", rr.awaitingAdvance,
+                  "autoMode=true + ClickAdvancesInAuto=false 时 Advance 不应推进");
+            rr.ClickAdvancesInAuto = true;
+            rr.Advance();
+            Check("runner-gate-passes-click", !rr.awaitingAdvance, "ClickAdvancesInAuto=true 时 Advance 应推进");
+            rr.ClickAdvancesInAuto = false;
+            rr.autoMode = false;
+            rr.awaitingAdvance = true;
+            rr.ToggleAuto();                   // false→true：SetAutoMode 会武装 autoTimerAt = ClockMs+1500
+            rr.Tick(CgCameraFx.ClockMs + 2000.0);
+            Check("runner-auto-timer-bypasses-gate", !rr.awaitingAdvance,
+                  "自动定时器推进不应受 ClickAdvancesInAuto 影响");
+            rr.autoMode = svAuto; rr.ClickAdvancesInAuto = svClick;
+            rr.Headless = svHeadless; rr.awaitingAdvance = svAwait;
+            home.CloseSettingsPage();   // 回到纯首页，后续 9-slice/横幅断言与改动前状态一致
+
             // ---- 9-slice：首页面板乘数应按 1142×2060 设计尺寸等比换算（CgSettingsUi.SliceTo 口径）
             var mult = home.SliceMultipliers();
             Check("panel-slice-scaled", mult.ContainsKey("homePanel") && mult["homePanel"] > 1f
@@ -190,11 +278,14 @@ public static class CgHomeSmoke
         {
             if (home != null) UnityEngine.Object.DestroyImmediate(home.gameObject);
             if (home2 != null) UnityEngine.Object.DestroyImmediate(home2.gameObject);
+            if (home3 != null) UnityEngine.Object.DestroyImmediate(home3.gameObject);
             if (homeHeadless != null) UnityEngine.Object.DestroyImmediate(homeHeadless.gameObject);
             if (gallery != null) UnityEngine.Object.DestroyImmediate(gallery.gameObject);
             if (bootGo != null) UnityEngine.Object.DestroyImmediate(bootGo);
             if (boot2Go != null) UnityEngine.Object.DestroyImmediate(boot2Go);
             CgSettingsUi.ClearPrefs();
+            PlayerPrefs.DeleteKey(CgHomeUi.PrefFps);        // F3/F4 键不归 ClearPrefs 管，单独清
+            PlayerPrefs.DeleteKey(CgHomeUi.PrefClickAdv);
         }
 
         string outPath = "D:/Unity/exp/out/home_smoke.json";

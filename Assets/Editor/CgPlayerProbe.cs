@@ -600,6 +600,94 @@ public static class CgPlayerProbe
             $"logs={logCount("[loop-voice]")}");
         s.Audio.LogFn = savedAudioLog;
 
+        // ---------------- F5（2026-11-14）环绕音效音量链 = 游戏真值
+        // 反汇编定案（work/out/disasm_loop_voice/，libil2cpp.so ARM64，RVA=VA）：
+        //   SoundBox.get_RealVol @0x24fa4a8：volume = base × AudioSys.mMainVolume(0x48) × mFadeFactor(0x34)，
+        //     base = UseSpVol(0x5f) ? SpVol(0x60) : IsVoice(id) ? mVoiceVol(0x30) : mVol(0x2c)；
+        //   op30 PlayLoopVoice3D @0x216bf14：UseSpVol=true(@0x216c20c) + SpVol=AvgLoopVol(@0x216c210/bl 0x285b040)
+        //     → 循环人声只受"环绕音效"滑条（LoopVoiceVol，OnLoopVoiceChanged @0x21724dc 遍历
+        //     mLoopVoiceBoxDic 逐盒 str s8,[x0,#0x60] + bl ChangeVol @0x217266c 即时生效）；
+        //   op31 PlayLoopSound @0x216c298：不碰 SpVol → base=mVol（Sound observable 实时喂 SEVol，
+        //     SoundBox.OnSEVol @0x24fb2fc）→ 循环音效只受"音效"滑条；
+        //   闪避 UI_Avg.FadeoutLoopVoice @0x216d8f0（句语音起播 TargetFadeFactor=0）+
+        //     UI_Avg.Update @0x2162910（复原 1），速率 = GData.mTimeDeltaTime/帧 → 1.0/秒
+        //     （SoundBox.UpdateTargetFadeVol @0x24fa860 fadd GData+0xe78）。
+        // 播放器映射：op30 → Track.Ambient、op31 → Track.Se、基数恒 1（游戏无 0.7 系数，
+        // web main.js 的 op31→ambient+0.7 是自造口径，待后续对齐——本侧以反汇编为准）。
+        {
+            var a5 = new CgAudioSys(s.Data, null) { Enabled = false, LogFn = _ => { } };
+            var vol = 0.8f;   // 模拟一条 OneShot 基数（不影响真值断言，只看乘积结构）
+            var miNew = typeof(CgAudioSys).GetMethod("NewSource",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            var amb = (AudioSource)miNew.Invoke(a5, new object[] { vol, true, CgAudioSys.Track.Ambient });
+            var se = (AudioSource)miNew.Invoke(a5, new object[] { vol, true, CgAudioSys.Track.Se });
+
+            Check("F5 循环轨映射：op30(voice)→Ambient(环绕音效)、op31(se)→Se(音效)",
+                CgAudioSys.LoopTrackOf("voice") == CgAudioSys.Track.Ambient
+                && CgAudioSys.LoopTrackOf("se") == CgAudioSys.Track.Se,
+                $"{CgAudioSys.LoopTrackOf("voice")}/{CgAudioSys.LoopTrackOf("se")}");
+            Check("F5 默认滑条下循环源 = base×master×轨（1×1×1）",
+                MathF.Abs(amb.volume - vol) < 1e-4f && MathF.Abs(se.volume - vol) < 1e-4f,
+                $"amb={amb.volume:F4} se={se.volume:F4}");
+
+            // 环绕音效滑条只作用于 op30（真值 AvgLoopVol 只乘 UseSpVol 盒子），且即时生效
+            a5.SetVolume((int)CgAudioSys.Track.Ambient, 0.3f);
+            Check("F5 环绕音效滑条即时更新在途 op30（OnLoopVoiceChanged 的 ChangeVol 等价）",
+                MathF.Abs(amb.volume - vol * 0.3f) < 1e-4f, $"amb={amb.volume:F4}");
+            Check("F5 环绕音效滑条不影响 op31（op31 真值走 SEVol 链）",
+                MathF.Abs(se.volume - vol) < 1e-4f, $"se={se.volume:F4}");
+            a5.SetVolume((int)CgAudioSys.Track.Se, 0.5f);
+            Check("F5 音效滑条作用于 op31 且不串 op30",
+                MathF.Abs(se.volume - vol * 0.5f) < 1e-4f && MathF.Abs(amb.volume - vol * 0.3f) < 1e-4f,
+                $"se={se.volume:F4} amb={amb.volume:F4}");
+
+            // master = AudioSys.mMainVolume（get_RealVol 里独立乘因子）
+            a5.SetVolume((int)CgAudioSys.Track.Master, 0.5f);
+            Check("F5 master 乘在两轨之上（mMainVolume 因子）",
+                MathF.Abs(amb.volume - vol * 0.3f * 0.5f) < 1e-4f
+                && MathF.Abs(se.volume - vol * 0.5f * 0.5f) < 1e-4f,
+                $"amb={amb.volume:F4} se={se.volume:F4}");
+
+            // 角色声滑条与循环链无关（真值 op30 只取 SpVol、op31 只取 mVol）
+            a5.SetVolume((int)CgAudioSys.Track.Voice, 0f);
+            Check("F5 角色声滑条不影响循环源（op30 不含 Voice 分量）",
+                MathF.Abs(amb.volume - vol * 0.3f * 0.5f) < 1e-4f
+                && MathF.Abs(se.volume - vol * 0.5f * 0.5f) < 1e-4f,
+                $"amb={amb.volume:F4} se={se.volume:F4}");
+            a5.SetMuted(true);
+            Check("F5 静音归零（AudioMute 语义）", amb.volume == 0f && se.volume == 0f,
+                $"amb={amb.volume:F4} se={se.volume:F4}");
+            a5.SetMuted(false);
+
+            // 闪避：loopVoiceDuck 是独立乘数（FadeoutLoopVoice 的 FadeFactor 因子），
+            // 与轨增益共存；恢复速率 = 1.0/秒（UpdateTargetFadeVol ± mTimeDeltaTime）。
+            var fDuck = typeof(CgAudioSys).GetField("loopVoiceDuck",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            var fLoops = typeof(CgAudioSys).GetField("loopSources",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            var fVoice = typeof(CgAudioSys).GetField("voiceSource",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            var loops = (Dictionary<string, AudioSource>)fLoops.GetValue(a5);
+            loops["voice"] = amb;                     // 注入"voice"槽（Tick 的闪避目标）
+            fVoice.SetValue(a5, null);                // 无句语音 → 复原方向（真值 IsVoicePlaying=false）
+            a5.SetVolume((int)CgAudioSys.Track.Master, 1f);
+            a5.SetVolume((int)CgAudioSys.Track.Se, 1f);
+            fDuck.SetValue(a5, 0.25f);                // 闪避中（真值 FadeFactor ∈ [0,1]）
+            a5.Tick(1000);
+            Check("F5 闪避与轨增益共存（fade × master × 环绕音效）",
+                MathF.Abs(amb.volume - vol * 0.25f * 0.3f) < 1e-4f, $"amb={amb.volume:F4}");
+            a5.Tick(1500);                            // +0.5s @ 1.0/s → duck=0.75
+            Check("F5 闪避恢复速率 1.0/秒（真值 mTimeDeltaTime 步进）",
+                MathF.Abs((float)fDuck.GetValue(a5) - 0.75f) < 1e-3f,
+                $"duck={(float)fDuck.GetValue(a5):F4}");
+            a5.Tick(3000);                            // +1.5s → 已到 1 并锁存
+            Check("F5 闪避复原到 1（TargetFadeFactor=-10 锁存语义）",
+                MathF.Abs((float)fDuck.GetValue(a5) - 1f) < 1e-3f
+                && MathF.Abs(amb.volume - vol * 1f * 0.3f) < 1e-4f,
+                $"duck={(float)fDuck.GetValue(a5):F4} amb={amb.volume:F4}");
+            loops.Remove("voice");
+        }
+
         // ---------------- op51–55/62 粒子（docs §5.7，Unity 复刻的 per-op 断言）
         // 装载真库：ef61009/ef61001（savg10282 主力，particles bundle）+ ef999999（确定不存在，
         // 验"装载失败占位保持 effIdx 对齐"——savg10282 语料里 11 个 effIdx 全在库内，占位路径对应缺口）。

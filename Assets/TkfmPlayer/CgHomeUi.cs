@@ -9,6 +9,13 @@
 //              仍是 CgSettingsUi 弹窗（5 轨 + 静音）的职责。改动即时生效
 //              audio.SetVolume；确定 = PlayerPrefs 持久化，取消 = snapshot 回滚
 //             （audio.LoadState，与 CgSettingsUi.Open/Close 同一套）。
+//   播放小节（F3/F4，2026-11-14）：音轨行下面两行 —— 帧率（30/60/120 三段式按钮，
+//              选中档 skin blue 填充）与「自动时点击推进」（右侧 toggle 开关，
+//              复用 CgSettingsUi 静音行的 ui_btn_toggle/ui_btn_toggle_on + ON/OFF 文字做法）。
+//              这两行没有「取消回滚」语义：按下即经 Bootstrap 注入的回调立即生效并
+//              持久化（见 OnFpsChanged / OnClickAdvanceChanged），打开子页时从
+//              PlayerPrefs 回填（音量行仍走 CgAudioSys + snapshot）。播放中的
+//              CgSettingsUi 弹窗是游戏复刻件，不加这两项。
 //   角色鉴赏 → 未实现：Android 真机用系统 Toast（com.unity3d.player.UnityPlayer.currentActivity
 //              + android.widget.Toast，runOnUiThread + LENGTH_SHORT）；编辑器/PC 退化为
 //              本画布内的小横幅（白底圆角、深色字、1.6s 后 0.4s 淡出，unscaled time），
@@ -33,6 +40,8 @@
 //   CgSettingsUi.PrefKey 是 private 常量，这里只能用同样字面量 —— 两处需同步，不要改 CgSettingsUi。
 //   muted 标志本页不读不写（CgSettingsUi.LoadPrefs 在 Bootstrap 里先于本组件把完整状态
 //   灌进同一个 CgAudioSys，首页只需保证音量键成套写入）。
+//   F3/F4 的播放配置用独立命名空间（与音量键分开，键名常量 public 给 Bootstrap 读/写）：
+//   "tkfm.cg.player.v1.fps"（int 30/60/120，默认 60）、"tkfm.cg.player.v1.clickAdv"（int 1/0，默认 1）。
 //
 // 版式：首页不用嵌套 LayoutGroup（CgSettingsUi 的坑：嵌套布局组首帧只算外层，子级停在
 //       RectTransform 默认的 100x100），标题与 3 个大按钮全部锚点比例定位，版式确定性优先；
@@ -60,6 +69,17 @@ namespace TkfmPlayer
         static readonly float[] BtnAnchorY = { 0.66f, 0.48f, 0.30f };
         // PlayerPrefs 键前缀：与 CgSettingsUi.PrefKey（private）字面量完全一致，两处需同步。
         const string PrefKey = "tkfm.cg.settings.v1";
+        // ---- F3/F4 播放配置（独立命名空间，与音量键 tkfm.cg.settings.v1.* 分开）：
+        //      fps = 目标帧率档位（30/60/120，默认 60；120 是游戏原本没有的档位）；
+        //      clickAdv = 自动播放时点击是否仍推进（1=是[默认]/0=否）。
+        //      Bootstrap 负责读键应用（targetFrameRate / Runner.ClickAdvancesInAuto），
+        //      并在注入的回调里持久化 —— 本类只建 UI、回填与转发。
+        public const string PrefPlayerKey = "tkfm.cg.player.v1";
+        public const string PrefFps = PrefPlayerKey + ".fps";
+        public const string PrefClickAdv = PrefPlayerKey + ".clickAdv";
+        public const int DefaultFps = 60;
+        public const int DefaultClickAdv = 1;
+        public static readonly int[] FpsChoices = { 30, 60, 120 };
         const string HomeTitle = "天下布魔 CG 播放器";
         const string NotImplementedText = "功能暂时未实现";
         const float PanelW = 620f, PanelH = 920f;    // 首页白面板（画布 720×1600 参考系下的尺寸）
@@ -82,6 +102,18 @@ namespace TkfmPlayer
         /// <summary>Bootstrap 注入的「进 CG 图鉴」回调（Home.Hide + Gallery.Open + 菜单键联动）。</summary>
         public Action OnOpenGallery;
 
+        /// <summary>
+        /// F3：Bootstrap 注入的「帧率档位变更」回调 —— 立即应用 targetFrameRate 并持久化
+        /// 到 PrefFps（CgPlayerBootstrap.SetTargetFps）。
+        /// </summary>
+        public Action<int> OnFpsChanged;
+
+        /// <summary>
+        /// F4：Bootstrap 注入的「自动时点击推进」开关回调 —— 立即写 Runner.ClickAdvancesInAuto
+        /// 并持久化到 PrefClickAdv（CgPlayerBootstrap.SetClickAdvancesInAuto）。
+        /// </summary>
+        public Action<bool> OnClickAdvanceChanged;
+
         public int SliderCount => sliders.Count;
         public string TitleLabel => titleText != null ? titleText.text : "";
         public string ButtonLabel(int i) => i >= 0 && i < homeBtnTexts.Count ? homeBtnTexts[i].text : "";
@@ -89,6 +121,15 @@ namespace TkfmPlayer
         public string SliderLabel(int i) => i >= 0 && i < TrackLabels.Length ? TrackLabels[i] : "";
         public Slider SliderAt(int i) => i >= 0 && i < sliders.Count ? sliders[i] : null;
         public float SliderValue(int i) => i >= 0 && i < sliders.Count ? sliders[i].value : -1f;
+
+        // ---- F3/F4 验收接口（edit-mode 冒烟断言用）
+        public int FpsButtonCount => fpsButtons.Count;
+        public string FpsButtonLabel(int i) => i >= 0 && i < fpsTexts.Count ? fpsTexts[i].text : "";
+        public int FpsSelectedIndex => fpsSelected;
+        public int FpsSelectedValue => fpsSelected >= 0 && fpsSelected < FpsChoices.Length
+            ? FpsChoices[fpsSelected] : -1;
+        public bool ClickAdvancesUi => clickAdvOn;                  // 「自动时点击推进」的 UI 态
+        public string ClickAdvToggleText => clickAdvText != null ? clickAdvText.text : "";
 
         // 最近一次「未实现」提示的文案（Toast/横幅共用）；横幅当前透明度（edit-mode 冒烟断言用）
         public string ToastShownText { get; private set; }
@@ -108,8 +149,15 @@ namespace TkfmPlayer
         readonly List<Text> valueTexts = new List<Text>();
         readonly List<Button> homeButtons = new List<Button>();
         readonly List<Text> homeBtnTexts = new List<Text>();
+        readonly List<Button> fpsButtons = new List<Button>();      // F3：帧率三段按钮
+        readonly List<Image> fpsImages = new List<Image>();         // 选中态改色用
+        readonly List<Text> fpsTexts = new List<Text>();            // 档位文字（30/60/120）
+        Image clickAdvBg;                                           // F4：toggle 底图（toggle/toggleOn 换图）
+        Text clickAdvText;
+        bool clickAdvOn = true;                                     // 「自动时点击推进」UI 态（默认 ON）
+        int fpsSelected = 1;                                        // FpsChoices 的索引（默认 60）
 
-        GameObject canvasGo, panelGo, settingsRoot, settingsPanelGo, rowsGo, bannerGo;
+        GameObject canvasGo, panelGo, settingsRoot, settingsPanelGo, rowsGo, playbackRowsGo, bannerGo;
         Text titleText, bannerText;
         Image bannerImage;
         Sprite circleSprite;
@@ -139,6 +187,7 @@ namespace TkfmPlayer
             BuildUi();
             LoadPrefs();
             SyncSliders();
+            SyncPlaybackPrefs();         // F3/F4：播放两行初始态（键缺省 = 60 / ON）
             canvasGo.SetActive(false);   // 默认隐藏，由 Bootstrap 的 Show() 显式打开
         }
 
@@ -245,6 +294,8 @@ namespace TkfmPlayer
                 case "handle": return "ui_bak_handle.png";
                 case "apply": return "ui_btn_apply.png";
                 case "cancel": return "ui_btn_cancel.png";
+                case "toggle": return "ui_btn_toggle.png";
+                case "toggleOn": return "ui_btn_toggle_on.png";
                 default: return null;
             }
         }
@@ -257,6 +308,7 @@ namespace TkfmPlayer
                 case "row": return new Vector4(23, 23, 23, 23);
                 case "white": return new Vector4(10, 10, 10, 10);
                 case "apply": case "cancel": return new Vector4(230, 0, 180, 0);
+                case "toggle": case "toggleOn": return new Vector4(50, 86, 50, 18);   // 抄自 CgSettingsUi
                 default: return Vector4.zero;
             }
         }
@@ -375,6 +427,20 @@ namespace TkfmPlayer
             rlg.childControlHeight = true; rlg.childForceExpandHeight = false;
             for (int i = 0; i < TrackLabels.Length; i++) NewTrackRow(i);
 
+            // ---- F3/F4「播放」小节：帧率（30/60/120 三段按钮）+ 自动时点击推进（toggle）。
+            //      加在 4 条音轨行下面，行高/间距与音轨行同款；单独一个纵向容器，
+            //      高度先算死（2 行 + 1 间距），与 Rows 同一套版式确定性优先。
+            playbackRowsGo = new GameObject("PlaybackRows", typeof(RectTransform), typeof(VerticalLayoutGroup));
+            playbackRowsGo.transform.SetParent(content.transform, false);
+            AddLayout(playbackRowsGo, 2 * ROW_H + ROW_GAP);
+            var plg = playbackRowsGo.GetComponent<VerticalLayoutGroup>();
+            plg.spacing = ROW_GAP;
+            plg.childAlignment = TextAnchor.UpperCenter;
+            plg.childControlWidth = true; plg.childForceExpandWidth = true;
+            plg.childControlHeight = true; plg.childForceExpandHeight = false;
+            NewFpsRow(playbackRowsGo.transform);
+            NewClickAdvRow(playbackRowsGo.transform);
+
             var sep = Panel("Sep", content.transform, C("lineTint", new Color(0.439f, 0.439f, 0.439f, 0.502f)));
             sep.GetComponent<Image>().raycastTarget = false;
             AddLayout(sep, 2);
@@ -489,6 +555,75 @@ namespace TkfmPlayer
             valueTexts.Add(val);
         }
 
+        // F3：帧率行 —— label 左（同音轨行）+ 右侧三段式按钮 30/60/120。
+        // 选中档用 skin blue 色填充 + 白字，未选中用 rowTint 浅底 + label 色字（同行风格）。
+        void NewFpsRow(Transform parent)
+        {
+            var row = NewRowBackground("Fps", parent);
+            var lab = NewText("Label", row.transform, font, 30,
+                              C("label", new Color(0.310f, 0.298f, 0.447f)), TextAnchor.MiddleLeft);
+            lab.text = "帧率";
+            Anchor((RectTransform)lab.transform, new Vector2(0, 0), new Vector2(0, 1),
+                   new Vector2(0, 0.5f), new Vector2(190, 0), new Vector2(24, 0));
+
+            // 三段按钮容器：从 label 右缘（214）拉伸到行右缘 -24，高 56 垂直居中
+            var group = new GameObject("Choices", typeof(RectTransform));
+            group.transform.SetParent(row.transform, false);
+            var grt = (RectTransform)group.transform;
+            grt.anchorMin = new Vector2(0, 0.5f); grt.anchorMax = new Vector2(1, 0.5f);
+            grt.pivot = new Vector2(0.5f, 0.5f);
+            grt.sizeDelta = new Vector2(-(190 + 24) - 24, 56);   // 左缩进 214、右缩进 24
+            grt.anchoredPosition = new Vector2(((190 + 24) - 24) / 2f, 0);
+
+            for (int i = 0; i < FpsChoices.Length; i++)
+            {
+                var b = Panel("Fps" + FpsChoices[i], group.transform, Color.white);
+                var brt = (RectTransform)b.transform;
+                // 三等分 + 4px 缝隙（首尾贴边不留外缝）
+                brt.anchorMin = new Vector2(i / (float)FpsChoices.Length, 0f);
+                brt.anchorMax = new Vector2((i + 1) / (float)FpsChoices.Length, 1f);
+                brt.offsetMin = new Vector2(i == 0 ? 0f : 4f, 0f);
+                brt.offsetMax = new Vector2(i == FpsChoices.Length - 1 ? 0f : -4f, 0f);
+                var img = b.GetComponent<Image>();
+                var btn = b.AddComponent<Button>();
+                btn.targetGraphic = img;
+                var t = NewText("Text", b.transform, font, 28, Color.white, TextAnchor.MiddleCenter);
+                t.text = FpsChoices[i].ToString();
+                Stretch((RectTransform)t.transform);
+                int idx = i;
+                btn.onClick.AddListener(() => PressFpsButton(idx));
+                fpsButtons.Add(btn);
+                fpsImages.Add(img);
+                fpsTexts.Add(t);
+            }
+            SetFpsSelected(fpsSelected);   // 构建期先按默认（60）上色
+        }
+
+        // F4：「自动时点击推进」行 —— label 左 + 右侧 toggle 开关，
+        // 复用 CgSettingsUi 静音行的做法（ui_btn_toggle/ui_btn_toggle_on 换图 + ON/OFF 文字）。
+        void NewClickAdvRow(Transform parent)
+        {
+            var row = NewRowBackground("ClickAdv", parent);
+            var lab = NewText("Label", row.transform, font, 30,
+                              C("label", new Color(0.310f, 0.298f, 0.447f)), TextAnchor.MiddleLeft);
+            lab.text = "自动时点击推进";
+            Anchor((RectTransform)lab.transform, new Vector2(0, 0), new Vector2(0, 1),
+                   new Vector2(0, 0.5f), new Vector2(240, 0), new Vector2(24, 0));
+
+            var mb = Panel("BtnClickAdv", row.transform, Color.white);
+            clickAdvBg = mb.GetComponent<Image>();
+            clickAdvBg.sprite = Get("toggle"); clickAdvBg.type = Image.Type.Sliced;
+            Anchor((RectTransform)mb.transform, new Vector2(1, 0.5f), new Vector2(1, 0.5f),
+                   new Vector2(1, 0.5f), new Vector2(220, 64), new Vector2(-24, 0));
+            var btn = mb.AddComponent<Button>();
+            btn.targetGraphic = clickAdvBg;
+            btn.onClick.AddListener(PressClickAdvToggle);
+            clickAdvText = NewText("TextClickAdv", mb.transform, font, 26,
+                                   C("btnText", new Color(0.188f, 0.188f, 0.188f)), TextAnchor.MiddleCenter);
+            clickAdvText.text = "ON";
+            Stretch((RectTransform)clickAdvText.transform);
+        }
+
         void BuildBanner()
         {
             // 「未实现」横幅：白底圆角（ui_bak_white 9-slice）+ 深色字，画布内底部居中；
@@ -553,6 +688,7 @@ namespace TkfmPlayer
             settingsRoot.SetActive(true);
             ApplySlicing();
             SyncSliders();
+            SyncPlaybackPrefs();   // F3/F4：播放两行从 PlayerPrefs 回填（音量行走 CgAudioSys）
             Debug.Log("[TKFM] [home] settings open");
         }
 
@@ -613,6 +749,74 @@ namespace TkfmPlayer
             {
                 float v = PlayerPrefs.GetFloat(PrefKey + ".vol." + CgAudioSys.TrackKeys[i], 1f);
                 audio.SetVolume(i, v);
+            }
+        }
+
+        // ================================================================ 播放小节（F3/F4）
+
+        // 把任意整数吸附到 {30,60,120} 里最近的一档（手改 PlayerPrefs 出现脏值时的兜底）。
+        public static int SnapFps(int v)
+        {
+            int best = FpsChoices[0];
+            foreach (int f in FpsChoices)
+                if (Math.Abs(f - v) < Math.Abs(best - v)) best = f;
+            return best;
+        }
+
+        // F3/F4：从 PlayerPrefs 回填播放两行（音量行由 SyncSliders 从 CgAudioSys 回填）。
+        // 这两行没有「取消回滚」语义 —— 按下即生效即持久化，所以直接读键；
+        // 打开设置子页与 Initialize 各调用一次，保证 UI 恒等于持久化状态。
+        public void SyncPlaybackPrefs()
+        {
+            if (IsHeadless || fpsImages.Count == 0) return;
+            int idx = Array.IndexOf(FpsChoices, SnapFps(PlayerPrefs.GetInt(PrefFps, DefaultFps)));
+            SetFpsSelected(idx < 0 ? 1 : idx);   // 兜底索引 1 = 默认 60
+            SetClickAdvUi(PlayerPrefs.GetInt(PrefClickAdv, DefaultClickAdv) != 0);
+        }
+
+        // 帧率三段按钮的统一落点（Button.onClick 与冒烟共用）：更新选中态 → 通知 Bootstrap。
+        // 立即应用 targetFrameRate 与 PlayerPrefs 持久化都在回调里（CgPlayerBootstrap.SetTargetFps）。
+        public void PressFpsButton(int i)
+        {
+            if (building || i < 0 || i >= FpsChoices.Length) return;
+            SetFpsSelected(i);
+            Debug.Log($"[TKFM] [home] 帧率档位 -> {FpsChoices[i]}");
+            OnFpsChanged?.Invoke(FpsChoices[i]);
+        }
+
+        void SetFpsSelected(int idx)
+        {
+            fpsSelected = idx;
+            for (int i = 0; i < fpsImages.Count; i++)
+            {
+                bool on = i == idx;
+                // 选中档：skin blue 填充 + 白字；未选中：rowTint 浅底 + label 色字
+                if (fpsImages[i] != null)
+                    fpsImages[i].color = on ? C("blue", new Color(0.180f, 0.729f, 0.973f))
+                                            : C("rowTint", new Color(0.302f, 0.278f, 0.522f, 0.071f));
+                if (i < fpsTexts.Count && fpsTexts[i] != null)
+                    fpsTexts[i].color = on ? Color.white : C("label", new Color(0.310f, 0.298f, 0.447f));
+            }
+        }
+
+        // 「自动时点击推进」开关的统一落点：翻转 UI 态 → 通知 Bootstrap
+        //（立即写 Runner.ClickAdvancesInAuto + 持久化，见 CgPlayerBootstrap.SetClickAdvancesInAuto）。
+        public void PressClickAdvToggle()
+        {
+            if (building) return;
+            SetClickAdvUi(!clickAdvOn);
+            Debug.Log($"[TKFM] [home] 自动时点击推进 -> {(clickAdvOn ? "ON" : "OFF")}");
+            OnClickAdvanceChanged?.Invoke(clickAdvOn);
+        }
+
+        void SetClickAdvUi(bool on)
+        {
+            clickAdvOn = on;
+            if (clickAdvBg != null) clickAdvBg.sprite = Get(on ? "toggleOn" : "toggle");
+            if (clickAdvText != null)
+            {
+                clickAdvText.text = on ? "ON" : "OFF";
+                clickAdvText.color = on ? Color.white : C("btnText", new Color(0.188f, 0.188f, 0.188f));
             }
         }
 
@@ -724,6 +928,7 @@ namespace TkfmPlayer
                 {
                     LayoutRebuilder.ForceRebuildLayoutImmediate(content);
                     if (rowsGo != null) LayoutRebuilder.ForceRebuildLayoutImmediate((RectTransform)rowsGo.transform);
+                    if (playbackRowsGo != null) LayoutRebuilder.ForceRebuildLayoutImmediate((RectTransform)playbackRowsGo.transform);
                     LayoutRebuilder.ForceRebuildLayoutImmediate(content);
                 }
                 SliceTo(settingsPanelGo.GetComponent<Image>(), PanelDesignW, PanelDesignH);

@@ -7,7 +7,9 @@
 //   R 重播  A 自动  J 已播放剧本  X 跳过剧本  N 下一个剧本  B 随机剧本  L 切语言  V 切画幅  S 抓帧  H 收起 HUD
 //   G 图鉴  M 设置（右上角菱形键同效；弹窗内 Esc = 取消）
 //   首页（OpenGalleryOnStart=true 时以首页开场，不再自动开图鉴）：CG鉴赏 → 进图鉴、
-//             设置 → 首页内嵌 4 轨音量子页（Esc=取消）、角色鉴赏 → 未实现提示（Toast/横幅）。
+//             设置 → 首页内嵌设置子页：4 轨音量（Esc=取消）+ 播放小节（F3 帧率 30/60/120、
+//             F4 自动时点击推进 —— 两项按下即生效即持久化，键 tkfm.cg.player.v1.*）、
+//             角色鉴赏 → 未实现提示（Toast/横幅）。
 //             首页前台时输入整体不透传、Esc 无操作（不退出程序）；
 //             图鉴 Esc 且无剧本在手 = 回首页（播放中按 G 打开的图鉴 Esc 仍直接关闭回播放）
 //   对白框右下三个按钮 = ▶ 自动 / SKIP 跳过剧本 / ≡ 已播放剧本（原版 UI_Avg 的 BtnAuto/BtnSkip/BtnLog）
@@ -125,6 +127,15 @@ namespace TkfmPlayer
                 OnSkip = SkipScript,
             };
 
+            // F3/F4：播放档位只在非无头时读取与应用 —— 无头批跑的逐 pc 对账基线不能被
+            // targetFrameRate 设置扰动（它不影响 Time.timeScale 的逻辑时钟，但别动就是了），
+            // CLI 也不建 UI；ClickAdvancesInAuto 对无头无意义（无头不点击、推进门直接短路）。
+            if (!Headless)
+            {
+                SetTargetFps(PlayerPrefs.GetInt(CgHomeUi.PrefFps, CgHomeUi.DefaultFps));
+                SetClickAdvancesInAuto(PlayerPrefs.GetInt(CgHomeUi.PrefClickAdv, CgHomeUi.DefaultClickAdv) != 0);
+            }
+
             // CG 图鉴（非无头）。是否自动打开由 OpenGalleryOnStart 控制；
             // 编辑器菜单「播放指定剧本」会置 false，直接看片，按 G 仍可打开。
             if (!Headless)
@@ -152,6 +163,8 @@ namespace TkfmPlayer
                         Gallery.Open();
                         Settings.HideMenu(false);   // 菜单键联动照旧；图鉴在前台时 Update 每帧会再隐藏
                     };
+                    Home.OnFpsChanged = SetTargetFps;                     // F3：帧率三段按钮（立即生效+持久化）
+                    Home.OnClickAdvanceChanged = SetClickAdvancesInAuto;  // F4：自动时点击推进开关（同上）
                     Home.Show();
                 }
                 Settings.HideMenu(Gallery.Visible);
@@ -569,6 +582,45 @@ namespace TkfmPlayer
             Runner.AbortScript();
             Runner.TryConsumeScriptEnd(out var kind);
             HandleScriptEnd(kind ?? "skipped");
+        }
+
+        // ================================================================ F3/F4 播放档位
+
+        /* F3：应用目标帧率档位（30/60/120，120 是游戏原本没有的档位，理论上由
+         * targetFrameRate 实现）。为什么必须显式关 vsync：Android 默认
+         * QualitySettings.vSyncCount=1 时 Application.targetFrameRate 会被垂直同步
+         * 屏蔽（引擎口径：vsync 开启时 targetFrameRate 不生效），三档要各自生效
+         * 就必须先 vSyncCount=0 再设目标帧率。
+         * 真机验证手段：本日志的 screenRefresh 是屏幕物理刷新率，与 HUD 的 fps 读数
+         * （H 键）对照即可确认 120 档在当前设备上是否真的达成 —— 屏幕只有 60Hz 时
+         * targetFrameRate=120 实际只会跑到 60。无头批跑不应用（对账基线不受影响）。
+         * 持久化键 CgHomeUi.PrefFps（tkfm.cg.player.v1.fps，默认 60）。 */
+        public void SetTargetFps(int fps)
+        {
+            int v = CgHomeUi.SnapFps(fps);
+            if (!Headless)
+            {
+                QualitySettings.vSyncCount = 0;
+                Application.targetFrameRate = v;
+                // RefreshRate 不是 IFormattable，直接 {…:F1} 会在合成日志时抛 FormatException，
+                // 手动换算成小数 Hz。
+                var rr = Screen.currentResolution.refreshRateRatio;
+                Log($"[fps] target={v} screenRefresh={(rr.numerator / (double)rr.denominator):F1}Hz");
+            }
+            PlayerPrefs.SetInt(CgHomeUi.PrefFps, v);
+            PlayerPrefs.Save();
+        }
+
+        /* F4：自动播放时点击是否仍推进剧本。立即写 Runner（Runner 未建时只持久化，
+         * Start 里 Runner 创建后会再读一次键）；Home 的开关回调直接接本方法。
+         * 持久化键 CgHomeUi.PrefClickAdv（tkfm.cg.player.v1.clickAdv，1=是[默认]/0=否），
+         * 与音量键 tkfm.cg.settings.v1.* 分开。 */
+        public void SetClickAdvancesInAuto(bool on)
+        {
+            if (Runner != null) Runner.ClickAdvancesInAuto = on;
+            PlayerPrefs.SetInt(CgHomeUi.PrefClickAdv, on ? 1 : 0);
+            PlayerPrefs.Save();
+            Log($"[clickAdv] 自动时点击推进 = {(on ? "ON" : "OFF")}");
         }
 
         /* F1：播放终态（natural / fade-do-stop / skipped / load-failed / jump-failed /

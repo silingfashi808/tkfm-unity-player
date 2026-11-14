@@ -2,6 +2,11 @@
 // headless（无音频设备/无头验收）下不加载、不播放，语音时长用 manifest.audio 的实测值。
 // 【B3 2026-11-11】op29 是真值里的"登记表"（DoSetSoundByPos 只写 mSoundByPosDic），
 // 由 CG 骨架的动画事件 SE_0N 触发 → 随机取区间内一个音效播一次；不再是"开一条循环轨"。
+// 【F5 2026-11-14】循环轨音量链按反汇编真值对齐（work/out/disasm_loop_voice/）：
+// op30 循环人声走"环绕音效"轨（=游戏 LoopVoiceVol，不含角色声分量），
+// op31 循环音效走"音效"轨（=SEVol，不再用自造的 0.7 基数）；滑条改动经
+// SetVolume→ApplyAll 即时作用于在途循环源（对齐 UI_Avg.OnLoopVoiceChanged @0x21724dc
+// 遍历 mLoopVoiceBoxDic 逐盒 SpVol=新值×0.01 + ChangeVol 的即时性）。
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -60,7 +65,21 @@ namespace TkfmPlayer
 
         // ---- 分轨音量总线（游戏 UI_Avg.CanvasSetting 的 5 条轨）----
         // master 乘在所有轨之上；muted 直接把增益归零（不用 AudioListener.pause，
-        // 那个是图鉴的暂停语义）。所有 AudioSource 都登记在 live 里，改音量即时生效。
+        // 那个是图鉴的暂停语义）。所有 AudioSource 都登记在 live 里，改音量即时生效
+        // （对齐真值 SoundBox 的 Observable 订阅：SoundBox.Awake @0x24fa5c0 → Subscribe，
+        //   OnSEVol/OnVoiceVol/OnVolume 落地即 ChangeVol）。
+        //
+        // 【F5 2026-11-14 音量链定案（RVA 见各 op 注释）】游戏 5 行滑条：
+        //   Vol(master) / BGM / Sound(音效=se) / Voice(角色声=voice) / Surround(环绕音效=ambient)。
+        // SoundBox.get_RealVol @0x24fa4a8：volume = base × AudioSys.mMainVolume(0x48) × mFadeFactor(0x34)，
+        //   base = UseSpVol(0x5f) ? SpVol(0x60) : (GFunction.IsVoice(id) ? mVoiceVol(0x30) : mVol(0x2c))；
+        // mVol 由 Sound observable 实时喂（=SEVol），mVoiceVol 由 Voice observable 实时喂（=VoiceVol）。
+        // 由此：
+        //   op30 循环人声 → Track.Ambient（环绕音效）：PlayLoopVoice3D @0x216bf14 置
+        //     UseSpVol=true(0x216c20c strb #1,[x22,#0x5f])、SpVol=GPlayerPrefs.get_AvgLoopVol
+        //     (0x216c210 bl 0x285b040; 0x216c214 str s0,[x22,#0x60])——**不受角色声滑条影响**；
+        //   op31 循环音效 → Track.Se（音效）：PlayLoopSound @0x216c298 不碰 SpVol/UseSpVol，
+        //     base = mVol = SEVol——**不挂 ambient 轨**（web main.js 的旧口径 op31→ambient 是错的）。
         public const int TrackCount = 5;
         public enum Track { Master = 0, Bgm = 1, Se = 2, Voice = 3, Ambient = 4 }
         public static readonly string[] TrackKeys = { "master", "bgm", "se", "voice", "ambient" };
@@ -359,7 +378,14 @@ namespace TkfmPlayer
 
         /// <summary>op30 PlayLoopVoice3D(voiceID, actorIdx)：真值 @0x216bf14。
         /// voiceID &gt;= 100001 → 起播 3D 循环人声；其余（含 0）→ **淡停**当前循环人声
-        /// （<c>SoundBox.FadeStop</c> @0x216c100），不是"播 se&lt;voiceID&gt;"。</summary>
+        /// （<c>SoundBox.FadeStop</c> @0x216c100），不是"播 se&lt;voiceID&gt;"。
+        ///
+        /// 【F5 音量真值】轨 = **Ambient（环绕音效滑条）**，基数 1：
+        /// 真值置 UseSpVol=true（@0x216c20c `strb w8(=1),[x22,#0x5f]`）、
+        /// SpVol = GPlayerPrefs.get_AvgLoopVol（@0x216c210 `bl 0x285b040`；@0x216c214
+        /// `str s0,[x22,#0x60]`，持久化键 "LoopVoiceVol"=环绕音效滑条×GConst.DIV_100(0.01)），
+        /// get_RealVol @0x24fa4a8 对 UseSpVol 盒子只取 SpVol——**不含角色声（Voice）分量**，
+        /// 最终 = AvgLoopVol × AudioSys.mMainVolume × FadeFactor。</summary>
         public void PlayLoopVoice(int id)
         {
             if (id < 100001)
@@ -370,13 +396,21 @@ namespace TkfmPlayer
             }
             var r = data.ResolveVoice($"se{id}");
             if (r == null) { LogFn($"[loop-voice] se{id} 无音频文件"); return; }
-            PlayLoopInternal("voice", r, 1f);
+            PlayLoopInternal("voice", r);
         }
 
         /// <summary>op31 PlayLoopSound(soundID, layer)：真值 @0x216c298。
         /// soundID &gt;= 1 → 在该 layer 的 SoundBox 上 Loop(true) + PlaySound；
         /// soundID &lt; 1 → 对该 layer 的 SoundBox FadeStop。
-        /// 播放器只维护一条 'se' 轨（layer 维度见文档 §B3-次要缺陷：语料 layer 恒 0/缺省）。</summary>
+        /// 播放器只维护一条 'se' 轨（layer 维度见文档 §B3-次要缺陷：语料 layer 恒 0/缺省）。
+        ///
+        /// 【F5 音量真值】轨 = **Se（音效滑条）**，基数 1：真值全程不碰 SpVol/UseSpVol
+        /// （0x216c298..0x216c4f8 无任何 GPlayerPrefs/SpVol 访问；GetIndependentSoundBox
+        /// @0x216c438 后直接 Loop+PlaySound_3），get_RealVol 走 mVol(0x2c) 分支
+        /// （soundID&lt;100000 → GFunction.IsVoice @0x267a524 为假），mVol 由
+        /// Sound observable 实时喂 SEVol（SoundBox.OnSEVol @0x24fb2fc `str s0,[x0,#0x2c]`）。
+        /// 即 op31 音量 = SEVol × master × FadeFactor——**不挂环绕音效轨**
+        /// （web main.js 的 0.7 基数 + ambient 轨都是自造，游戏无此系数）。</summary>
         public void PlayLoopSound(int id)
         {
             if (id < 1)
@@ -387,10 +421,14 @@ namespace TkfmPlayer
             }
             var r = data.ResolveSfx($"se{id}");
             if (r == null) { LogFn($"[loop-se] se{id} 无音频文件"); return; }
-            PlayLoopInternal("se", r, 0.7f);
+            PlayLoopInternal("se", r);
         }
 
-        void PlayLoopInternal(string key, string rel, float vol)
+        /// <summary>循环槽 → 分轨映射（F5 真值）："voice"(op30 循环人声) → Ambient(环绕音效)，
+        /// "se"(op31 循环音效) → Se(音效)。见 PlayLoopVoice/PlayLoopSound 的 RVA 注释。</summary>
+        public static Track LoopTrackOf(string key) => key == "voice" ? Track.Ambient : Track.Se;
+
+        void PlayLoopInternal(string key, string rel)
         {
             if (!Enabled) { LogFn($"[loop-{key}] (headless 记账: {rel})"); return; }
             int g = gen;
@@ -401,7 +439,10 @@ namespace TkfmPlayer
                 // 期间被 stop 过（或又被新的 start 顶掉）→ 这条落地作废
                 if (CurrentReq(key) != req) return;
                 StopLoopInternal(key, bumpReq: false);   // 同一槽只留一条音源
-                var src = NewSource(vol, true, key == "voice" ? Track.Voice : Track.Ambient);
+                // 基数恒 1：真值 SoundBox 基数只有 UseSpVol?SpVol:mVol 两档（get_RealVol
+                // @0x24fa4a8），op30 的"环绕音效"已体现在 Ambient 轨、op31 的"音效"已在 Se 轨；
+                // 且 PlaySound @0x24f682c 每次 str 1.0 → FadeFactor(0x34) 复位，无内建衰减系数。
+                var src = NewSource(1f, true, LoopTrackOf(key));
                 src.clip = clip;
                 if (key == "voice") loopVoiceDuck = 1f;  // 新循环人声从满音量起（真值 PlaySound 会把 FadeFactor 复位 1）
                 ApplyDuck(key, src);
@@ -523,16 +564,19 @@ namespace TkfmPlayer
             lastTick = now;
 
             // op30 循环人声闪避：句语音在播 → 压到 0，语音播完 → 复原 1。
-            // 真值是 FadeoutLoopVoice（起播时置 TargetFadeFactor=0）+ UI_Avg.Update（!IsVoicePlaying 时置 1），
-            // 由 SoundBox 的 DOTween 做平滑；这里用 0.3s 线性逼近同一效果。
+            // 真值是 FadeoutLoopVoice @0x216d8f0（起播时置 TargetFadeFactor=0，只压当前角色槽）
+            // + UI_Avg.Update @0x2162910（!IsVoicePlaying 时对全部循环人声槽置 1）；
+            // SoundBox.UpdateTargetFadeVol @0x24fa860 每帧 mFadeFactor ± GData.mTimeDeltaTime
+            // （@GData+0xe78 → 每秒 1.0 的线性逼近），到位后 mTargetFadeFactor=-10 锁存。
+            // 这里用同一速率（1.0/秒）线性逼近同一效果。
             if (loopSources.TryGetValue("voice", out var lv) && lv != null)
             {
                 bool talking = (voiceSource != null && voiceSource.isPlaying)
                             || (voice3DSource != null && voice3DSource.isPlaying);
                 float target = talking ? 0f : 1f;
-                if (Mathf.Abs(loopVoiceDuck - target) > 0.001f)
+                if (Mathf.Abs(loopVoiceDuck - target) > 0.0001f)
                 {
-                    loopVoiceDuck = Mathf.MoveTowards(loopVoiceDuck, target, (float)(dtMs / 1000.0 / 0.3));
+                    loopVoiceDuck = Mathf.MoveTowards(loopVoiceDuck, target, (float)(dtMs / 1000.0));
                     SetFade(lv, loopVoiceDuck);
                 }
             }

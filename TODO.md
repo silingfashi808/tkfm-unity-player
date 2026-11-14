@@ -265,11 +265,29 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
 ### F3 提供帧率选择（30 / 60 / 120）
 - 30、60、120 fps 三档可选。
 - 120 是游戏原本没有的档位，但理论上可通过 `Application.targetFrameRate` 实现（需确认设备屏幕刷新率与 Unity 在该机型上的实际上限）。
-- 状态：待实现（需先验证 120 在真机是否真能达成）。
+- 状态：**已实现（2026-11-14，PC 侧验收）**。首页设置子页「帧率」三段按钮（默认 60），
+  `vSyncCount=0 + Application.targetFrameRate` 应用（vsync 开启时 targetFrameRate 不生效），
+  持久化 `tkfm.cg.player.v1.fps`；应用时日志打 `target / screenRefresh`，配合 HUD fps 读数
+  即真机验证 120 档的手段（真机实测待做）。
 
 ### F4 新增配置：自动模式下开启/关闭「点击推进」
 - 自动播放（Auto）时，点击是否仍然推进剧本可配置。
-- 状态：待实现。
+- 状态：**已实现（2026-11-14，PC 侧验收）**。首页设置子页「自动时点击推进」开关（默认 ON），
+  持久化 `tkfm.cg.player.v1.clickAdv`；门在 `CgRunner.Advance()`（打字补全保留、只拦"已打完→下一句"），
+  自动定时器走 `AdvanceByAutoTimer` 绕过点击门（否则 auto 会把自己拦死）。快进长按不受影响。
+
+### F5 环绕音效对齐游戏真值
+- 反汇编定案（`work/tools/disasm_loop_voice.py` → `work/out/disasm_loop_voice/`，37 个 asm）：
+  环绕音效滑条 = `LoopVoiceVol`，**只**乘 op30 循环人声（`SoundBox.get_RealVol @0x24fa4a8` 的
+  UseSpVol 分支短路了角色声分量）；op31 循环音效走音效链（SEVol）、基数恒 1（游戏无 0.7 系数，
+  web main.js 的 op31→ambient+0.7 是自造口径，web 侧待对齐）；闪避线性 1.0/秒、句尾全员复原、
+  到位锁存（`UpdateTargetFadeVol @0x24fa860`）；dump.cs:55864 的类是划船小游戏 `UI_Rowing`
+  （复制了 AVG 设置面板，写同一份持久化）。
+- 状态：**已实现（2026-11-14，PC 侧验收）**。op30 → Track.Ambient、op31 → Track.Se、基数 1、
+  滑条即时更新在途循环源、闪避速率对齐；CgPlayerProbe +11 项（239/239 PASS）。
+  **遗留 F5b（下一轮）**：空间化未复刻——游戏循环语音/Play3DVoice/CG 事件音效按角色或槽位
+  Transform 走 3D SoundBox（逐角色盒 + `mVoiceRollOff @0x2D0` 距离衰减），Unity 恒
+  `spatialBlend=0` 二维平铺；见 `work/player/docs/unity-vs-disasm-cg-playback.md` 差异表。
 
 ---
 
