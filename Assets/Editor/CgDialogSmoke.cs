@@ -327,9 +327,11 @@ public static class CgDialogSmoke
                   $"{(dlg.SkipOkSprite != null ? dlg.SkipOkSprite.name : "null")}");
             var titleT = dlg.SkipTitleText;
             Check("skip-title-truth", titleT != null && titleT.fontSize == 60
-                  && ColorUtility.ToHtmlStringRGB(titleT.color) == "4D4785" && titleT.text == "确认",
+                  && ColorUtility.ToHtmlStringRGB(titleT.color) == "4D4785" && titleT.text == "",
+                  // 2026-11-14：prefab 原文 '確認@11001@' 是开发期残留，实际游戏运行时标题不显示
+                  //（编辑器实测照翻"确认"会多出一行大字）→ 节点保留、文本置空
                   titleT != null
-                      ? $"{titleT.text} {titleT.fontSize} {ColorUtility.ToHtmlStringRGB(titleT.color)}"
+                      ? $"(空){titleT.fontSize} {ColorUtility.ToHtmlStringRGB(titleT.color)}"
                       : "null");
             var bodyT = dlg.SkipBodyText;
             Check("skip-body-truth", bodyT != null && bodyT.fontSize == 48

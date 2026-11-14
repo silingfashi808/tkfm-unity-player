@@ -91,9 +91,12 @@ namespace TkfmPlayer
 
         /* 文案：prefab m_Text 原文（dump）—— TitleText '確認@11001@'、正文 Text '@30181@'、
          * BtnClose '取消@11311\r@'、BtnOk '確定@11310@'。@n@ 是游戏 UI 字符串表键（stringdata 包），
-         * text/*.json 是剧本台词表（无 30181）；literal 部分（確認/取消/確定）是可读原文，
-         * 简体中文按语义翻译，正文表键不可得按语义补。 */
-        const string SkipTitleStr = "确认";
+         * text/*.json 是剧本台词表（无 30181）。
+         * 标题：'確認@11001@' 是开发期残留文本 + 表键 —— 实际游戏运行时标题不显示
+         * （编辑器 Simulator 实测我们照翻"确认"后弹窗多出一行大字，与游戏不符），
+         * 节点保留、文本置空。其余 literal 部分（取消/確定）按语义翻成简体中文，
+         * 正文表键不可得按语义补。 */
+        const string SkipTitleStr = "";
         const string SkipBodyStr = "要跳过本段剧情吗？";
         const string SkipCloseStr = "取消";
         const string SkipOkStr = "确定";
@@ -615,10 +618,13 @@ namespace TkfmPlayer
             bi.color = Color.white;                    // UISprite m_Color (1,1,1,1)
             bi.raycastTarget = true;
 
-            // TitleText：顶部中心 600×110 @(0,-86)，60 号 #4D4785，MiddleCenter（dump 原值）。
+            // TitleText：顶部中心锚点(0.5,1) 600×110 @(0,-86)，60 号 #4D4785，MiddleCenter（dump 原值）。
+            // 2026-11-14 修正：此前漏传 anchorPoint 落在默认 (0.5,0.5)，标题掉到面板中部
+            //（截图可见"确认"悬在正文下方）——虽然文本已置空不可见，锚点仍按 dump 对齐。
             skipTitle = NewText("TitleText", skipPanelRect, SkipTitleSize, SkipTitleColor,
                                 TextAnchor.MiddleCenter, new Vector2(0f, SkipTitleY),
-                                new Vector2(SkipTitleW, SkipTitleH), new Vector2(0.5f, 1f));
+                                new Vector2(SkipTitleW, SkipTitleH), new Vector2(0.5f, 1f),
+                                new Vector2(0.5f, 1f));
             skipTitle.text = SkipTitleStr;
             // 正文 Text：中心 1242×200 @(0,30)，48 号 #4F4C72，m_LineSpacing=1.35。
             skipBody = NewText("Text", skipPanelRect, SkipBodySize, SkipBodyColor,
