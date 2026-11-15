@@ -104,7 +104,7 @@ namespace TkfmPlayer
             EnsureUi();
             root.SetActive(true);
             SetMessage(message);
-            SetStatus("");
+            ClearStatus();   // SetStatus("") 是 no-op，必须显式清（结果页不能残留上一步的进度文字）
             primaryLabel.text = buttonText;
             primary.onClick.RemoveAllListeners();
             confirmed = false;
@@ -131,12 +131,19 @@ namespace TkfmPlayer
             message.text = msg;
         }
 
-        /// <summary>进度/错误文字。</summary>
+        /// <summary>进度/错误文字（空串忽略——进度回调里常见空帧，避免覆盖成空白闪烁）。</summary>
         public static void SetStatus(string msg)
         {
             if (string.IsNullOrEmpty(msg)) return;
             EnsureUi();
             status.text = msg;
+        }
+
+        /// <summary>显式清空状态行（结果页进入时用；SetStatus("") 是 no-op，清不掉残留）。</summary>
+        public static void ClearStatus()
+        {
+            EnsureUi();
+            if (status != null) status.text = "";
         }
 
         public static void Hide()

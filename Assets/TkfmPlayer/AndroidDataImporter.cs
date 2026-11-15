@@ -77,6 +77,15 @@ namespace TkfmPlayer
             Mode = mode;
             try
             {
+                // 先清掉上一轮的 STATE/DETAIL/DONE：startActivity 是异步的，透明 Activity
+                // onCreate 里的重置来不及跑，轮询端（WaitForResult）可能立刻读到上一轮的
+                // done——实测 2026-11-15 真机第二轮导入把第一轮的 zip 当成了本轮结果。
+                using (var jc = new AndroidJavaClass(JavaClass))
+                {
+                    jc.SetStatic("STATE", "idle");
+                    jc.SetStatic("DETAIL", "");
+                    jc.SetStatic("DONE", 0L);
+                }
                 using (var up = new AndroidJavaClass("com.unity3d.player.UnityPlayer"))
                 using (var act = up.GetStatic<AndroidJavaObject>("currentActivity"))
                 using (var intent = new AndroidJavaObject("android.content.Intent"))
