@@ -1,0 +1,216 @@
+{
+ "source": "uis.bundle / UI_Avg.prefab",
+ "sprites": {
+  "dialogBack": {
+   "file": "ui_avg_talk_back.png",
+   "name": "UIbak_002",
+   "atlas": "UI_Bak_O_rgb",
+   "w": 60,
+   "h": 548,
+   "border": [
+    20,
+    3,
+    20,
+    540
+   ],
+   "rect": [
+    21.0,
+    0.0,
+    60.0,
+    548.0
+   ],
+   "node": "CanvasTextBack"
+  },
+  "btnAuto": {
+   "file": "ui_avg_btn_auto.png",
+   "name": "UIbtn_002",
+   "atlas": "UI_Btn_O_rgb",
+   "w": 58,
+   "h": 48,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "rect": [
+    1735.0,
+    432.0,
+    58.0,
+    48.0
+   ],
+   "node": "CanvasTextBack/BtnAuto/Icon"
+  },
+  "btnLog": {
+   "file": "ui_avg_btn_log.png",
+   "name": "UIbtn_004",
+   "atlas": "UI_Btn_O_rgb",
+   "w": 58,
+   "h": 48,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "rect": [
+    1038.0,
+    834.0,
+    58.0,
+    48.0
+   ],
+   "node": "CanvasTextBack/BtnLog/Icon"
+  },
+  "btnSkip": {
+   "file": "ui_avg_btn_skip.png",
+   "name": "UIbtn_049",
+   "atlas": "UI_Btn_O_rgb",
+   "w": 106,
+   "h": 48,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "rect": [
+    931.0,
+    834.0,
+    106.0,
+    48.0
+   ],
+   "node": "CanvasTextBack/BtnSkip/Icon"
+  },
+  "btnVoice": {
+   "file": "ui_avg_btn_voice.png",
+   "name": "UIbtn_028",
+   "atlas": "UI_Btn_O_rgb",
+   "w": 58,
+   "h": 48,
+   "border": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "rect": [
+    1097.0,
+    834.0,
+    58.0,
+    48.0
+   ],
+   "node": "CanvasLog/Viewport/Content/TextObj/BtnVoice/Icon"
+  },
+  "scrollHandle": {
+   "file": "ui_avg_scroll_handle.png",
+   "name": "UIbak_022",
+   "atlas": "UI_Bak_O_rgb",
+   "w": 24,
+   "h": 24,
+   "border": [
+    10,
+    10,
+    10,
+    10
+   ],
+   "rect": [
+    46.0,
+    1090.0,
+    24.0,
+    24.0
+   ],
+   "node": "CanvasLog/Scrollbar Vertical/Sliding Area/Handle"
+  },
+  "btnSquare": {
+   "file": "ui_avg_btn_square.png",
+   "name": "UIbtn_007",
+   "atlas": "UI_Btn_O_rgb",
+   "w": 108,
+   "h": 108,
+   "border": [
+    50,
+    86,
+    50,
+    18
+   ],
+   "rect": [
+    289.0,
+    1739.0,
+    108.0,
+    108.0
+   ],
+   "node": "CanvasTextBack/Btn*/UISprite"
+  }
+ },
+ "colors": {
+  "name": "#E5A9D3",
+  "body": "#FFFFFF",
+  "outline": "rgba(0,0,0,0.500)",
+  "logMask": "rgba(0,0,0,0.784)"
+ },
+ "font": {
+  "name": "NotoSansCJKtc-Medium",
+  "fontNames": [
+   "Noto Sans CJK TC"
+  ],
+  "pathId": -6266439097423492187
+ },
+ "layout": {
+  "designWidth": 1242,
+  "talkWidth": 1844,
+  "talkHeight": 800,
+  "name": {
+   "x": -520,
+   "y": 106,
+   "w": 400,
+   "h": 60,
+   "fontSize": 54
+  },
+  "body": {
+   "x": -520,
+   "y": 40,
+   "w": 1050,
+   "h": 220,
+   "fontSize": 48,
+   "lineSpacing": 1.2
+  },
+  "buttons": {
+   "auto": {
+    "x": 230,
+    "y": 104,
+    "w": 100,
+    "h": 90,
+    "iconW": 58,
+    "iconH": 48,
+    "iconScale": 1.2
+   },
+   "skip": {
+    "x": 360,
+    "y": 104,
+    "w": 100,
+    "h": 90,
+    "iconW": 127,
+    "iconH": 58,
+    "iconScale": 1.0
+   },
+   "log": {
+    "x": 490,
+    "y": 104,
+    "w": 100,
+    "h": 90,
+    "iconW": 58,
+    "iconH": 48,
+    "iconScale": 1.2
+   }
+  },
+  "log": {
+   "left": 89,
+   "right": 103,
+   "top": 120,
+   "bottom": 140,
+   "nameSize": 54,
+   "bodySize": 48,
+   "entryGap": 64
+  }
+ }
+}

@@ -1,0 +1,228 @@
+{
+  "source": "uis.bundle / UI_Avg (CanvasButton.BtnMenu + CanvasSetting)",
+  "sprites": {
+    "menu": {
+      "file": "ui_btn_menu.png",
+      "name": "UIbtn_001",
+      "atlas": "UI_Btn_O_rgb",
+      "w": 174,
+      "h": 174,
+      "border": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "rect": [
+        666.0,
+        1109.0,
+        174.0,
+        174.0
+      ]
+    },
+    "panel": {
+      "file": "ui_bak_panel.png",
+      "name": "UIbak_045",
+      "atlas": "UI_Bak_O_rgb",
+      "w": 250,
+      "h": 250,
+      "border": [
+        123,
+        123,
+        123,
+        123
+      ],
+      "rect": [
+        82.0,
+        1723.0,
+        250.0,
+        250.0
+      ]
+    },
+    "row": {
+      "file": "ui_bak_row.png",
+      "name": "UIbak_039",
+      "atlas": "UI_Bak_O_rgb",
+      "w": 48,
+      "h": 48,
+      "border": [
+        23,
+        23,
+        23,
+        23
+      ],
+      "rect": [
+        21.0,
+        1399.0,
+        48.0,
+        48.0
+      ]
+    },
+    "white": {
+      "file": "ui_bak_white.png",
+      "name": "UIbak_001",
+      "atlas": "UI_Bak_O_rgb",
+      "w": 24,
+      "h": 24,
+      "border": [
+        10,
+        10,
+        10,
+        10
+      ],
+      "rect": [
+        46.0,
+        1115.0,
+        24.0,
+        24.0
+      ]
+    },
+    "handle": {
+      "file": "ui_bak_handle.png",
+      "name": "UIbak_026",
+      "atlas": "UI_Bak_O_rgb",
+      "w": 72,
+      "h": 72,
+      "border": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "rect": [
+        329.0,
+        972.0,
+        72.0,
+        72.0
+      ]
+    },
+    "toggle": {
+      "file": "ui_btn_toggle.png",
+      "name": "UIbtn_007",
+      "atlas": "UI_Btn_O_rgb",
+      "w": 108,
+      "h": 108,
+      "border": [
+        50,
+        86,
+        50,
+        18
+      ],
+      "rect": [
+        289.0,
+        1739.0,
+        108.0,
+        108.0
+      ]
+    },
+    "toggleOn": {
+      "file": "ui_btn_toggle_on.png",
+      "name": "UIbtn_007",
+      "atlas": "UI_Btn_O_rgb",
+      "w": 108,
+      "h": 108,
+      "border": [
+        50,
+        86,
+        50,
+        18
+      ],
+      "rect": [
+        289.0,
+        1739.0,
+        108.0,
+        108.0
+      ]
+    },
+    "apply": {
+      "file": "ui_btn_apply.png",
+      "name": "UIbtn_006",
+      "atlas": "UI_Btn_O_rgb",
+      "w": 418,
+      "h": 108,
+      "border": [
+        230,
+        0,
+        180,
+        0
+      ],
+      "rect": [
+        401.0,
+        624.0,
+        418.0,
+        108.0
+      ]
+    },
+    "cancel": {
+      "file": "ui_btn_cancel.png",
+      "name": "UIbtn_005",
+      "atlas": "UI_Btn_O_rgb",
+      "w": 418,
+      "h": 108,
+      "border": [
+        230,
+        0,
+        180,
+        0
+      ],
+      "rect": [
+        820.0,
+        624.0,
+        418.0,
+        108.0
+      ]
+    }
+  },
+  "colors": {
+    "title": "#4D4785",
+    "label": "#4F4C72",
+    "value": "#4F4C72",
+    "blue": "#2EBAF8",
+    "btnText": "#303030",
+    "panelText": "#FFFFFF",
+    "rowTint": "rgba(77,71,133,0.071)",
+    "trackTint": "rgba(0,0,0,0.196)",
+    "lineTint": "rgba(112,112,112,0.502)",
+    "mask": "rgba(0,0,0,0.502)"
+  },
+  "layout": {
+    "refWidth": 1142,
+    "panelHeightPx": 2060,
+    "menuSize": [
+      174,
+      174
+    ],
+    "menuOffset": [
+      -117,
+      -200
+    ],
+    "rowSize": [
+      1026,
+      72
+    ],
+    "rowToggleSize": [
+      1000,
+      72
+    ],
+    "sliderHandle": 60,
+    "bottomBtnSize": [
+      416,
+      108
+    ],
+    "bottomBtnOffsetX": 275,
+    "tracks": [
+      "master",
+      "bgm",
+      "se",
+      "voice",
+      "ambient"
+    ],
+    "trackLabels": [
+      "主音量",
+      "BGM",
+      "音效",
+      "角色声",
+      "环绕音效"
+    ]
+  }
+}

@@ -1,0 +1,1141 @@
+// 设备端解析管线 · 编排器（import_parse_pipeline_plan_2026-11-15.md §二 P1..P9）。
+//
+// 目标形态：用户只传原始游戏资产（更新包 zip / files/data 目录 / tkfm.zip），
+// 导入完成后 app 自己解析生成播放器所需数据，重启即播 —— 全程零 PC 工具参与。
+// 产物写回 dataRoot 的 PC 管线同一布局：
+//   scripts/savg<id>.json  avgdata.json  text/<lang>.json  text/charnames_<lang>.json
+//   gallery.json  gallery/chars|cgpreviews/*.png  avgbg/*.png  manifest.json（合并）
+//   pipeline_report.json（家族自检 + 覆盖率）  pipeline_state.json（幂等基线）
+//
+// 线程模型（计划 §六）：
+//   - AssetBundle/Texture/ReadPixels 必须**主线程**：协程逐 bundle 泵（每帧让步）；
+//   - 纯字节解析（savg/PacketData/gallery 组装/写盘）在 worker 线程；
+//   - 图像导出 GPU 合成（Blit→ReadPixels→EncodeToPNG），**每个 bundle 只加载一次**，
+//     每帧限量防卡顿。
+//
+// 幂等：pipeline_state.json 记录数据源 bundle 的 CRC32；源没变 → 跳过 JSON 写盘 /
+// 音频名表重扫；图像导出按"目标文件存在"跳过。ForceRedo 全量重跑。
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using UnityEngine;
+
+namespace TkfmPlayer
+{
+    public sealed class CgPipelineOptions
+    {
+        public bool ForceRedo;                  // 忽略状态基线全量重跑
+        public bool SkipImages;                 // 跳过 P8/P9 图像导出（对账跑批：只验数据面）
+        public bool SkipManifestPages;          // 跳过 P5 页索引补全（L2a 已跑过/对账跑批）
+        public string[] Languages = { "jp", "tc", "sc", "en", "kr" };
+        public int ImagesPerFrame = 6;          // GPU 导出每帧上限
+        public Action<string> Log;
+    }
+
+    public sealed class CgPipelineReport
+    {
+        public Dictionary<string, int> Families = new Dictionary<string, int>();
+        public List<string> FamilyNotes = new List<string>();      // 缺失家族的影响说明
+        public int ScriptsParsed, ScriptsWritten, PageScripts, Pages, PagesAdded;
+        public long TextEntries; public int LanguagesWritten;
+        public int GalleryChars, GallerySlots, NativePreviews, Portraits;
+        public int AudioEntries, BgmEntries, AvgbgEntries;
+        public int AvgbgExported, PortraitExported, CgPreviewExported;
+        public List<string> Warnings = new List<string>();
+        public string Error;
+        public double Seconds;
+
+        public JObject ToJson()
+        {
+            return new JObject
+            {
+                ["generated"] = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                ["seconds"] = Math.Round(Seconds, 1),
+                ["families"] = JObject.FromObject(Families),
+                ["familyNotes"] = new JArray(FamilyNotes),
+                ["scripts"] = new JObject { ["parsed"] = ScriptsParsed, ["written"] = ScriptsWritten, ["page_scripts"] = PageScripts },
+                ["pages"] = new JObject { ["total"] = Pages, ["added_by_l2a"] = PagesAdded },
+                ["text"] = new JObject { ["entries"] = TextEntries, ["languages"] = LanguagesWritten },
+                ["gallery"] = new JObject { ["chars"] = GalleryChars, ["cgs"] = GallerySlots,
+                                            ["native"] = NativePreviews, ["portraits"] = Portraits },
+                ["audio"] = new JObject { ["entries"] = AudioEntries, ["bgm"] = BgmEntries },
+                ["avgbg"] = new JObject { ["names"] = AvgbgEntries, ["exported"] = AvgbgExported },
+                ["images"] = new JObject { ["avgbg"] = AvgbgExported, ["portraits"] = PortraitExported, ["cgpreviews"] = CgPreviewExported },
+                ["warnings"] = new JArray(Warnings),
+                ["error"] = Error ?? "",
+            };
+        }
+
+        /// <summary>§四 家族自检的"结果页一句话"（缺什么只禁能力不拒绝）。</summary>
+        public string SummaryLine()
+        {
+            if (Error != null) return "解析失败：" + Error;
+            string s = $"剧本 {ScriptsParsed} · 页 {Pages} · 图鉴 {GalleryChars}角色/{GallerySlots}CG · "
+                     + $"文本 {TextEntries}条/{LanguagesWritten}语言 · 音频名 {AudioEntries + BgmEntries}";
+            if (Warnings.Count > 0) s += $"\n注意 {Warnings.Count} 条（详见 pipeline_report.json）";
+            return s;
+        }
+    }
+
+    public static class CgDevicePipeline
+    {
+        public const string TAG = "[pipeline]";
+        const string StateFile = "pipeline_state.json";
+        const string ReportFile = "pipeline_report.json";
+        public const int StateVersion = 1;
+
+        // ============================================================ 入口
+
+        /// <summary>主线程协程入口（宿主 = CgUpdateImportFlow / 编辑器冒烟）。终态回调 done 一次。</summary>
+        public static IEnumerator Run(string dataRoot, CgPipelineOptions opt, CgPipelineReport report,
+                                      Action done = null)
+        {
+            return RunWrapped(dataRoot, opt, report, done);
+        }
+
+        // 迭代器里不能 yield 进带 catch 的 try —— 手动泵 RunInner，MoveNext 的异常在迭代器外接住。
+        static IEnumerator RunWrapped(string dataRoot, CgPipelineOptions opt, CgPipelineReport report, Action done)
+        {
+            opt = opt ?? new CgPipelineOptions();
+            report = report ?? new CgPipelineReport();
+            var sw = Stopwatch.StartNew();
+            Action<string> log = m => opt.Log?.Invoke(m);
+            Exception err = null;
+            var it = Flatten(RunInner(dataRoot, opt, report, log));
+            while (true)
+            {
+                bool moved;
+                try { moved = it.MoveNext(); }
+                catch (Exception e)
+                {
+                    err = e;
+                    report.Error = e.ToString();
+                    UnityEngine.Debug.LogError($"{TAG} 管线异常: {e}");
+                    moved = false;
+                }
+                if (!moved) break;
+                yield return it.Current;
+            }
+
+            report.Seconds = sw.Elapsed.TotalSeconds;
+            try
+            {
+                File.WriteAllText(Path.Combine(dataRoot, ReportFile),
+                    report.ToJson().ToString(Formatting.Indented), new UTF8Encoding(false));
+            }
+            catch (Exception e) { log($"{TAG} 报告写盘失败: {e.Message}"); }
+            if (err != null) log($"{TAG} FAIL {FirstLine(report.Error)}");
+            else log($"{TAG} done {report.SummaryLine()} ({report.Seconds:F1}s)");
+            done?.Invoke();
+        }
+
+        /// <summary>
+        /// 递归展开嵌套 IEnumerator（= Unity StartCoroutine 的嵌套协程语义）。
+        /// 宿主可能不是 Unity 协程（编辑器冒烟手动泵），RunInner 里的
+        /// `yield return StageX(...)` 必须在这里摊平，否则 stage 不会被执行。
+        /// </summary>
+        static IEnumerator Flatten(IEnumerator it)
+        {
+            var stack = new Stack<IEnumerator>();
+            stack.Push(it);
+            while (stack.Count > 0)
+            {
+                var top = stack.Peek();
+                if (!top.MoveNext())
+                {
+                    stack.Pop();
+                    continue;
+                }
+                if (top.Current is IEnumerator nested) stack.Push(nested);
+                else yield return top.Current;      // null = 让一帧（真宿主）；手动泵 = 继续
+            }
+        }
+
+        static string FirstLine(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            int i = s.IndexOfAny(new[] { '\r', '\n' });
+            return i < 0 ? s : s.Substring(0, i);
+        }
+
+        static IEnumerator RunInner(string dataRoot, CgPipelineOptions opt, CgPipelineReport report, Action<string> log)
+        {
+            string bundlesDir = Path.Combine(dataRoot, "bundles");
+            if (!Directory.Exists(bundlesDir))
+                throw new FileNotFoundException("数据根下没有 bundles/：" + dataRoot);
+
+            // ---- S0 扫族（§四 家族自检表）
+            var allBundles = Directory.GetFiles(bundlesDir, "*.bundle")
+                .Select(Path.GetFileName).OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+            var fams = Classify(allBundles);
+            foreach (var kv in fams) report.Families[kv.Key] = kv.Value.Count;
+            log($"{TAG} 家族: " + string.Join(" ", fams.Select(kv => kv.Key + "=" + kv.Value.Count)));
+            foreach (var need in RequiredFamilies)
+                if (!fams.TryGetValue(need.key, out var n) || n.Count == 0)
+                {
+                    report.Warnings.Add($"缺 {need.key} 家族：{need.impact}");
+                    report.FamilyNotes.Add($"{need.key}: {need.impact}");
+                    log($"{TAG} 缺家族 {need.key}（{need.impact}）——只禁能力不拒绝");
+                }
+
+            var state = LoadState(dataRoot);
+
+            // ---- S1 P5 页索引（L2a 全量化；无 manifest.json = 原始数据首次导入，先建骨架）
+            yield return StagePages(dataRoot, fams, opt, report, log);
+            var pageKeys = ReadPageKeys(dataRoot);
+            report.Pages = pageKeys.Count;
+
+            // ---- S2 P1 savg 反汇编
+            List<SavgScript> scripts = new List<SavgScript>();
+            yield return StageAvgdata(dataRoot, bundlesDir, fams, opt, report, state, log, scripts);
+            if (scripts.Count == 0)
+                log($"{TAG} 无 savg 剧本（无 avgdata 家族）——跳过 P2/P4");
+
+            // ---- S3/S4 stringdata + maindata（P3/P4 表）
+            var textTables = new TextTables();
+            yield return StageStringdata(dataRoot, bundlesDir, fams, opt, report, log, textTables);
+            var mainTables = new MainTables();
+            yield return StageMaindata(dataRoot, bundlesDir, fams, opt, report, log, mainTables);
+
+            if (scripts.Count > 0 && mainTables.CharRows != null && mainTables.Femdom != null && textTables.NamesSc != null)
+            {
+                // ---- S5 图像导出计划：charpics / cgpack / avgbg 的贴图名扫描（主线程）
+                var plan = new ImagePlan();
+                yield return ScanImageNames(bundlesDir, fams, plan, report, log);
+
+                // ---- S6 P2 + P4 gallery 组装（worker；native/portrait 按"确定会落盘"写入）
+                CgGalleryBuilder.PageScriptMap op16 = null;
+                int chars = 0, slots = 0;
+                var buildDone = new ManualResetEvent(false);
+                Exception workerErr = null;
+                var th = new Thread(() =>
+                {
+                    try
+                    {
+                        (op16, chars, slots) = BuildGallery(dataRoot, scripts, mainTables.CharRows,
+                            textTables.NamesSc, textTables.NamesJp, mainTables.Femdom, textTables.FemdomStr,
+                            textTables.TextSc, pageKeys, plan, log);
+                    }
+                    catch (Exception e) { workerErr = e; }
+                    finally { buildDone.Set(); }
+                }) { IsBackground = true, Name = "tkfm-gallery-build" };
+                th.Start();
+                while (!buildDone.WaitOne(100)) yield return null;
+                if (workerErr != null) throw new Exception("gallery 组装失败: " + workerErr.Message, workerErr);
+                report.GalleryChars = chars;
+                report.GallerySlots = slots;
+                report.NativePreviews = plan.Native.Count;
+                report.Portraits = plan.PortraitIds.Count;
+                report.PageScripts = op16.ByPage.Count;
+
+                // ---- S7 P6 音频名表（主线程逐包 GetAllAssetNames）
+                yield return StageAudio(dataRoot, bundlesDir, fams, opt, report, state, log);
+
+                // ---- S8 manifest 合并（P2 page_scripts + scripts 清单 + P8 avgbg 名表）
+                ManifestMerge(dataRoot, scripts, op16, pageKeys, plan.Avgbg.Keys.ToList(), report, log);
+
+                // ---- S9 P8 avgbg 导出（GPU）
+                yield return StageAvgbg(dataRoot, bundlesDir, plan, opt, report, log);
+
+                // ---- S10 P9 图鉴图片导出（GPU）→ gallery.json 字段复核
+                if (!opt.SkipImages)
+                    yield return StageGalleryImages(dataRoot, bundlesDir, plan, opt, report, log);
+
+                // ---- S11 P7 UI 素材就位（种子复制，见 CgUiSpriteExporter 头注：uis bundle
+                //      的内嵌 Sprite 用 Unity 运行时 API 读不到，C# 现场解析不可行）
+                yield return CgUiSpriteExporter.Export(dataRoot, report, log);
+            }
+            else if (scripts.Count == 0)
+            {
+                report.Warnings.Add("无剧本/表数据：图鉴与 page_scripts 未生成");
+            }
+
+            SaveState(dataRoot, state);
+        }
+
+        // 迭代器不能带 out 参数：表解析结果用可变 holder 传回
+        sealed class TextTables
+        {
+            public Dictionary<string, string> TextSc;
+            public Dictionary<int, string[]> NamesSc, NamesJp;
+            public Dictionary<int, string> FemdomStr;
+        }
+
+        sealed class MainTables
+        {
+            public Dictionary<int, CgCharRow> CharRows;
+            public CgPacketTables.FemdomTable Femdom;
+        }
+
+        // ============================================================ 家族
+
+        static readonly (string key, string impact)[] RequiredFamilies =
+        {
+            ("cg", "无 CG 页可播"),
+            ("cb", "角色层退化 cb00000 兜底"),
+            ("avgdata", "剧本无法解析（播放/图鉴不可用）"),
+            ("stringdata", "对白文本与角色名缺失"),
+            ("maindata", "图鉴槽位表/粒子库缺失"),
+            ("cgpack", "图鉴无原生预览"),
+            ("charpics", "图鉴无角色缩略图"),
+            ("particles", "粒子特效缺失"),
+            ("avgbg", "op9 背景缺失"),
+            ("sound", "音效/台词静音"),
+            ("bgm", "无 BGM"),
+            ("uis", "UI 皮肤素材缺失"),
+        };
+
+        static Dictionary<string, List<string>> Classify(List<string> names)
+        {
+            var fams = new Dictionary<string, List<string>>();
+            void Add(string k, string n)
+            {
+                if (!fams.TryGetValue(k, out var l)) fams[k] = l = new List<string>();
+                l.Add(n);
+            }
+            foreach (var n in names)
+            {
+                if (n.StartsWith("cg", StringComparison.OrdinalIgnoreCase) && System.Text.RegularExpressions.Regex.IsMatch(n, @"^cg\d{5}_"))
+                    Add("cg", n);
+                else if (n.StartsWith("scg", StringComparison.OrdinalIgnoreCase)) Add("scg", n);
+                else if (n.StartsWith("cb", StringComparison.OrdinalIgnoreCase) && System.Text.RegularExpressions.Regex.IsMatch(n, @"^cb\d+_"))
+                    Add("cb", n);
+                else if (n.StartsWith("cgpack")) Add("cgpack", n);
+                else if (n.StartsWith("charpics")) Add("charpics", n);
+                else if (n.StartsWith("avgbg")) Add("avgbg", n);
+                else if (n.StartsWith("avgdata")) Add("avgdata", n);
+                else if (n.StartsWith("stringdata")) Add("stringdata", n);
+                else if (n.StartsWith("maindata")) Add("maindata", n);
+                else if (n.StartsWith("particles")) Add("particles", n);
+                else if (n.StartsWith("uis")) Add("uis", n);
+                else if (n.StartsWith("sound")) Add("sound", n);
+                else if (n.StartsWith("bgm")) Add("bgm", n);
+                else if (n.StartsWith("font")) Add("font", n);
+                else Add("other", n);
+            }
+            return fams;
+        }
+
+        // ============================================================ bundle 泵（主线程）
+
+        /// <summary>剥 1 字节前缀加载 bundle；返回 null = 加载失败（已记 warning）。</summary>
+        static AssetBundle OpenBundle(string path, CgPipelineReport report)
+        {
+            byte[] raw = File.ReadAllBytes(path);
+            byte[] bytes = CgUpdateUnpacker.Stripped(raw);
+            var ab = AssetBundle.LoadFromMemory(bytes);
+            if (ab == null) report?.Warnings.Add("LoadFromMemory 失败: " + Path.GetFileName(path));
+            return ab;
+        }
+
+        /// <summary>读 bundle 内全部 TextAsset 字节（主线程；用完立刻 Unload(true)）。</summary>
+        static IEnumerator PumpTextAssets(string path, Dictionary<string, byte[]> into,
+                                          CgPipelineReport report, Action<string> log)
+        {
+            yield return null;   // 读整包文件前让一帧
+            var ab = OpenBundle(path, report);
+            if (ab == null) yield break;
+            try
+            {
+                int n = 0;
+                foreach (var name in ab.GetAllAssetNames())
+                {
+                    var a = ab.LoadAsset<TextAsset>(name);
+                    if (a != null) into[Path.GetFileNameWithoutExtension(name)] = a.bytes;
+                    if (++n % 32 == 0) yield return null;   // stringdata 218 个 TextAsset 分帧
+                }
+                log?.Invoke($"{TAG} {Path.GetFileName(path)}: {n} TextAsset");
+            }
+            finally { ab.Unload(true); }
+        }
+
+        /// <summary>列 bundle 内 Texture2D 资产（不加载纹理本体；主线程）。
+        /// item = (完整资产路径, 裸名)——LoadAsset 只认完整路径（大小写敏感，裸名解析不到）。</summary>
+        static IEnumerator PumpTextures(string path, List<(string assetPath, string name)> texItems,
+                                        CgPipelineReport report, Action<string> log)
+        {
+            yield return null;
+            var ab = OpenBundle(path, report);
+            if (ab == null) yield break;
+            try
+            {
+                var all = ab.GetAllAssetNames();
+                foreach (var n in all)
+                {
+                    string ext = Path.GetExtension(n).ToLowerInvariant();
+                    bool looksTex = ext == ".png" || ext == ".tga" || ext == ".psd" || ext == ".exr"
+                                    || ext == ".jpg" || ext == ".dds";
+                    if (looksTex) texItems.Add((n, Path.GetFileNameWithoutExtension(n)));
+                }
+            }
+            finally { ab.Unload(true); }
+        }
+
+        // ============================================================ S1 P5 页索引
+
+        static IEnumerator StagePages(string dataRoot, Dictionary<string, List<string>> fams,
+                               CgPipelineOptions opt, CgPipelineReport report, Action<string> log)
+        {
+            if (opt.SkipManifestPages) yield break;
+            string manPath = Path.Combine(dataRoot, "manifest.json");
+            if (!File.Exists(manPath))
+            {
+                // 原始数据首次导入：manifest.json 骨架（L2a 会把页填进来）
+                File.WriteAllText(manPath, new JObject
+                {
+                    ["generator"] = "TkfmPlayer device pipeline",
+                    ["pages"] = new JObject(),
+                    ["page_scripts"] = new JObject(),
+                    ["audio"] = new JObject(),
+                    ["text"] = new JArray(opt.Languages),
+                }.ToString(Formatting.Indented), new UTF8Encoding(false));
+                log($"{TAG} 原始数据首次导入：创建 manifest.json 骨架");
+            }
+
+            var pageBundles = new List<string>();
+            if (fams.TryGetValue("cg", out var cg)) pageBundles.AddRange(cg);
+            if (fams.TryGetValue("scg", out var scg)) pageBundles.AddRange(scg);
+            if (pageBundles.Count == 0) yield break;
+
+            // 增量：manifest.pages 已引用的包整包跳过（页键都在包里，重复扫只费装载时间）
+            var indexed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                var man = JObject.Parse(File.ReadAllText(manPath));
+                if (man["pages"] is JObject pages)
+                    foreach (var kv in pages)
+                    {
+                        var bf = (string)kv.Value?["bundle_file"];
+                        if (!string.IsNullOrEmpty(bf)) indexed.Add(bf);
+                    }
+            }
+            catch { /* manifest 损坏 = 全量重扫 */ }
+            var todo = pageBundles.Where(b => !indexed.Contains(b)).ToList();
+            if (todo.Count < pageBundles.Count)
+                log($"{TAG} 页索引增量：{todo.Count} 个新包（已索引 {pageBundles.Count - todo.Count} 跳过）");
+            if (todo.Count == 0) yield break;
+
+            var idx = CgUpdateIndexer.AddMissingPages(dataRoot, todo, m => log(m));
+            report.PagesAdded = idx.Added;
+            if (idx.Failed.Count > 0)
+                report.Warnings.Add($"页索引失败 {idx.Failed.Count} 个包（第一个: {idx.Failed[0]}）");
+            log($"{TAG} 页索引 +{idx.Added}（扫 {idx.Scanned} 包，失败 {idx.Failed.Count}）");
+            yield break;
+        }
+
+        // ============================================================ S2 P1 savg
+
+        static IEnumerator StageAvgdata(string dataRoot, string bundlesDir, Dictionary<string, List<string>> fams,
+                                 CgPipelineOptions opt, CgPipelineReport report, PipelineState state,
+                                 Action<string> log, List<SavgScript> scripts)
+        {
+            var files = fams.TryGetValue("avgdata", out var l) ? l : new List<string>();
+            if (files.Count == 0) yield break;
+
+            string crcAll = HashOf(files.Select(f => f + ":" + Crc32File(Path.Combine(bundlesDir, f)).ToString("x8")));
+            bool skipWrite = !opt.ForceRedo && crcAll == state.AvgdataCrc &&
+                             Directory.Exists(Path.Combine(dataRoot, "scripts")) &&
+                             Directory.GetFiles(Path.Combine(dataRoot, "scripts"), "savg*.json").Length > 0;
+
+            var collected = new Dictionary<int, byte[]>();      // sid（资产名） → bytes
+            foreach (var f in files)
+            {
+                var ab = OpenBundle(Path.Combine(bundlesDir, f), report);
+                if (ab == null) continue;
+                try
+                {
+                    int n = 0;
+                    foreach (var name in ab.GetAllAssetNames())
+                    {
+                        var a = ab.LoadAsset<TextAsset>(name);
+                        if (a == null) continue;
+                        var m = System.Text.RegularExpressions.Regex.Match(name, @"savg(\d+)");
+                        if (m.Success && int.TryParse(m.Groups[1].Value, out var assetSid))
+                            collected[assetSid] = a.bytes;
+                        if (++n % 64 == 0) yield return null;
+                    }
+                    log($"{TAG} avgdata {f}: {n} 资产");
+                }
+                finally { ab.Unload(true); }
+            }
+
+            // worker：解析全部 savg（+写盘）。剧本号 = 资产名（字节头部 avgID 有 12 个不一致，
+            // 只作诊断；与 PC avg_scripts.json / 播放器剧本号同一身份源）。
+            var parsed = new List<SavgScript>();
+            var parseDone = new ManualResetEvent(false);
+            Exception perr = null;
+            int sidNameClash = 0;
+            var th = new Thread(() =>
+            {
+                try
+                {
+                    foreach (var kv in collected)
+                    {
+                        var s = CgSavgParser.Parse(kv.Value, kv.Key,
+                            m => UnityEngine.Debug.LogWarning($"{TAG} savg{kv.Key}: {m}"));
+                        if (s != null)
+                        {
+                            if (s.HeaderSid != s.Sid) sidNameClash++;
+                            parsed.Add(s);
+                        }
+                    }
+                    parsed.Sort((a, b) => a.Sid.CompareTo(b.Sid));
+                    if (!skipWrite)
+                    {
+                        var dir = Path.Combine(dataRoot, "scripts");
+                        Directory.CreateDirectory(dir);
+                        foreach (var s in parsed) CgSavgParser.WriteScriptJson(dir, s);
+                        WriteAvgdataJson(dataRoot, parsed);
+                    }
+                }
+                catch (Exception e) { perr = e; }
+                finally { parseDone.Set(); }
+            }) { IsBackground = true, Name = "tkfm-savg-parse" };
+            th.Start();
+            while (!parseDone.WaitOne(100)) yield return null;
+            if (perr != null) throw new Exception("savg 解析失败: " + perr.Message, perr);
+
+            scripts.AddRange(parsed);
+            report.ScriptsParsed = parsed.Count;
+            report.ScriptsWritten = skipWrite ? 0 : parsed.Count;
+            state.AvgdataCrc = crcAll;
+            log($"{TAG} savg 解析 {parsed.Count} 个（写盘 {report.ScriptsWritten}，头部 avgID≠资产名 {sidNameClash} 个）");
+        }
+
+        /// <summary>avgdata.json：{ "savg<id>": {initBg, initBgm, actors:[[cid,cloth]], particles:[effID]} }。
+        /// PC export_avgdata 同构（键 = 不补零剧本号；布表来自尾部 actorClothAy）。</summary>
+        static void WriteAvgdataJson(string dataRoot, List<SavgScript> parsed)
+        {
+            var root = new JObject();
+            foreach (var s in parsed)
+            {
+                var actors = new JArray();
+                for (int i = 0; i < s.Entries.Length; i++)
+                    actors.Add(new JArray(s.Entries[i], i < s.ActorCloth.Length ? (int)s.ActorCloth[i] : 0));
+                root[SavgScript.AssetIdOf(s.Sid)] = new JObject
+                {
+                    ["initBg"] = s.InitBg,
+                    ["initBgm"] = s.InitBgm,
+                    ["actors"] = actors,
+                    ["particles"] = new JArray(s.Particles.Select(x => (JToken)x).ToArray()),
+                };
+            }
+            File.WriteAllText(Path.Combine(dataRoot, "avgdata.json"),
+                root.ToString(Formatting.Indented) + "\n", new UTF8Encoding(false));
+        }
+
+        // ============================================================ S3 stringdata
+
+        static IEnumerator StageStringdata(string dataRoot, string bundlesDir, Dictionary<string, List<string>> fams,
+                                    CgPipelineOptions opt, CgPipelineReport report, Action<string> log,
+                                    TextTables tables)
+        {
+            var files = fams.TryGetValue("stringdata", out var l) ? l : new List<string>();
+            if (files.Count == 0) { report.Warnings.Add("缺 stringdata：对白/名字/房间标题缺失"); yield break; }
+
+            var bin = new Dictionary<string, byte[]>();     // asset 名 → bytes
+            foreach (var f in files)
+                yield return PumpTextAssets(Path.Combine(bundlesDir, f), bin, report, log);
+
+            var done = new ManualResetEvent(false);
+            Exception werr = null;
+            long textEntries = 0;
+            int langs = 0;
+            // out 参数不能进闭包，worker 先写局部，收尾再拷出
+            Dictionary<string, string> textScLocal = null;
+            Dictionary<int, string[]> namesScLocal = null, namesJpLocal = null;
+            Dictionary<int, string> femdomStrLocal = null;
+            var th = new Thread(() =>
+            {
+                try
+                {
+                    var textDir = Path.Combine(dataRoot, "text");
+                    Directory.CreateDirectory(textDir);
+                    foreach (var lang in opt.Languages)
+                    {
+                        // TextData_<lang>：u32 count + {u32 id, u16 len, utf8}*
+                        if (bin.TryGetValue("TextData_" + lang, out var td))
+                        {
+                            if (CgPacketTables.TryReadTextData(td, out var map, out var e))
+                            {
+                                textEntries += map.Count;
+                                if (lang == "sc") textScLocal = map;
+                                if (!opt.ForceRedo && File.Exists(Path.Combine(textDir, lang + ".json")))
+                                    langs++;
+                                else
+                                {
+                                    var jo = new JObject();
+                                    foreach (var kv in map) jo[kv.Key] = kv.Value;
+                                    File.WriteAllText(Path.Combine(textDir, lang + ".json"),
+                                        jo.ToString(Formatting.None) + "\n", new UTF8Encoding(false));
+                                    langs++;
+                                }
+                            }
+                            else report.Warnings.Add($"TextData_{lang} 解析失败: {e}");
+                        }
+                        // CharacterStr_<lang>：u32 count + 行{u16 charID, 3×(u16 len, utf8)}
+                        if (bin.TryGetValue("CharacterStr_" + lang, out var cs))
+                        {
+                            if (CgPacketTables.TryReadCharacterStr(cs, out var rows, out _))
+                            {
+                                if (lang == "sc") namesScLocal = rows;
+                                if (lang == "jp") namesJpLocal = rows;
+                                var names = new JObject();
+                                foreach (var kv in rows.OrderBy(x => x.Key))
+                                    if (kv.Value.Length > 0 && kv.Value[0].Length > 0)
+                                        names[kv.Key.ToString()] = kv.Value[0];
+                                File.WriteAllText(Path.Combine(textDir, "charnames_" + lang + ".json"),
+                                    names.ToString(Formatting.None) + "\n", new UTF8Encoding(false));
+                            }
+                            else report.Warnings.Add($"CharacterStr_{lang} 解析失败");
+                        }
+                        // FemdomStr_<lang>：房间名真值（图鉴标题）
+                        if (bin.TryGetValue("FemdomStr_" + lang, out var fs) && lang == "sc")
+                        {
+                            if (!CgPacketTables.TryReadFemdomStr(fs, out femdomStrLocal, out var e3))
+                                report.Warnings.Add("FemdomStr_sc 解析失败: " + e3);
+                        }
+                    }
+                }
+                catch (Exception e) { werr = e; }
+                finally { done.Set(); }
+            }) { IsBackground = true, Name = "tkfm-textdata" };
+            th.Start();
+            while (!done.WaitOne(100)) yield return null;
+            if (werr != null) throw new Exception("文本表解析失败: " + werr.Message, werr);
+
+            tables.TextSc = textScLocal;
+            tables.NamesSc = namesScLocal;
+            tables.NamesJp = namesJpLocal;
+            tables.FemdomStr = femdomStrLocal;
+            report.TextEntries = textEntries;
+            report.LanguagesWritten = langs;
+            log($"{TAG} 文本表 {textEntries} 条 / {langs} 语言 · 名字表 sc={(namesScLocal?.Count ?? 0)} jp={(namesJpLocal?.Count ?? 0)} · 房间名 {(femdomStrLocal?.Count ?? 0)}");
+        }
+
+        // ============================================================ S4 maindata
+
+        static IEnumerator StageMaindata(string dataRoot, string bundlesDir, Dictionary<string, List<string>> fams,
+                                  CgPipelineOptions opt, CgPipelineReport report, Action<string> log,
+                                  MainTables tables)
+        {
+            var files = fams.TryGetValue("maindata", out var l) ? l : new List<string>();
+            if (files.Count == 0) { report.Warnings.Add("缺 maindata：图鉴槽位表缺失"); yield break; }
+
+            var bin = new Dictionary<string, byte[]>();
+            foreach (var f in files)
+                yield return PumpTextAssets(Path.Combine(bundlesDir, f), bin, report, log);
+
+            if (bin.TryGetValue("Character_C", out var cc))
+            {
+                if (!CgPacketTables.TryReadCharacterC(cc, out var charRows, out var e))
+                    report.Warnings.Add("Character_C 解析失败: " + e);
+                else tables.CharRows = charRows;
+            }
+            else report.Warnings.Add("maindata 里没有 Character_C（图鉴稀有度/属性缺失）");
+
+            if (bin.TryGetValue("Femdom_C", out var fc2))
+            {
+                if (!CgPacketTables.TryReadFemdomC(fc2, out var femdom, out var e))
+                    report.Warnings.Add("Femdom_C 解析失败: " + e);
+                else tables.Femdom = femdom;
+            }
+            else report.Warnings.Add("maindata 里没有 Femdom_C（图鉴槽位退化）");
+            log($"{TAG} Character_C={tables.CharRows?.Count ?? 0} 行 · Femdom_C={tables.Femdom?.RoomIds.Count ?? 0} 角色");
+        }
+
+        // ============================================================ S5 图像导出计划
+
+        sealed class ImagePlan
+        {
+            public sealed class TexRef
+            {
+                public string Bundle;      // 文件名（bundles/ 下）
+                public string AssetPath;   // bundle 内完整资产路径（LoadAsset 用）
+                public string Name;        // 裸名（落盘命名 / 图鉴 preview 字段用）
+            }
+
+            /// <summary>charID → 贴图（_2_0 优先、回退 _0_0）。</summary>
+            public readonly Dictionary<int, TexRef> PortraitPick = new Dictionary<int, TexRef>();
+            public readonly List<int> PortraitIds = new List<int>();
+            /// <summary>(charID, slot) → 贴图（非 _m 优先）。</summary>
+            public readonly Dictionary<(int, int), TexRef> Native = new Dictionary<(int, int), TexRef>();
+            /// <summary>avgbg 裸名（bgNNNN）→ 所在包/资产路径。</summary>
+            public readonly Dictionary<string, TexRef> Avgbg = new Dictionary<string, TexRef>();
+        }
+
+        static IEnumerator ScanImageNames(string bundlesDir, Dictionary<string, List<string>> fams,
+                                   ImagePlan plan, CgPipelineReport report, Action<string> log)
+        {
+            foreach (var f in fams.TryGetValue("charpics", out var cp) ? cp : new List<string>())
+            {
+                var items = new List<(string, string)>();
+                yield return PumpTextures(Path.Combine(bundlesDir, f), items, report, log);
+                foreach (var (assetPath, name) in items)
+                {
+                    var m = System.Text.RegularExpressions.Regex.Match(name, @"^cs(\d+)_(\d)_(\d)$");
+                    if (!m.Success) continue;
+                    int cid = int.Parse(m.Groups[1].Value);
+                    if (CgGalleryBuilder.ExcludeCharIds.Contains(cid)) continue;
+                    // _2_0 权威（恒覆盖）；_0_0 只补空位（AGENTS.md §9 缩略图变体轴）
+                    if (m.Groups[2].Value == "2" && m.Groups[3].Value == "0")
+                        plan.PortraitPick[cid] = new ImagePlan.TexRef { Bundle = f, AssetPath = assetPath, Name = name };
+                    else if (m.Groups[2].Value == "0" && m.Groups[3].Value == "0" && !plan.PortraitPick.ContainsKey(cid))
+                        plan.PortraitPick[cid] = new ImagePlan.TexRef { Bundle = f, AssetPath = assetPath, Name = name };
+                }
+            }
+            plan.PortraitIds.AddRange(plan.PortraitPick.Keys.OrderBy(x => x));
+
+            foreach (var f in fams.TryGetValue("cgpack", out var gp) ? gp : new List<string>())
+            {
+                var items = new List<(string, string)>();
+                yield return PumpTextures(Path.Combine(bundlesDir, f), items, report, log);
+                foreach (var (assetPath, name) in items)
+                {
+                    var m = System.Text.RegularExpressions.Regex.Match(name, @"^cgs(\d+)_([123])(_m)?$");
+                    if (!m.Success) continue;
+                    var key = (int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value));
+                    bool mosaic = m.Groups[3].Success;
+                    if (plan.Native.TryGetValue(key, out var cur) && !cur.Name.EndsWith("_m", StringComparison.Ordinal))
+                        continue;                                  // 已有非 _m：保留
+                    plan.Native[key] = new ImagePlan.TexRef { Bundle = f, AssetPath = assetPath, Name = name };
+                }
+            }
+
+            foreach (var f in fams.TryGetValue("avgbg", out var ab2) ? ab2 : new List<string>())
+            {
+                var items = new List<(string, string)>();
+                yield return PumpTextures(Path.Combine(bundlesDir, f), items, report, log);
+                foreach (var (assetPath, name) in items)
+                    if (name.StartsWith("bg", StringComparison.Ordinal))
+                        plan.Avgbg[name] = new ImagePlan.TexRef { Bundle = f, AssetPath = assetPath, Name = name };
+            }
+            log($"{TAG} 图像计划：缩略图 {plan.PortraitIds.Count} · 原生预览 {plan.Native.Count} · avgbg {plan.Avgbg.Count}");
+        }
+
+        // ============================================================ S6 P2/P4 gallery（worker 内运行）
+
+        static (CgGalleryBuilder.PageScriptMap op16, int chars, int slots) BuildGallery(
+            string dataRoot, List<SavgScript> scripts,
+            Dictionary<int, CgCharRow> charRows, Dictionary<int, string[]> namesSc, Dictionary<int, string[]> namesJp,
+            CgPacketTables.FemdomTable femdom, Dictionary<int, string> femdomStr,
+            Dictionary<string, string> textSc, HashSet<string> pageKeys, ImagePlan plan, Action<string> log)
+        {
+            var op16 = CgGalleryBuilder.ScanOp16(scripts);
+            var (json, chars, slots) = CgGalleryBuilder.Build(
+                charRows, namesSc, namesJp, femdom, femdomStr, textSc ?? new Dictionary<string, string>(),
+                scripts, op16, pageKeys, plan.PortraitIds,
+                plan.Native.ToDictionary(kv => kv.Key, kv => kv.Value.Name), null);
+            File.WriteAllText(Path.Combine(dataRoot, "gallery.json"), json, new UTF8Encoding(false));
+            log($"{TAG} gallery.json {chars} 角色 / {slots} CG（native 计划 {plan.Native.Count}）");
+            return (op16, chars, slots);
+        }
+
+        static HashSet<string> ReadPageKeys(string dataRoot)
+        {
+            var set = new HashSet<string>();
+            try
+            {
+                string p = Path.Combine(dataRoot, "manifest.json");
+                if (!File.Exists(p)) return set;
+                var man = JObject.Parse(File.ReadAllText(p));
+                if (man["pages"] is JObject pages)
+                    foreach (var kv in pages) set.Add(kv.Key);
+            }
+            catch { }
+            return set;
+        }
+
+        // ============================================================ S7 P6 音频名表
+
+        static IEnumerator StageAudio(string dataRoot, string bundlesDir, Dictionary<string, List<string>> fams,
+                               CgPipelineOptions opt, CgPipelineReport report, PipelineState state,
+                               Action<string> log)
+        {
+            var sound = fams.TryGetValue("sound", out var a) ? a : new List<string>();
+            var bgm = fams.TryGetValue("bgm", out var b) ? b : new List<string>();
+            if (sound.Count == 0 && bgm.Count == 0)
+            {
+                report.Warnings.Add("缺 sound/bgm：静音（音频名表未生成）");
+                yield break;
+            }
+            string crcAll = HashOf(sound.Concat(bgm)
+                .Select(f => f + ":" + Crc32File(Path.Combine(bundlesDir, f)).ToString("x8")));
+            if (!opt.ForceRedo && crcAll == state.AudioCrcs)
+            {
+                // 幂等跳过：报告口径仍按现有 manifest 名表填（结果页要显示音频名数）
+                if (((JObject)JObject.Parse(File.ReadAllText(Path.Combine(dataRoot, "manifest.json")))["audio"]) is JObject ex)
+                {
+                    report.AudioEntries = ex.Properties().Count(p2 => !CgData.AudioKeyOf(p2.Name).StartsWith("bgm", StringComparison.Ordinal));
+                    report.BgmEntries = ex.Properties().Count() - report.AudioEntries;
+                }
+                log($"{TAG} 音频名表无变化（{report.AudioEntries + report.BgmEntries} 条），跳过");
+                yield break;
+            }
+
+            // 现有 manifest.audio：PC 导出的文件路径条目优先保留
+            string manPath = Path.Combine(dataRoot, "manifest.json");
+            JObject man = File.Exists(manPath) ? JObject.Parse(File.ReadAllText(manPath)) : new JObject();
+            var audio = man["audio"] as JObject ?? new JObject();
+            var existingKeys = new HashSet<string>(audio.Properties().Select(p2 => CgData.AudioKeyOf(p2.Name)));
+
+            var entries = new List<(string bundle, string asset)>();
+            var bundles = sound.Concat(bgm).ToList();
+            for (int i = 0; i < bundles.Count; i++)
+            {
+                var ab = OpenBundle(Path.Combine(bundlesDir, bundles[i]), report);
+                if (ab == null) continue;
+                try
+                {
+                    foreach (var n in ab.GetAllAssetNames())
+                    {
+                        string asset = Path.GetFileNameWithoutExtension(n);
+                        if (asset.Length == 0 || existingKeys.Contains(asset)) continue;
+                        entries.Add((bundles[i], asset));
+                    }
+                }
+                finally { ab.Unload(true); }
+                if ((i & 15) == 15) { log($"{TAG} 音频名表 {i + 1}/{bundles.Count}"); yield return null; }
+            }
+
+            // rel 契约："<bundleFile>/<assetName>"（CgData.AudioKeyOf → 资产名；
+            // CgAudioSys 以 "含 .bundle/" 判别走 bundle 加载分支；时长 0 = 装载后取 AudioClip.length）
+            foreach (var (bundle, asset) in entries)
+                audio[bundle + "/" + asset] = 0f;
+            man["audio"] = audio;
+            report.AudioEntries = entries.Count(e => !e.asset.StartsWith("bgm", StringComparison.Ordinal));
+            report.BgmEntries = entries.Count - report.AudioEntries;
+            state.AudioCrcs = crcAll;
+            log($"{TAG} 音频名表 +{entries.Count}（bundle 名表，时长装载后取）");
+            File.WriteAllText(manPath, man.ToString(Formatting.Indented), new UTF8Encoding(false));
+        }
+
+        // ============================================================ S8 manifest 合并
+
+        static void ManifestMerge(string dataRoot, List<SavgScript> scripts,
+                                  CgGalleryBuilder.PageScriptMap op16, HashSet<string> pageKeys,
+                                  List<string> avgbgNames, CgPipelineReport report, Action<string> log)
+        {
+            string manPath = Path.Combine(dataRoot, "manifest.json");
+            if (!File.Exists(manPath)) return;
+            var man = JObject.Parse(File.ReadAllText(manPath));
+
+            // P2 page_scripts：op16 扫描真值（本地页 ∩）；老条目保留
+            var ps = man["page_scripts"] as JObject ?? new JObject();
+            int updated = 0;
+            foreach (var kv in op16.ByPage)
+            {
+                string key = "cg" + kv.Key;
+                if (!pageKeys.Contains(key)) continue;
+                string sid = kv.Value.ToString();
+                if ((string)ps[key] != sid) { ps[key] = sid; updated++; }
+            }
+            man["page_scripts"] = ps;
+
+            // scripts 清单（信息性；播放器 AllScriptIds 按目录扫描）
+            var sc = man["scripts"] as JObject ?? new JObject();
+            foreach (var s in scripts)
+                sc[s.Sid.ToString()] = new JObject { ["file"] = "scripts/" + SavgScript.FileNameOf(s.Sid) };
+            man["scripts"] = sc;
+
+            // P8 avgbg 名表（老值保留合并）
+            if (avgbgNames.Count > 0)
+            {
+                var prev = (man["avgbg"] as JArray)?.Select(x => x.ToString()).ToHashSet() ?? new HashSet<string>();
+                var merged = new JArray(prev.Concat(avgbgNames).Distinct().OrderBy(n => n, StringComparer.OrdinalIgnoreCase));
+                man["avgbg"] = merged;
+            }
+
+            File.WriteAllText(manPath, man.ToString(Formatting.Indented), new UTF8Encoding(false));
+            log($"{TAG} manifest 合并：page_scripts {op16.ByPage.Count}（更新 {updated}）/ scripts {scripts.Count} / avgbg {avgbgNames.Count}");
+        }
+
+        // ============================================================ S9 P8 avgbg 导出
+
+        static IEnumerator StageAvgbg(string dataRoot, string bundlesDir, ImagePlan plan,
+                               CgPipelineOptions opt, CgPipelineReport report, Action<string> log)
+        {
+            if (opt.SkipImages || plan.Avgbg.Count == 0) yield break;
+            var outDir = Path.Combine(dataRoot, "avgbg");
+            Directory.CreateDirectory(outDir);
+
+            // 按包聚合要导的纹理（一个 bundle 只加载一次）
+            var byBundle = new Dictionary<string, List<ImagePlan.TexRef>>();
+            foreach (var tex in plan.Avgbg.Values)
+            {
+                if (!byBundle.TryGetValue(tex.Bundle, out var l)) byBundle[tex.Bundle] = l = new List<ImagePlan.TexRef>();
+                l.Add(tex);
+            }
+
+            int exported = 0, frame = 0;
+            foreach (var kv in byBundle)
+            {
+                var want = kv.Value.Where(t =>
+                {
+                    string dst = Path.Combine(outDir, t.Name + ".png");
+                    return opt.ForceRedo || !File.Exists(dst) || new FileInfo(dst).Length == 0;
+                }).ToList();
+                if (want.Count == 0) continue;
+                var ab = OpenBundle(Path.Combine(bundlesDir, kv.Key), report);
+                if (ab == null) continue;
+                try
+                {
+                    foreach (var tex in want)
+                    {
+                        var t2 = LoadTex(ab, tex.AssetPath);
+                        if (t2 == null) { report.Warnings.Add($"avgbg 贴图缺失: {tex.AssetPath}"); continue; }
+                        byte[] png = TextureToPng(t2, out var err);
+                        UnityEngine.Object.Destroy(t2);
+                        if (png == null) { report.Warnings.Add($"avgbg {tex.Name} 导出失败: {err}"); continue; }
+                        WriteAtomic(Path.Combine(outDir, tex.Name + ".png"), png);
+                        exported++;
+                        if (++frame % Math.Max(1, opt.ImagesPerFrame) == 0) yield return null;
+                    }
+                }
+                finally { ab.Unload(true); }
+                log($"{TAG} avgbg {kv.Key}（累计导出 {exported}）");
+            }
+            report.AvgbgEntries = plan.Avgbg.Count;
+            report.AvgbgExported = exported;
+        }
+
+        // ============================================================ S10 P9 图鉴图片导出
+
+        static IEnumerator StageGalleryImages(string dataRoot, string bundlesDir, ImagePlan plan,
+                                       CgPipelineOptions opt, CgPipelineReport report, Action<string> log)
+        {
+            int frame = 0;
+            int budget = Math.Max(1, opt.ImagesPerFrame);
+
+            // ---- charpics：cs<id>_<outfit>_<exposure>（_2_0 优先，回退 _0_0；AGENTS.md §9）
+            var charsDir = Path.Combine(dataRoot, "gallery", "chars");
+            Directory.CreateDirectory(charsDir);
+            var byBundle = new Dictionary<string, List<(int cid, ImagePlan.TexRef tex)>>();
+            foreach (var kv in plan.PortraitPick)
+            {
+                if (!byBundle.TryGetValue(kv.Value.Bundle, out var l)) byBundle[kv.Value.Bundle] = l = new List<(int, ImagePlan.TexRef)>();
+                l.Add((kv.Key, kv.Value));
+            }
+            int portraits = 0;
+            foreach (var kv in byBundle)
+            {
+                var want = kv.Value.Where(x =>
+                {
+                    string dst = Path.Combine(charsDir, x.cid + ".png");
+                    return opt.ForceRedo || !File.Exists(dst) || new FileInfo(dst).Length == 0;
+                }).ToList();
+                if (want.Count == 0) continue;
+                var ab = OpenBundle(Path.Combine(bundlesDir, kv.Key), report);
+                if (ab == null) continue;
+                try
+                {
+                    foreach (var (cid, texRef) in want)
+                    {
+                        var tex = LoadTex(ab, texRef.AssetPath);
+                        if (tex == null) { report.Warnings.Add($"缩略图缺失: {texRef.AssetPath}"); continue; }
+                        byte[] png = TextureToPng(tex, out var err);
+                        UnityEngine.Object.Destroy(tex);
+                        if (png == null) { report.Warnings.Add($"缩略图 {texRef.Name} 导出失败: {err}"); continue; }
+                        WriteAtomic(Path.Combine(charsDir, cid + ".png"), png);
+                        portraits++;
+                        if (++frame % budget == 0) yield return null;
+                    }
+                }
+                finally { ab.Unload(true); }
+            }
+            report.PortraitExported = portraits;
+            log($"{TAG} charpics 缩略图 {plan.PortraitIds.Count}（新导出 {portraits}）");
+
+            // ---- cgpack：cgs<id>_<slot>（非 _m 优先）
+            var prevDir = Path.Combine(dataRoot, "gallery", "cgpreviews");
+            Directory.CreateDirectory(prevDir);
+            var byBundle2 = new Dictionary<string, List<ImagePlan.TexRef>>();
+            foreach (var kv in plan.Native)
+            {
+                if (!byBundle2.TryGetValue(kv.Value.Bundle, out var l)) byBundle2[kv.Value.Bundle] = l = new List<ImagePlan.TexRef>();
+                l.Add(kv.Value);
+            }
+            int previews = 0;
+            foreach (var kv in byBundle2)
+            {
+                var want = kv.Value.Where(t =>
+                {
+                    string dst = Path.Combine(prevDir, t.Name + ".png");
+                    return opt.ForceRedo || !File.Exists(dst) || new FileInfo(dst).Length == 0;
+                }).ToList();
+                if (want.Count == 0) continue;
+                var ab = OpenBundle(Path.Combine(bundlesDir, kv.Key), report);
+                if (ab == null) continue;
+                try
+                {
+                    foreach (var texRef in want)
+                    {
+                        var tex = LoadTex(ab, texRef.AssetPath);
+                        if (tex == null) { report.Warnings.Add($"预览图缺失: {texRef.AssetPath}"); continue; }
+                        byte[] png = TextureToPng(tex, out var err);
+                        UnityEngine.Object.Destroy(tex);
+                        if (png == null) { report.Warnings.Add($"预览图 {texRef.Name} 导出失败: {err}"); continue; }
+                        WriteAtomic(Path.Combine(prevDir, texRef.Name + ".png"), png);
+                        previews++;
+                        if (++frame % budget == 0) yield return null;
+                    }
+                }
+                finally { ab.Unload(true); }
+            }
+            report.CgPreviewExported = previews;
+            log($"{TAG} cgpack 原生预览 {plan.Native.Count}（新导出 {previews}）");
+
+            // gallery.json 字段复核（preview/portrait 以实际落盘文件为准；PC 语义）
+            string gjson = Path.Combine(dataRoot, "gallery.json");
+            if (File.Exists(gjson))
+            {
+                var done = new ManualResetEvent(false);
+                Exception gerr = null;
+                var th = new Thread(() =>
+                {
+                    try { CgGalleryBuilder.RefreshPaths(gjson); }
+                    catch (Exception e) { gerr = e; }
+                    finally { done.Set(); }
+                }) { IsBackground = true };
+                th.Start();
+                while (!done.WaitOne(100)) yield return null;
+                if (gerr != null) report.Warnings.Add("gallery.json 复核失败: " + gerr.Message);
+            }
+        }
+
+        static Texture2D LoadTex(AssetBundle ab, string assetPath)
+        {
+            // LoadAsset 只认 bundle 内的完整资产路径（大小写敏感；裸名解析不到，探针实证）
+            return ab.LoadAsset<Texture2D>(assetPath);
+        }
+
+        static void WriteAtomic(string dst, byte[] png)
+        {
+            string tmp = dst + ".tmp";
+            File.WriteAllBytes(tmp, png);
+            if (File.Exists(dst)) File.Delete(dst);   // Unity .NET 4.x profile 没有 File.Move(overwrite)
+            File.Move(tmp, dst);
+        }
+
+        /// <summary>
+        /// GPU 合成导出：Blit → ReadPixels → EncodeToPNG（计划 §六：必须在有渲染帧的
+        /// 上下文里做；本方法同步执行，调用方在协程里按帧限量调用）。
+        /// </summary>
+        static byte[] TextureToPng(Texture2D tex, out string err)
+        {
+            err = null;
+            try
+            {
+                var rt = RenderTexture.GetTemporary(tex.width, tex.height, 0,
+                    RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
+                var prev = RenderTexture.active;
+                RenderTexture.active = rt;
+                Graphics.Blit(tex, rt);
+                var outTex = new Texture2D(tex.width, tex.height, TextureFormat.RGBA32, false, false);
+                outTex.ReadPixels(new Rect(0, 0, tex.width, tex.height), 0, 0);
+                outTex.Apply(false, false);
+                RenderTexture.active = prev;
+                RenderTexture.ReleaseTemporary(rt);
+                var png = outTex.EncodeToPNG();
+                UnityEngine.Object.Destroy(outTex);
+                return png;
+            }
+            catch (Exception e)
+            {
+                err = e.Message;
+                return null;
+            }
+        }
+
+        // ============================================================ 状态
+
+        sealed class PipelineState
+        {
+            public int Version;
+            public string AvgdataCrc = "";
+            public string AudioCrcs = "";
+        }
+
+        static PipelineState LoadState(string dataRoot)
+        {
+            try
+            {
+                string p = Path.Combine(dataRoot, StateFile);
+                if (!File.Exists(p)) return new PipelineState { Version = StateVersion };
+                var jo = JObject.Parse(File.ReadAllText(p));
+                return new PipelineState
+                {
+                    Version = (int?)jo["version"] ?? 0,
+                    AvgdataCrc = (string)jo["avgdataCrc"] ?? "",
+                    AudioCrcs = (string)jo["audioCrcs"] ?? "",
+                };
+            }
+            catch { return new PipelineState { Version = StateVersion }; }
+        }
+
+        static void SaveState(string dataRoot, PipelineState s)
+        {
+            try
+            {
+                s.Version = StateVersion;
+                File.WriteAllText(Path.Combine(dataRoot, StateFile), new JObject
+                {
+                    ["version"] = s.Version,
+                    ["avgdataCrc"] = s.AvgdataCrc,
+                    ["audioCrcs"] = s.AudioCrcs,
+                }.ToString(Formatting.Indented), new UTF8Encoding(false));
+            }
+            catch { /* 状态写失败不影响主流程 */ }
+        }
+
+        // ============================================================ 工具
+
+        /// <summary>名字:crc 列表的稳定指纹（任意增删/换哈希都变）。</summary>
+        static string HashOf(IEnumerable<string> parts)
+        {
+            uint h = 2166136261u;
+            foreach (var p in parts.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+                foreach (var c in Encoding.UTF8.GetBytes(p + "\n"))
+                {
+                    h ^= c;
+                    h *= 16777619;
+                }
+            return h.ToString("x8");
+        }
+
+        static uint Crc32File(string path)
+        {
+            try
+            {
+                using (var fs = File.OpenRead(path))
+                {
+                    uint c = 0xFFFFFFFFu;
+                    int b;
+                    while ((b = fs.ReadByte()) >= 0) c = CrcTable[(c ^ (byte)b) & 0xFF] ^ (c >> 8);
+                    return c ^ 0xFFFFFFFFu;
+                }
+            }
+            catch { return 0; }
+        }
+
+        static readonly uint[] CrcTable = BuildCrcTable();
+        static uint[] BuildCrcTable()
+        {
+            var t = new uint[256];
+            for (uint i = 0; i < 256; i++)
+            {
+                uint c = i;
+                for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+                t[i] = c;
+            }
+            return t;
+        }
+    }
+}

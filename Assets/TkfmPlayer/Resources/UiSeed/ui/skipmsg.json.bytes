@@ -1,0 +1,197 @@
+{
+ "source": "uis.bundle / UI_Avg.prefab / CanvasSkipMsg（work/tools/dump_ui_skipmsg.py → work/out/UI_SkipMsg_typetree.json）",
+ "note": "SKIP 确认弹窗复刻真值。四张 sprite 全部复用 skin.json 已导出的贴图（UISprite m_Sprite path_id 与 export_ui_skin.py TARGETS 一致），无新增 png。",
+ "sprites": {
+  "mask": {
+   "reuse": "skin.json#sprites.white",
+   "file": "ui_bak_white.png",
+   "name": "UIbak_001"
+  },
+  "panel": {
+   "reuse": "skin.json#sprites.panel",
+   "file": "ui_bak_panel.png",
+   "name": "UIbak_045"
+  },
+  "close": {
+   "reuse": "skin.json#sprites.cancel",
+   "file": "ui_btn_cancel.png",
+   "name": "UIbtn_005"
+  },
+  "ok": {
+   "reuse": "skin.json#sprites.apply",
+   "file": "ui_btn_apply.png",
+   "name": "UIbtn_006"
+  }
+ },
+ "colors": {
+  "mask": "rgba(0,0,0,0.502)",
+  "title": "#4D4785",
+  "body": "#4F4C72",
+  "btnText": "#303030"
+ },
+ "layout": {
+  "designWidth": 1242,
+  "canvas": {
+   "overrideSorting": true,
+   "sortingOrder": 20,
+   "renderMode": 2
+  },
+  "mask": {
+   "anchor": [
+    0.5,
+    0.5
+   ],
+   "sizeDelta": [
+    1844,
+    2956
+   ],
+   "pos": [
+    0,
+    0
+   ],
+   "type": "sliced",
+   "raycast": true,
+   "alphaAnim": [
+    0.0,
+    0.5019608
+   ],
+   "fadeSecs": 0.25
+  },
+  "panel": {
+   "anchorMin": [
+    0.0,
+    0.5
+   ],
+   "anchorMax": [
+    1.0,
+    0.5
+   ],
+   "sizeDelta": [
+    0,
+    800
+   ],
+   "pos": [
+    0,
+    0
+   ],
+   "type": "sliced",
+   "scaleYAnim": {
+    "keys": [
+     [
+      0.0,
+      0.0,
+      6.0,
+      6.0
+     ],
+     [
+      0.2,
+      1.2,
+      0.0,
+      0.0
+     ],
+     [
+      0.4,
+      1.0,
+      0.0,
+      0.0
+     ]
+    ],
+    "note": "Keyframe(t,v,in,out)；流式关键帧为三次多项式系数（AssetStudio StreamedCurveKey：coeff[2]=outSlope、coeff[3]=value，下一键 inSlope 由 p'(Δt) 重建）；scale.x/z 常值 1 不动画",
+    "popSecs": 0.4
+   }
+  },
+  "title": {
+   "anchor": [
+    0.5,
+    1.0
+   ],
+   "sizeDelta": [
+    600,
+    110
+   ],
+   "pos": [
+    0,
+    -86
+   ],
+   "fontSize": 60,
+   "text": "",
+   "prefabText": "確認@11001@",
+   "note": "prefab 原文 '確認@11001@' 是开发期残留，实际游戏运行时标题不显示（2026-11-14 编辑器 Simulator 实测确认）→ 文本置空，节点保留"
+  },
+  "body": {
+   "anchor": [
+    0.5,
+    0.5
+   ],
+   "sizeDelta": [
+    1242,
+    200
+   ],
+   "pos": [
+    0,
+    30
+   ],
+   "fontSize": 48,
+   "lineSpacing": 1.35,
+   "text": "要跳过本段剧情吗？",
+   "prefabText": "@30181@"
+  },
+  "btnClose": {
+   "anchor": [
+    0.5,
+    0.0
+   ],
+   "sizeDelta": [
+    416,
+    108
+   ],
+   "pos": [
+    -275,
+    126
+   ],
+   "type": "simple",
+   "text": {
+    "stretchInsetY": -14,
+    "posY": 7,
+    "fontSize": 48,
+    "text": "取消",
+    "prefabText": "取消@11311\\r@"
+   },
+   "call": "CloseSkipMsgClick @0x2171638（取消）"
+  },
+  "btnOk": {
+   "anchor": [
+    0.5,
+    0.0
+   ],
+   "sizeDelta": [
+    416,
+    108
+   ],
+   "pos": [
+    275,
+    126
+   ],
+   "type": "simple",
+   "text": {
+    "stretchInsetY": -14,
+    "posY": 7,
+    "fontSize": 48,
+    "text": "确定",
+    "prefabText": "確定@11310@"
+   },
+   "call": "DoSkipClick @0x217165C（确认跳过 → FadeDoStop）"
+  }
+ },
+ "animTruth": {
+  "director": "UI_Avg/CanvasSkipMsg/Timeline/In",
+  "timeline": "UI_AVG_In（四画布共用）",
+  "bindings": {
+   "Mask": "AnimationTrack 'Mask' → CanvasSkipMsg/Mask，clip 'Recorded (4)' pid 2357650571853650383：alpha 0→0.5019608 / 0.25s（p(t)=-64.250984t³+24.094120t²，两端斜率 0）",
+   "Background": "AnimationTrack 'Backgrount' → CanvasSkipMsg/Background，clip 'Recorded (3)' pid -2449757218545749637：scale.y 0→1.2→1.0 / 0.4s",
+   "Event": "EventClip 0.5s 事件载体，无曲线，忽略",
+   "Dark/DarkAct": "仅顶层 UI_Avg/Timeline/In 绑定 Dark，本弹窗未绑定，忽略"
+  },
+  "correction": "work/out/UI_Avg_transitions.json 的 CanvasSkipMsg 条目（sizeDelta 400→0 / 暗幕 1→0）是共享 timeline 顶层轨道（restore_transitions.py 不下钻 GroupTrack），对应顶层 UI_Avg 的开场动画，不是本弹窗的"
+ }
+}

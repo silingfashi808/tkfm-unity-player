@@ -1348,6 +1348,13 @@ namespace TkfmPlayer
             }
             // 已播放剧本（CanvasLog）：一句一条，带说话人与可重播的语音
             Dialog.AddLog(speaker, text, voiceName);
+            // 【P6 设备端音频名表】bundle 名表条目的 manifest 时长恒 0 —— 打字等待期间
+            // 语音装载已完成并 CacheDuration 回填，推进门在这里补取真值（装载后取）。
+            if (voiceName != null && voiceDur <= 0)
+            {
+                var relNow = data.ResolveVoice(voiceName);
+                if (relNow != null) voiceDur = data.DurationOf(relNow);
+            }
             // auto 的等待：max(1400, 语音时长+300)；语音时长用 manifest 实测值（headless 也一致）
             var autoMs = Math.Max(1400, (voiceDur > 0 ? voiceDur : 2.0) * 1000 + 300);
             await t.tcs.Task;                    // 打完再开始等点击（auto 计时也从这里起）

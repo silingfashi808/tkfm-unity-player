@@ -162,8 +162,14 @@ namespace TkfmPlayer
                         + "\n\n旧数据已保留。", log, zipPath, isAndroid);
                     yield break;
                 }
+                // 【设备端解析管线】完整包可能只有 bundle+manifest（原始数据形态）——
+                // 管线按幂等基线补齐缺的部分（scripts/text/gallery/音频名表/图像）
+                CgPipelineReport fullReport = null;
+                yield return RunPipeline(target, log, v => fullReport = v);
                 yield return FinishPage("完整数据包导入完成\n\n" + target
-                    + "\n\n共 " + System.Threading.Volatile.Read(ref progressLanded) + " 个文件\n请重启播放器后生效",
+                    + "\n\n共 " + System.Threading.Volatile.Read(ref progressLanded) + " 个文件"
+                    + "\n" + (fullReport?.SummaryLine() ?? "")
+                    + "\n\n请重启播放器后生效",
                     log, zipPath, isAndroid);
                 yield break;
             }
@@ -175,10 +181,21 @@ namespace TkfmPlayer
             catch (Exception e) { rootErr = e.Message; }   // 迭代器 catch 里不能 yield，先记后判
             if (rootErr != null)
             {
-                yield return FinishPage("导入失败\n\n未找到现有数据目录，请先完成首次导入"
-                    + "（重启应用会进入导入引导），或改选完整数据包。\n\n" + FirstLine(rootErr),
-                    log, zipPath, isAndroid);
-                yield break;
+                // 【原始数据首次导入】没有现成数据根 = 直接拿包里的原始 bundle 建一个：
+                // 空目录走 L1 差集（全落地）→ 管线解析生成全部播放数据 → 重启即播。
+                string bootErr = null;
+                try
+                {
+                    dataRoot = FullImportTarget();
+                    Directory.CreateDirectory(dataRoot);
+                    log(TAG + " bootstrap new dataRoot -> " + dataRoot);
+                }
+                catch (Exception e) { bootErr = e.Message; }   // 迭代器 catch 里不能 yield，先记后判
+                if (bootErr != null)
+                {
+                    yield return FinishPage("导入失败\n\n无法创建数据目录：" + bootErr, log, zipPath, isAndroid);
+                    yield break;
+                }
             }
             log(TAG + " update -> " + dataRoot);
 
@@ -211,17 +228,35 @@ namespace TkfmPlayer
                 yield break;
             }
 
-            // 4) L2a 补页索引：必须主线程（AssetBundle.LoadFromMemory），页包通常只有几个
-            CgIndexResult idx = null;
-            if (result.Added > 0)
-            {
-                AndroidImportUi.SetStatus("正在补页索引…");
-                idx = CgUpdateIndexer.AddMissingPages(dataRoot, ListZipBundles(zipPath), log);
-                log(TAG + " index added=" + idx.Added + " scanned=" + idx.Scanned
-                    + " failed=" + idx.Failed.Count + " err=" + idx.Error);
-            }
+            // 4) 设备端解析管线（L2a 页索引 + P1..P9：剧本/文本/图鉴/音频名表/图像导出），
+            //    逐包泵 + 进度 UI；缺家族只禁能力不拒绝（§四 家族自检表）
+            CgPipelineReport pipeReport = null;
+            yield return RunPipeline(dataRoot, log, v => pipeReport = v);
+            yield return FinishPage(UpdateSummary(result, pipeReport), log, zipPath, isAndroid);
+        }
 
-            yield return FinishPage(UpdateSummary(result, idx), log, zipPath, isAndroid);
+        /// <summary>设备端解析管线 + 进度 UI。log 全量，状态栏只显示 [pipeline] 短行。</summary>
+        static IEnumerator RunPipeline(string dataRoot, Action<string> log, Action<CgPipelineReport> gotReport = null)
+        {
+            AndroidImportUi.SetStatus("正在生成播放数据…");
+            var report = new CgPipelineReport();
+            yield return CgDevicePipeline.Run(dataRoot, new CgPipelineOptions
+            {
+                Log = s =>
+                {
+                    log(s);
+                    AndroidImportUi.SetStatus(PipelineStatus(s));
+                },
+            }, report);
+            log(TAG + " pipeline " + report.SummaryLine().Replace('\n', ' '));
+            gotReport?.Invoke(report);
+        }
+
+        static string PipelineStatus(string s)
+        {
+            int i = s.IndexOf("[pipeline] ", StringComparison.Ordinal);
+            string body = i >= 0 ? s.Substring(i + 11) : s;
+            return "正在生成播放数据…\n\n" + body;
         }
 
         // ================================================================ 分派与落地
@@ -349,18 +384,22 @@ namespace TkfmPlayer
 
         // ================================================================ 结果页与工具
 
-        static string UpdateSummary(CgUpdateResult r, CgIndexResult idx)
+        static string UpdateSummary(CgUpdateResult r, CgPipelineReport pr)
         {
             string missing = r.Missing.Count > 0
                 ? "\n清单缺项 " + r.Missing.Count + " 个（见 update_report.json）" : "";
+            string pipe = pr == null
+                ? ""
+                : pr.Error != null
+                    ? "\n数据生成失败：" + pr.Error.Split('\n')[0]
+                    : "\n" + pr.SummaryLine().Replace("\n", " ");
             if (r.Added == 0 && r.Deleted == 0 && r.ExtrasLanded == 0)
-                return "数据已是最新\n\n新增 0 · 替换 0 · 保留 " + r.Kept + missing
+                return "数据已是最新\n\n新增 0 · 替换 0 · 保留 " + r.Kept + missing + pipe
                      + "\n\n如内容有变请重启播放器";
             return "数据包更新完成\n\n"
                  + "新增 " + r.Added + " · 替换 " + r.Deleted + " · 保留 " + r.Kept
                  + (r.ExtrasLanded > 0 ? "\n附加文件 " + r.ExtrasLanded + " 个" : "")
-                 + (idx != null && idx.Added > 0 ? "\n补页索引 +" + idx.Added : "")
-                 + missing
+                 + missing + pipe
                  + "\n\n请重启播放器后生效";
         }
 

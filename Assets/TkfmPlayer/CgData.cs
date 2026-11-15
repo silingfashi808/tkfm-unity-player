@@ -154,7 +154,8 @@ namespace TkfmPlayer
             dataRoot = ResolveDataRoot();
             string mp = Path.Combine(dataRoot, "manifest.json");
             man = JObject.Parse(File.ReadAllText(mp));
-            webPublic = (string)man["unity"]["web_public"];
+            // 【设备端管线 manifest】unity.web_public 可缺（原始数据导入形态）→ 直接平铺 dataRoot
+            webPublic = (string)man["unity"]?["web_public"];
             if (string.IsNullOrEmpty(webPublic) || !Directory.Exists(webPublic))
                 webPublic = dataRoot;   // 全量自包含的数据目录（APK 形态）可以直接平铺
 
@@ -427,6 +428,17 @@ namespace TkfmPlayer
             if (string.IsNullOrEmpty(rel)) return 0f;
             if (audioDurationByRel.TryGetValue(rel, out var d)) return d;
             return AudioDurationOf(AudioKeyOf(rel));
+        }
+
+        /// <summary>
+        /// 【设备端音频名表 P6】bundle 装载后的实测时长回填（manifest 里 bundle 名表条目时长恒 0，
+        /// 推进门在装载后取真值）。后续同一 rel 直接命中缓存，不再依赖装载。
+        /// </summary>
+        public void CacheDuration(string rel, float seconds)
+        {
+            if (string.IsNullOrEmpty(rel) || seconds <= 0f) return;
+            audioDuration[AudioKeyOf(rel)] = seconds;
+            audioDurationByRel[rel] = seconds;
         }
 
         // ------------------------------------------------------------ 剧本

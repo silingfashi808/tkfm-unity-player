@@ -220,6 +220,13 @@ namespace TkfmPlayer
         {
             if (clipCache.TryGetValue(rel, out var cached) && cached != null) { done(cached); yield break; }
             int g = gen;   // 跨批量清（ClearAudioCache）的在途装载：落地时代号已变 = 已被剧本边界作废，不再入缓存
+            // 【设备端音频名表 P6】"<bundleFile>/<assetName>" 形态 = bundle 名表条目：
+            // 直接 LoadAsset<AudioClip>，时长走装载后的真值（CacheDuration 回填推进门）。
+            if (rel.Contains(".bundle/"))
+            {
+                yield return LoadClipFromBundle(rel, g, done);
+                yield break;
+            }
             string path = data.AudioPath(rel);
             string uri = "file:///" + path.Replace('\\', '/').Replace(" ", "%20");
             using (var req = UnityWebRequestMultimedia.GetAudioClip(uri, TypeOf(rel)))
@@ -236,6 +243,51 @@ namespace TkfmPlayer
                 if (g == gen && clip != null) clipCache[rel] = clip;   // null 不入缓存（= 永久 miss 反复重载）
                 done(clip);
             }
+        }
+
+        // bundle 名表装载：LoadAsset 后 Unload(false)（保留已加载 clip 的数据本体）。
+        // 时长回填（推进门在装载后取，P6 契约）；miss 不入缓存。
+        IEnumerator LoadClipFromBundle(string rel, int g, Action<AudioClip> done)
+        {
+            int slash = rel.IndexOf('/');
+            string bundleFile = slash > 0 ? rel.Substring(0, slash) : rel;
+            string asset = slash > 0 ? rel.Substring(slash + 1) : rel;
+            string path = data.BundlePath(bundleFile);
+            if (!File.Exists(path))
+            {
+                LogFn($"[audio] bundle 缺失 {bundleFile}");
+                done(null);
+                yield break;
+            }
+            byte[] bytes = File.ReadAllBytes(path);
+            var ab = AssetBundle.LoadFromMemory(CgUpdateUnpacker.Stripped(bytes));
+            if (ab == null)
+            {
+                LogFn($"[audio] bundle 装载失败 {bundleFile}");
+                done(null);
+                yield break;
+            }
+            AudioClip clip = null;
+            try
+            {
+                clip = ab.LoadAsset<AudioClip>(asset)
+                      ?? ab.LoadAsset<AudioClip>(asset + ".mp3")
+                      ?? ab.LoadAsset<AudioClip>(asset + ".wav")
+                      ?? ab.LoadAsset<AudioClip>(asset + ".ogg");
+            }
+            catch (Exception e)
+            {
+                LogFn($"[audio] bundle 资产异常 {rel}: {e.Message}");
+            }
+            ab.Unload(false);
+            if (clip != null)
+            {
+                clip.name = rel;
+                data.CacheDuration(rel, clip.length);
+                if (g == gen) clipCache[rel] = clip;
+            }
+            else LogFn($"[audio] bundle 里没有 {asset}（{bundleFile}）");
+            done(clip);
         }
 
         /// <summary>
@@ -271,6 +323,9 @@ namespace TkfmPlayer
             host.StartCoroutine(LoadClip(rel, clip =>
             {
                 if (clip == null || g != gen || req != voiceReq2D) return;   // 过期请求：丢弃，不去掐槽
+                // 【P6】bundle 名表条目：装载后才拿到真时长 → 激活窗（闪避）用真值延长
+                if (clip.length > 0)
+                    voiceActiveUntil = Math.Max(voiceActiveUntil, lastTick + clip.length * 1000.0);
                 StopSlot(ref voiceSource);                  // 现请求仍先掐槽（回想重播不经过 StopVoiceBox）
                 voiceSource = NewSource(1f, false, Track.Voice);
                 voiceSource.clip = clip;
@@ -314,6 +369,9 @@ namespace TkfmPlayer
             host.StartCoroutine(LoadClip(rel, clip =>
             {
                 if (clip == null || g != gen || req != voiceReq3D) return;
+                // 【P6】bundle 名表条目：装载后才拿到真时长 → 激活窗（闪避）用真值延长
+                if (clip.length > 0)
+                    voiceActiveUntil = Math.Max(voiceActiveUntil, lastTick + clip.length * 1000.0);
                 StopSlot(ref voice3DSource);
                 voice3DSource = NewSource(1f, false, Track.Voice, is3D: at != null, parent: at, rollOff: true);
                 voice3DSource.clip = clip;

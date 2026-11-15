@@ -1,0 +1,329 @@
+{
+ "source": "uis.bundle / UI_FilterSort 序列化引用 + UI_Femdom MemberSample RareWord",
+ "sprites": {
+  "rare_r": {
+   "file": "rare_r.png",
+   "name": "UIicon_055b",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 78,
+   "h": 40,
+   "pathId": -3594210608708961258
+  },
+  "rare_sr": {
+   "file": "rare_sr.png",
+   "name": "UIicon_055a",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 78,
+   "h": 40,
+   "pathId": 1211689192621147035
+  },
+  "rare_ssr": {
+   "file": "rare_ssr.png",
+   "name": "UIicon_055",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 78,
+   "h": 40,
+   "pathId": -5996113633463593700
+  },
+  "kind_1": {
+   "file": "kind_1.png",
+   "name": "UIicon_008",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 138,
+   "h": 138,
+   "pathId": 8109439722837567756
+  },
+  "kind_2": {
+   "file": "kind_2.png",
+   "name": "UIicon_009",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 138,
+   "h": 138,
+   "pathId": -5691509287534736748
+  },
+  "kind_3": {
+   "file": "kind_3.png",
+   "name": "UIicon_010",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 138,
+   "h": 138,
+   "pathId": -4016371638605847424
+  },
+  "kind_4": {
+   "file": "kind_4.png",
+   "name": "UIicon_011",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 138,
+   "h": 138,
+   "pathId": -5412729350479638014
+  },
+  "kind_5": {
+   "file": "kind_5.png",
+   "name": "UIicon_012",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 138,
+   "h": 138,
+   "pathId": -4969387052182673893
+  },
+  "prop_1": {
+   "file": "prop_1.png",
+   "name": "UIicon_013",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 84,
+   "h": 84,
+   "pathId": -8325775020965130654
+  },
+  "prop_2": {
+   "file": "prop_2.png",
+   "name": "UIicon_014",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 84,
+   "h": 84,
+   "pathId": -450754367732352353
+  },
+  "prop_3": {
+   "file": "prop_3.png",
+   "name": "UIicon_015",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 84,
+   "h": 84,
+   "pathId": -7266778749409141889
+  },
+  "prop_4": {
+   "file": "prop_4.png",
+   "name": "UIicon_016",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 84,
+   "h": 84,
+   "pathId": 8408329304166759300
+  },
+  "prop_5": {
+   "file": "prop_5.png",
+   "name": "UIicon_017",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 84,
+   "h": 84,
+   "pathId": -7791191785109290207
+  },
+  "dlg_panel": {
+   "file": "dlg_panel.png",
+   "name": "UIbak_045",
+   "atlas": "UI_Bak_O_rgb",
+   "w": 250,
+   "h": 250,
+   "pathId": -2049048141816347987
+  },
+  "dlg_bar": {
+   "file": "dlg_bar.png",
+   "name": "UIbak_032",
+   "atlas": "UI_Bak_O_rgb",
+   "w": 72,
+   "h": 72,
+   "pathId": -5213907658648059889
+  },
+  "dlg_soft": {
+   "file": "dlg_soft.png",
+   "name": "UIbak_039",
+   "atlas": "UI_Bak_O_rgb",
+   "w": 48,
+   "h": 48,
+   "pathId": 7067030058587988022
+  },
+  "dlg_rarebg": {
+   "file": "dlg_rarebg.png",
+   "name": "UIbak_001",
+   "atlas": "UI_Firstpack_O_rgb",
+   "w": 24,
+   "h": 24,
+   "pathId": -6867594264066169696
+  },
+  "dlg_btn_dark": {
+   "file": "dlg_btn_dark.png",
+   "name": "UIbtn_007",
+   "atlas": "UI_Btn2_O_rgb",
+   "w": 108,
+   "h": 108,
+   "pathId": -6914983880272532461
+  },
+  "dlg_btn_ok": {
+   "file": "dlg_btn_ok.png",
+   "name": "UIbtn_006",
+   "atlas": "UI_Firstpack_O_rgb",
+   "w": 418,
+   "h": 108,
+   "pathId": -4004923191913442868
+  },
+  "dlg_btn_cancel": {
+   "file": "dlg_btn_cancel.png",
+   "name": "UIbtn_005",
+   "atlas": "UI_Btn_O_rgb",
+   "w": 418,
+   "h": 108,
+   "pathId": -8364028293923690753
+  },
+  "dlg_btn_close": {
+   "file": "dlg_btn_close.png",
+   "name": "UIbtn_029",
+   "atlas": "UI_Firstpack_O_rgb",
+   "w": 146,
+   "h": 146,
+   "pathId": -946380258205775784
+  },
+  "rare_n": {
+   "file": "rare_n.png",
+   "name": "UIicon_055c",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 78,
+   "h": 40,
+   "pathId": 972303330137855094
+  }
+ },
+ "borders": {
+  "rare_r": [
+   35,
+   20,
+   39,
+   7
+  ],
+  "rare_sr": [
+   25,
+   20,
+   39,
+   7
+  ],
+  "rare_ssr": [
+   12,
+   20,
+   39,
+   7
+  ],
+  "kind_1": [
+   13,
+   69,
+   69,
+   3
+  ],
+  "kind_2": [
+   13,
+   69,
+   69,
+   3
+  ],
+  "kind_3": [
+   13,
+   69,
+   69,
+   3
+  ],
+  "kind_4": [
+   13,
+   69,
+   69,
+   3
+  ],
+  "kind_5": [
+   13,
+   69,
+   69,
+   3
+  ],
+  "prop_1": [
+   14,
+   42,
+   42,
+   3
+  ],
+  "prop_2": [
+   14,
+   42,
+   42,
+   3
+  ],
+  "prop_3": [
+   15,
+   42,
+   42,
+   3
+  ],
+  "prop_4": [
+   15,
+   42,
+   42,
+   3
+  ],
+  "prop_5": [
+   14,
+   42,
+   42,
+   3
+  ],
+  "dlg_panel": [
+   24,
+   24,
+   24,
+   24
+  ],
+  "dlg_bar": [
+   20,
+   20,
+   20,
+   20
+  ],
+  "dlg_soft": [
+   16,
+   16,
+   16,
+   16
+  ],
+  "dlg_rarebg": [
+   8,
+   8,
+   8,
+   8
+  ],
+  "dlg_btn_dark": [
+   30,
+   30,
+   30,
+   30
+  ],
+  "dlg_btn_ok": [
+   24,
+   12,
+   24,
+   12
+  ],
+  "dlg_btn_cancel": [
+   24,
+   12,
+   24,
+   12
+  ],
+  "dlg_btn_close": [
+   8,
+   73,
+   73,
+   8
+  ],
+  "rare_n": [
+   34,
+   19,
+   39,
+   8
+  ]
+ },
+ "elementColors": {
+  "prop_1": "#BE4230",
+  "prop_2": "#2F7BB4",
+  "prop_3": "#3B9458",
+  "prop_4": "#B77F49",
+  "prop_5": "#7B4AB8"
+ },
+ "elementLabels": {
+  "prop_1": "火",
+  "prop_2": "水",
+  "prop_3": "风",
+  "prop_4": "光",
+  "prop_5": "暗"
+ }
+}

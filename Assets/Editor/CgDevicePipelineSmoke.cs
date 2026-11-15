@@ -1,0 +1,326 @@
+// 设备端解析管线冒烟（edit-mode batchmode，M1/M2 验收：import_parse_pipeline_plan_2026-11-15.md §五）：
+//   Unity.exe -batchmode -projectPath D:/Unity/exp/p3895
+//     -executeMethod CgDevicePipelineSmoke.Run -logFile out/device_pipeline_smoke.log -quit
+//
+// 数据源 = tkfm.zip 的原始 bundle（设备端同款输入形态）：按家族抽出
+//   avgdata/stringdata/maindata/cgpack*/charpics*/avgbg*/bgm*/uis + sound 子集 + 2 个 cg 页包
+// 落地成 device dataRoot（bundles/ 平铺 + manifest.json = PC web manifest 去 audio 字段），
+// 跑 CgDevicePipeline（协程手动泵），然后与 PC 产物逐字段对账：
+//   A) savg 剧本 JSON：device scripts/*.json vs PC public/scripts + avg_scripts.json（2261 共有
+//      逐字段 100%；57524 为 bundle 较新数据版本，白名单；bundle 独有 12 个解析健全即可）
+//   B) text/sc.json + text/charnames_sc.json：全字典 100%
+//   C) avgdata.json：100%（2416/57524 白名单 = PC 侧导出较旧）
+//   D) gallery.json：角色/槽位/标题/属性/职业/台词数/演员/previewNative 逐字段 100%
+//      （page/preview/portrait 依赖各自环境产物，报告差异不强断）
+//   E) manifest.avgbg 名表 = PC 全量；音频名表条目格式 + 抽查 bgm 解析键
+// 退出码 0 = 全部 PASS。
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
+using Newtonsoft.Json.Linq;
+using TkfmPlayer;
+using UnityEditor;
+using UnityEngine;
+
+public static class CgDevicePipelineSmoke
+{
+    const string ROOT = @"D:/手游文件夹/tkfm";
+    const string ZIP = ROOT + "/tkfm.zip";
+    const string PC_PUBLIC = ROOT + "/work/player/public";
+    const string OUT = @"D:/Unity/exp/out/device_pipeline_smoke";
+    static string DataRoot => Path.Combine(OUT, "dataRoot");
+    static string BundlesDir => Path.Combine(DataRoot, "bundles");
+
+    // PC 侧导出较旧的已知差异（bundle 是更新后的数据版本，内容合法即视为 PASS）
+    static readonly HashSet<string> DataVerWhitelist = new HashSet<string> { "2416", "57524" };
+
+    public static void Run()
+    {
+        var fails = new List<string>();
+        void Check(string name, bool ok, object detail = null)
+        {
+            Debug.Log($"[pipe-smoke] {(ok ? "PASS" : "FAIL")} {name} {detail}");
+            if (!ok) fails.Add(name + " => " + detail);
+        }
+
+        try
+        {
+            PrepareBundles();
+
+            // manifest = PC web manifest，去掉 audio（设备端要自己生成名表）与 unity.web_public
+            var man = JObject.Parse(File.ReadAllText(Path.Combine(PC_PUBLIC, "manifest.json")));
+            man.Remove("audio");
+            man.Remove("unity");
+            Directory.CreateDirectory(DataRoot);
+            File.WriteAllText(Path.Combine(DataRoot, "manifest.json"), man.ToString(Newtonsoft.Json.Formatting.Indented));
+            // 每次冒烟都全量重跑（bundle 抽取有缓存，其余段秒级~分钟级）
+            foreach (var stale in new[] { "pipeline_state.json", "pipeline_report.json" })
+                try { File.Delete(Path.Combine(DataRoot, stale)); } catch { }
+
+            // 跑管线（协程手动泵；batchmode 无帧循环，yield null 直接继续）
+            var report = new CgPipelineReport();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            Pump(CgDevicePipeline.Run(DataRoot, new CgPipelineOptions
+            {
+                SkipManifestPages = true,        // 页索引另由 CgUpdateIndexerSmoke 覆盖
+                SkipImages = Environment.GetEnvironmentVariable("TKFM_SMOKE_NOIMG") == "1",
+                Log = m => Debug.Log("[pipe] " + m),
+            }, report));
+            sw.Stop();
+            Debug.Log($"[pipe-smoke] pipeline {report.SummaryLine()}  {sw.Elapsed.TotalSeconds:F0}s");
+            Check("pipeline.no-error", report.Error == null, report.Error);
+            Check("pipeline.scripts", report.ScriptsParsed >= 2270, report.ScriptsParsed);
+            Check("pipeline.gallery", report.GalleryChars >= 210 && report.GallerySlots >= 615,
+                  $"{report.GalleryChars}chars/{report.GallerySlots}cgs");
+            Check("pipeline.text", report.TextEntries >= 700000, report.TextEntries);
+            Check("pipeline.audio", report.AudioEntries + report.BgmEntries > 300, report.AudioEntries + report.BgmEntries);
+
+            ReconcileScripts(Check);
+            ReconcileText(Check);
+            ReconcileAvgdata(Check);
+            ReconcileGallery(Check);
+            ReconcileManifest(Check);
+        }
+        catch (Exception e)
+        {
+            fails.Add("EXCEPTION " + e);
+            Debug.LogException(e);
+        }
+
+        Debug.Log($"[pipe-smoke] == PASS {fails.Count == 0}  失败 {fails.Count} 项");
+        foreach (var f in fails) Debug.Log("[pipe-smoke] FAIL: " + f);
+        EditorApplication.Exit(fails.Count == 0 ? 0 : 1);
+    }
+
+    // ---------------------------------------------------------- 协程手动泵
+    static void Pump(IEnumerator it)
+    {
+        while (it.MoveNext()) { /* batchmode：yield null 直接继续 */ }
+    }
+
+    // ---------------------------------------------------------- 数据准备
+    // tkfm.zip -> dataRoot/bundles（按家族抽取；已存在的文件跳过 = 跨跑次缓存）
+    static void PrepareBundles()
+    {
+        Directory.CreateDirectory(BundlesDir);
+        using (var z = ZipFile.OpenRead(ZIP))
+        {
+            var take = new List<string>();
+            var voiceSub = new List<string>();
+            foreach (var e in z.Entries)
+            {
+                string name = Path.GetFileName(e.FullName);
+                if (!name.EndsWith(".bundle", StringComparison.OrdinalIgnoreCase)) continue;
+                if (name.StartsWith("avgdata") || name.StartsWith("stringdata") || name.StartsWith("maindata") ||
+                    name.StartsWith("cgpack") || name.StartsWith("charpics") || name.StartsWith("avgbg") ||
+                    name.StartsWith("bgm") || name.StartsWith("uis") || name.StartsWith("sound19_"))
+                    take.Add(e.FullName);
+                else if (Regex.IsMatch(name, @"^cg\d{5}_assets_all_") &&
+                         (name.StartsWith("cg10011_") || name.StartsWith("cg10091_") || name.StartsWith("cg11961_")))
+                    take.Add(e.FullName);                      // 家族自检计数用（页索引另测）
+                else if (Regex.IsMatch(name, @"^sound\d+_jp_assets_all_"))
+                    voiceSub.Add(e.FullName);                  // 语音包子集（前 25 个）
+            }
+            foreach (var full in voiceSub.OrderBy(x => x, StringComparer.Ordinal).Take(25))
+                take.Add(full);
+
+            int landed = 0;
+            foreach (var full in take.Distinct())
+            {
+                string dst = Path.Combine(BundlesDir, Path.GetFileName(full));
+                if (File.Exists(dst) && new FileInfo(dst).Length > 0) { landed++; continue; }
+                z.GetEntry(full).ExtractToFile(dst, true);
+            }
+            Debug.Log($"[pipe-smoke] bundles 齐备 {landed}/{take.Distinct().Count()}（从 tkfm.zip 抽取）");
+        }
+    }
+
+    // ---------------------------------------------------------- A) savg 剧本
+    static void ReconcileScripts(Action<string, bool, object> check)
+    {
+        var devDir = Path.Combine(DataRoot, "scripts");
+        var devFiles = Directory.GetFiles(devDir, "savg*.json");
+        check("scripts.count", devFiles.Length >= 2274, devFiles.Length);
+
+        // PC avg_scripts.json 的键 = **字节头部 avgID**（12 处与资产名不一致且互相覆盖），
+        // file 字段才是资产名。播放器/图鉴的剧本身份 = 资产名（游戏 savg{doneAvgID:D5} 按名取），
+        // 所以这里按 PC 的 file 字段还原"资产名 → PC 条目"再逐字段对账。
+        var pcScripts = JObject.Parse(File.ReadAllText(Path.Combine(ROOT, "work/out/avg_scripts.json")));
+        var pcByAsset = new Dictionary<int, JObject>();
+        foreach (var kv in pcScripts)
+        {
+            var file = (string)kv.Value?["file"];
+            if (file != null && file.StartsWith("savg") && int.TryParse(file.Substring(4), out var aid))
+                pcByAsset[aid] = (JObject)kv.Value;
+        }
+        int common = 0, mismatch = 0, whitelist = 0, devOnly = 0;
+        var bad = new List<string>();
+        foreach (var f in devFiles)
+        {
+            string sidStr = Path.GetFileNameWithoutExtension(f).Substring(4);
+            if (!int.TryParse(sidStr, out var sid)) continue;
+            var d = JObject.Parse(File.ReadAllText(f));
+            if (!pcByAsset.TryGetValue(sid, out var pc)) { devOnly++; continue; }
+            common++;
+            if (DataVerWhitelist.Contains(sidStr)) { whitelist++; continue; }
+            bool eq = (int)d["a"] == (int)pc["a"] && (int)d["b"] == (int)pc["b"]
+                      && JArray.DeepEquals(d["entries"], pc["entries"])
+                      && JArray.DeepEquals(d["cmds"], pc["cmds"])
+                      && (string)d["footer"] == (string)pc["footer"]
+                      && (string)d["file"] == (string)pc["file"];
+            if (!eq)
+            {
+                mismatch++;
+                if (bad.Count < 5) bad.Add(sidStr);
+            }
+        }
+        check("scripts.common", common >= 2255, common);
+        check("scripts.100pct", mismatch == 0, $"mismatch={mismatch} 例:{string.Join(",", bad)} (白名单={whitelist} bundle独有={devOnly})");
+        check("scripts.coverage", common + devOnly == devFiles.Length, $"files={devFiles.Length} common={common} devOnly={devOnly}");
+    }
+
+    // ---------------------------------------------------------- B) 文本
+    static void ReconcileText(Action<string, bool, object> check)
+    {
+        foreach (var lang in new[] { "sc", "jp", "tc" })
+        {
+            var dev = JObject.Parse(File.ReadAllText(Path.Combine(DataRoot, "text", lang + ".json")));
+            var pc = JObject.Parse(File.ReadAllText(Path.Combine(PC_PUBLIC, "text", lang + ".json")));
+            check($"text.{lang}", JToken.DeepEquals(dev, pc), $"{dev.Count} vs {pc.Count}");
+        }
+        var devN = JObject.Parse(File.ReadAllText(Path.Combine(DataRoot, "text", "charnames_sc.json")));
+        var pcN = JObject.Parse(File.ReadAllText(Path.Combine(PC_PUBLIC, "text", "charnames_sc.json")));
+        check("charnames.sc", JToken.DeepEquals(devN, pcN), $"{devN.Count} vs {pcN.Count}");
+    }
+
+    // ---------------------------------------------------------- C) avgdata
+    static void ReconcileAvgdata(Action<string, bool, object> check)
+    {
+        var dev = JObject.Parse(File.ReadAllText(Path.Combine(DataRoot, "avgdata.json")));
+        var pc = JObject.Parse(File.ReadAllText(Path.Combine(PC_PUBLIC, "assets", "avgdata.json")));
+        check("avgdata.count", dev.Count >= pc.Count, $"{dev.Count} vs {pc.Count}");
+        int mismatch = 0;
+        var bad = new List<string>();
+        foreach (var kv in pc)
+        {
+            var d = dev[kv.Key] as JObject;
+            var p = kv.Value as JObject;
+            if (d == null || p == null) { mismatch++; if (bad.Count < 5) bad.Add(kv.Key + ":missing"); continue; }
+            bool eq = (int)d["initBg"] == (int)p["initBg"] && (int)d["initBgm"] == (int)p["initBgm"]
+                      && JArray.DeepEquals(d["particles"], p["particles"])
+                      && JArray.DeepEquals(d["actors"], p["actors"]);
+            if (!eq)
+            {
+                if (!DataVerWhitelist.Contains(kv.Key))
+                {
+                    mismatch++;
+                    if (bad.Count < 5) bad.Add(kv.Key);
+                }
+            }
+        }
+        check("avgdata.100pct", mismatch == 0, $"mismatch={mismatch} 例:{string.Join(",", bad)}（白名单=数据版本较新的 {DataVerWhitelist.Count} 个）");
+    }
+
+    // ---------------------------------------------------------- D) gallery
+    static void ReconcileGallery(Action<string, bool, object> check)
+    {
+        var dev = JObject.Parse(File.ReadAllText(Path.Combine(DataRoot, "gallery.json")));
+        var pc = JObject.Parse(File.ReadAllText(Path.Combine(PC_PUBLIC, "gallery.json")));
+        check("gallery.version", (int)dev["version"] == 2, dev["version"]);
+
+        var devChars = ((JArray)dev["characters"]).ToDictionary(c => (int)c["id"]);
+        var pcChars = ((JArray)pc["characters"]).ToDictionary(c => (int)c["id"]);
+        check("gallery.chars", devChars.Count == pcChars.Count, $"{devChars.Count} vs {pcChars.Count}");
+
+        int bad = 0;
+        var details = new List<string>();
+        void Cmp(string what, object a, object b)
+        {
+            if (!Equals(a, b))
+            {
+                bad++;
+                if (details.Count < 30) details.Add($"{what}: dev={a} pc={b}");
+            }
+        }
+        foreach (var kv in pcChars)
+        {
+            if (!devChars.TryGetValue(kv.Key, out var d))
+            {
+                bad++;
+                if (details.Count < 30) details.Add($"char {kv.Key}: dev 缺");
+                continue;
+            }
+            var p = kv.Value;
+            foreach (var f in new[] { "name", "jp", "short", "tag", "rarity", "rarityLabel",
+                                      "element", "elementLabel", "kind", "kindLabel" })
+                Cmp($"char{kv.Key}.{f}", d[f], p[f]);
+
+            var devCgs = ((JArray)d["cgs"]).ToDictionary(g => (int)g["slot"]);
+            foreach (var g in (JArray)p["cgs"])
+            {
+                int slot = (int)g["slot"];
+                if (!devCgs.TryGetValue(slot, out var dg))
+                {
+                    bad++;
+                    if (details.Count < 30) details.Add($"char{kv.Key} slot{slot}: dev 缺");
+                    continue;
+                }
+                foreach (var f in new[] { "script", "title", "lines", "cmds", "previewNative", "slot" })
+                    Cmp($"char{kv.Key}.s{slot}.{f}", dg[f], g[f]);
+                Cmp($"char{kv.Key}.s{slot}.cast", ((JArray)dg["cast"]).ToString(Newtonsoft.Json.Formatting.None),
+                    ((JArray)g["cast"]).ToString(Newtonsoft.Json.Formatting.None));
+                Cmp($"char{kv.Key}.s{slot}.players", ((JArray)dg["players"]).ToString(Newtonsoft.Json.Formatting.None),
+                    ((JArray)g["players"]).ToString(Newtonsoft.Json.Formatting.None));
+            }
+        }
+        Cmp("stats.cgs", dev["stats"]["cgs"], pc["stats"]["cgs"]);
+        check("gallery.fields-100pct", bad == 0, $"diff={bad}\n  " + string.Join("\n  ", details));
+
+        // 环境依赖字段（page/preview/portrait/skipped）：只报告
+        int pageDiff = 0, nativeDev = 0, nativePc = 0;
+        foreach (var kv in pcChars)
+        {
+            if (!devChars.TryGetValue(kv.Key, out var d)) continue;
+            var devCgs = ((JArray)d["cgs"]).ToDictionary(g => (int)g["slot"]);
+            foreach (var g in (JArray)kv.Value["cgs"])
+            {
+                if (!devCgs.TryGetValue((int)g["slot"], out var dg)) continue;
+                if ((string)dg["page"] != (string)g["page"]) pageDiff++;
+                if ((bool)dg["previewNative"]) nativeDev++;
+                if ((bool)g["previewNative"]) nativePc++;
+            }
+        }
+        Debug.Log($"[pipe-smoke] gallery 环境差异报告: page差 {pageDiff} · native dev={nativeDev} pc={nativePc}");
+    }
+
+    // ---------------------------------------------------------- E) manifest
+    static void ReconcileManifest(Action<string, bool, object> check)
+    {
+        var dev = JObject.Parse(File.ReadAllText(Path.Combine(DataRoot, "manifest.json")));
+        var pc = JObject.Parse(File.ReadAllText(Path.Combine(PC_PUBLIC, "manifest.json")));
+
+        var devBg = new HashSet<string>(((JArray)dev["avgbg"]).Select(x => x.ToString()));
+        var pcBg = new HashSet<string>(((JArray)pc["avgbg"]).Select(x => x.ToString()));
+        check("manifest.avgbg", devBg.SetEquals(pcBg), $"dev={devBg.Count} pc={pcBg.Count}");
+
+        var audio = dev["audio"] as JObject;
+        int bundleEntries = 0, badKeys = 0;
+        foreach (var kv in audio)
+        {
+            if (kv.Key.Contains(".bundle/")) bundleEntries++;
+            else badKeys++;
+        }
+        check("manifest.audio-format", bundleEntries > 300 && badKeys == 0,
+              $"bundle名表={bundleEntries} 非 bundle 键={badKeys}");
+        // 抽查：bgm038 / 语音 se / sfx 名都能被 AudioKeyOf 解析
+        string probe = audio.Properties()
+            .Select(p2 => p2.Name).FirstOrDefault(n => CgData.AudioKeyOf(n) == "bgm038");
+        check("manifest.audio-bgm038", probe != null, probe ?? "(无)");
+        Debug.Log($"[pipe-smoke] page_scripts: device={((JObject)dev["page_scripts"]).Count} pc={((JObject)pc["page_scripts"]).Count}");
+    }
+}
