@@ -41,6 +41,13 @@ namespace TkfmPlayer
          * 门在 Advance() 的补全分支之后 —— 见那里的注释与 AdvanceByAutoTimer 的绕行说明。 */
         public bool ClickAdvancesInAuto = true;
 
+        /* F5「CG自动播放」的一次性起播标记：由「用户主动选剧本」的入口置位
+         *（CgPlayerBootstrap.RequestScript / CgGallery.Play），StartScript 消费一次后清零。
+         * 语义 = 「下一次起播是否自动进入 auto」，不是持久状态（持久状态在 Bootstrap.AutoPlayOnStart）。
+         * op7 ChangeAvg 的内部 StartScript 不经过这两个入口，所以不会把用户手动关掉的 auto
+         * 又强行打开；无头批跑两个入口都有 !Headless 守卫，逐 pc 对账基线不受影响。 */
+        public bool PendingAutoStart;
+
         // ---- 剧本状态
         public List<int[]> cmds = new List<int[]>();
         public int pc;
@@ -732,6 +739,10 @@ namespace TkfmPlayer
              * 先释放会让旧 Execute 的 WaitTransition 看到旧 token 仍有效而多执行一条指令。 */
             runToken++;
             int token = runToken;
+            /* F5：一次性消费「起播自动进入 auto」的 pending 标记（谁置位见字段注释）。
+             * 在这里就取走并清零：即使下面起播失败/被新剧本取代，也不会残留到下一次。 */
+            bool autoStart = PendingAutoStart;
+            PendingAutoStart = false;
             // 新播放接管：旧终态通知作废、退出回图鉴的"已释放"标记、关掉可能残留的确认弹窗。
             ClearPendingEnd();
             IsReleasedForGallery = false;
@@ -745,6 +756,14 @@ namespace TkfmPlayer
             EnsureDialog();
             SetFastForward(false);
             SetModal(false);
+            /* F5「CG自动播放」：起播后自动进入 auto。位置必须在 SetFastForward(false) 之后 ——
+             * 那一步会按 autoModeBeforeFf 还原快进前的 auto（可能把 auto 关掉），先设会被覆盖。
+             * !Headless 守卫：无头批跑的逐 pc 对账基线必须保持"手动推进"语义不变。 */
+            if (autoStart && !Headless)
+            {
+                SetAutoMode(true);
+                LogFn("[autoPlay] 起播自动进入 auto（F5 设置：CG自动播放 ON）");
+            }
             running = false;
             EndKind = null;
             CancelAdvance();

@@ -197,6 +197,7 @@ MonoBehaviour:
   Speed: 1
   Seed: 12345
   ScriptId: 
+  AutoPlayOnStart: 0
   DumpPath: 
   ShotsDir: 
   ShotAfterCmd: 0

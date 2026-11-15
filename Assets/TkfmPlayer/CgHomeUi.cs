@@ -9,22 +9,23 @@
 //              仍是 CgSettingsUi 弹窗（5 轨 + 静音）的职责。改动即时生效
 //              audio.SetVolume；确定 = PlayerPrefs 持久化，取消 = snapshot 回滚
 //             （audio.LoadState，与 CgSettingsUi.Open/Close 同一套）。
-//   播放小节（F3/F4，2026-11-14）：音轨行下面两行 —— 帧率（30/60/120 三段式按钮，
-//              选中档 skin blue 填充）与「自动时点击推进」（右侧 toggle 开关，
-//              复用 CgSettingsUi 静音行的 ui_btn_toggle/ui_btn_toggle_on + ON/OFF 文字做法）。
-//              这两行没有「取消回滚」语义：按下即经 Bootstrap 注入的回调立即生效并
-//              持久化（见 OnFpsChanged / OnClickAdvanceChanged），打开子页时从
-//              PlayerPrefs 回填（音量行仍走 CgAudioSys + snapshot）。播放中的
-//              CgSettingsUi 弹窗是游戏复刻件，不加这两项。
+//   播放小节（F3/F4/F5，2026-11-14）：音轨行下面三行 —— 帧率（30/60/120 三段式按钮，
+//              选中档 skin blue 填充）、「自动时点击推进」与「CG自动播放」（右侧 toggle
+//              开关，复用 CgSettingsUi 静音行的 ui_btn_toggle/ui_btn_toggle_on + ON/OFF
+//              文字做法）。F5 = 每次「选好剧本起播」时自动进入 auto 推进（默认 OFF，
+//              一次性生效于下一次起播，见 CgRunner.PendingAutoStart）。
+//              这三行没有「取消回滚」语义：按下即经 Bootstrap 注入的回调立即生效并
+//              持久化（见 OnFpsChanged / OnClickAdvanceChanged / OnAutoPlayChanged），
+//              打开子页时从 PlayerPrefs 回填（音量行仍走 CgAudioSys + snapshot）。播放中的
+//              CgSettingsUi 弹窗是游戏复刻件，不加这几项。
 //   数据小节（2026-11-14）：「游戏数据包」行 —— label 左 + 右侧「导入/更新」丝带按钮
 //              （ui_btn_apply 整图拉伸，同首页大按钮做法）。点击 → PressDataImport：
 //              冒烟/外部注入走 OnDataImportRequested，运行时内置协程
 //              CgUpdateImportFlow.Run（系统文件选择器选 zip → 解包/换入 → 结果页，
 //              沿用首次导入的 SAF 链路与 AndroidImportUi 覆盖层）。
-//   角色鉴赏 → 未实现：Android 真机用系统 Toast（com.unity3d.player.UnityPlayer.currentActivity
-//              + android.widget.Toast，runOnUiThread + LENGTH_SHORT）；编辑器/PC 退化为
-//              本画布内的小横幅（白底圆角、深色字、1.6s 后 0.4s 淡出，unscaled time），
-//              两种路径都 Debug.Log。
+//   角色鉴赏（2026-11-14）→ 打开角色鉴赏 demo（OnOpenCharaViewer 注入：Bootstrap 落在
+//              Home.Hide + CgCharaViewerUi.Open；「功能暂时未实现」Toast/横幅已随 demo
+//              下线，横幅/Toast 全套代码一并删除）。
 //
 // 层级：自带 Canvas sortingOrder=1100 —— 图鉴(1000)之上、CgSettingsUi 设置弹窗(1200)之下
 //       （M 键/菱形菜单键唤出的设置弹窗盖在首页上属预期），加载提示(2000)/致命错误(9999)仍在其上。
@@ -45,8 +46,9 @@
 //   CgSettingsUi.PrefKey 是 private 常量，这里只能用同样字面量 —— 两处需同步，不要改 CgSettingsUi。
 //   muted 标志本页不读不写（CgSettingsUi.LoadPrefs 在 Bootstrap 里先于本组件把完整状态
 //   灌进同一个 CgAudioSys，首页只需保证音量键成套写入）。
-//   F3/F4 的播放配置用独立命名空间（与音量键分开，键名常量 public 给 Bootstrap 读/写）：
-//   "tkfm.cg.player.v1.fps"（int 30/60/120，默认 60）、"tkfm.cg.player.v1.clickAdv"（int 1/0，默认 1）。
+//   F3/F4/F5 的播放配置用独立命名空间（与音量键分开，键名常量 public 给 Bootstrap 读/写）：
+//   "tkfm.cg.player.v1.fps"（int 30/60/120，默认 60）、"tkfm.cg.player.v1.clickAdv"（int 1/0，默认 1）、
+//   "tkfm.cg.player.v1.autoPlay"（int 1/0，默认 0 = OFF）。
 //
 // 版式：首页不用嵌套 LayoutGroup（CgSettingsUi 的坑：嵌套布局组首帧只算外层，子级停在
 //       RectTransform 默认的 100x100），标题与 3 个大按钮全部锚点比例定位，版式确定性优先；
@@ -74,25 +76,25 @@ namespace TkfmPlayer
         static readonly float[] BtnAnchorY = { 0.66f, 0.48f, 0.30f };
         // PlayerPrefs 键前缀：与 CgSettingsUi.PrefKey（private）字面量完全一致，两处需同步。
         const string PrefKey = "tkfm.cg.settings.v1";
-        // ---- F3/F4 播放配置（独立命名空间，与音量键 tkfm.cg.settings.v1.* 分开）：
+        // ---- F3/F4/F5 播放配置（独立命名空间，与音量键 tkfm.cg.settings.v1.* 分开）：
         //      fps = 目标帧率档位（30/60/120，默认 60；120 是游戏原本没有的档位）；
-        //      clickAdv = 自动播放时点击是否仍推进（1=是[默认]/0=否）。
-        //      Bootstrap 负责读键应用（targetFrameRate / Runner.ClickAdvancesInAuto），
-        //      并在注入的回调里持久化 —— 本类只建 UI、回填与转发。
+        //      clickAdv = 自动播放时点击是否仍推进（1=是[默认]/0=否）；
+        //      autoPlay = 每次选好剧本起播时自动进入 auto（1=是/0=否[默认]）。
+        //      Bootstrap 负责读键应用（targetFrameRate / Runner.ClickAdvancesInAuto /
+        //      Runner.PendingAutoStart），并在注入的回调里持久化 —— 本类只建 UI、回填与转发。
         public const string PrefPlayerKey = "tkfm.cg.player.v1";
         public const string PrefFps = PrefPlayerKey + ".fps";
         public const string PrefClickAdv = PrefPlayerKey + ".clickAdv";
+        public const string PrefAutoPlay = PrefPlayerKey + ".autoPlay";
         public const int DefaultFps = 60;
         public const int DefaultClickAdv = 1;
+        public const int DefaultAutoPlay = 0;   // F5 默认 OFF（保持原版"起播手动推进"手感）
         public static readonly int[] FpsChoices = { 30, 60, 120 };
         const string HomeTitle = "天下布魔 CG 播放器";
-        const string NotImplementedText = "功能暂时未实现";
         const float PanelW = 620f, PanelH = 920f;    // 首页白面板（画布 720×1600 参考系下的尺寸）
         const float BtnW = 460f, BtnH = 128f;        // 首页大按钮
         const float ROW_H = 88f, ROW_GAP = 14f;      // 设置子页行尺寸（同 CgSettingsUi）
         const float TRACK_H = 10f;                   // 音量轨道/填充条的高度（胶囊直径，同 CgSettingsUi）
-        const float BannerHoldSeconds = 1.6f;        // 横幅全亮显示时长（unscaled）
-        const float BannerFadeSeconds = 0.4f;        // 之后的淡出时长（共 ~2.0s 消失）
         // ui_bak_panel 的设计尺寸（游戏 1242 设计宽口径；CgSettingsUi.SliceTo 对 CanvasSetting
         // 面板用的同一对数值，9-slice 边框随控件尺寸等比换算）
         const float PanelDesignW = 1142f, PanelDesignH = 2060f;
@@ -108,6 +110,11 @@ namespace TkfmPlayer
         public Action OnOpenGallery;
 
         /// <summary>
+        /// Bootstrap 注入的「打开角色鉴赏」回调（Home.Hide + CgCharaViewerUi.Open）。
+        /// </summary>
+        public Action OnOpenCharaViewer;
+
+        /// <summary>
         /// F3：Bootstrap 注入的「帧率档位变更」回调 —— 立即应用 targetFrameRate 并持久化
         /// 到 PrefFps（CgPlayerBootstrap.SetTargetFps）。
         /// </summary>
@@ -118,6 +125,12 @@ namespace TkfmPlayer
         /// 并持久化到 PrefClickAdv（CgPlayerBootstrap.SetClickAdvancesInAuto）。
         /// </summary>
         public Action<bool> OnClickAdvanceChanged;
+
+        /// <summary>
+        /// F5：Bootstrap 注入的「CG自动播放」开关回调 —— 持久化到 PrefAutoPlay
+        /// （CgPlayerBootstrap.SetAutoPlayOnStart；生效时机 = 下一次选剧本起播）。
+        /// </summary>
+        public Action<bool> OnAutoPlayChanged;
 
         /// <summary>
         /// 「导入/更新游戏数据包」入口的注入点（冒烟用 flag 拦截）。null 时 PressDataImport
@@ -133,7 +146,7 @@ namespace TkfmPlayer
         public Slider SliderAt(int i) => i >= 0 && i < sliders.Count ? sliders[i] : null;
         public float SliderValue(int i) => i >= 0 && i < sliders.Count ? sliders[i].value : -1f;
 
-        // ---- F3/F4 验收接口（edit-mode 冒烟断言用）
+        // ---- F3/F4/F5 验收接口（edit-mode 冒烟断言用）
         public int FpsButtonCount => fpsButtons.Count;
         public string FpsButtonLabel(int i) => i >= 0 && i < fpsTexts.Count ? fpsTexts[i].text : "";
         public int FpsSelectedIndex => fpsSelected;
@@ -141,17 +154,13 @@ namespace TkfmPlayer
             ? FpsChoices[fpsSelected] : -1;
         public bool ClickAdvancesUi => clickAdvOn;                  // 「自动时点击推进」的 UI 态
         public string ClickAdvToggleText => clickAdvText != null ? clickAdvText.text : "";
+        public bool AutoPlayUi => autoPlayOn;                       // F5「CG自动播放」的 UI 态
+        public string AutoPlayToggleText => autoPlayText != null ? autoPlayText.text : "";
 
         // ---- 数据小节验收接口（edit-mode 冒烟断言用）
         public bool DataImportRowBuilt => dataImportText != null;
         public string DataImportButtonLabel => dataImportText != null ? dataImportText.text : "";
         public bool DataImportFlowRunning => dataFlowRunning;
-
-        // 最近一次「未实现」提示的文案（Toast/横幅共用）；横幅当前透明度（edit-mode 冒烟断言用）
-        public string ToastShownText { get; private set; }
-        public bool ToastActive => bannerGo != null && bannerGo.activeSelf;
-        public float ToastAlpha => bannerImage != null && bannerGo != null && bannerGo.activeSelf
-            ? bannerImage.color.a : 0f;
 
         CgData data;
         CgAudioSys audio;
@@ -171,18 +180,19 @@ namespace TkfmPlayer
         Image clickAdvBg;                                           // F4：toggle 底图（toggle/toggleOn 换图）
         Text clickAdvText;
         bool clickAdvOn = true;                                     // 「自动时点击推进」UI 态（默认 ON）
+        Image autoPlayBg;                                           // F5：同款 toggle（起播自动进入 auto）
+        Text autoPlayText;
+        bool autoPlayOn;                                            // 「CG自动播放」UI 态（默认 OFF）
         int fpsSelected = 1;                                        // FpsChoices 的索引（默认 60）
         Text dataImportText;                                        // 数据小节：按钮文字
         bool dataFlowRunning;                                       // 导入/更新流程进行中（防重复拉起）
 
-        GameObject canvasGo, panelGo, settingsRoot, settingsPanelGo, rowsGo, playbackRowsGo, bannerGo;
-        Text titleText, bannerText;
-        Image bannerImage;
+        GameObject canvasGo, panelGo, settingsRoot, settingsPanelGo, rowsGo, playbackRowsGo;
+        Text titleText;
         Sprite circleSprite;
         float[] snapshotVol;
         bool snapshotMuted;
         bool building;                   // 构建 UI 期间屏蔽 Slider 回调（CgSettingsUi 同款闸门）
-        float bannerShownAt = -1f;
 
         // ================================================================ 初始化
         public static CgHomeUi Create(CgPlayerBootstrap boot, CgData d, CgAudioSys a, Font f)
@@ -205,7 +215,7 @@ namespace TkfmPlayer
             BuildUi();
             LoadPrefs();
             SyncSliders();
-            SyncPlaybackPrefs();         // F3/F4：播放两行初始态（键缺省 = 60 / ON）
+            SyncPlaybackPrefs();         // F3/F4/F5：播放三行初始态（键缺省 = 60 / ON / OFF）
             canvasGo.SetActive(false);   // 默认隐藏，由 Bootstrap 的 Show() 显式打开
         }
 
@@ -350,7 +360,6 @@ namespace TkfmPlayer
 
             BuildHomePage();
             BuildSettingsPage();
-            BuildBanner();
             ApplySlicing();              // 子页按 active 状态建好、切好 9-slice 再关
             settingsRoot.SetActive(false);
             building = false;
@@ -445,12 +454,12 @@ namespace TkfmPlayer
             rlg.childControlHeight = true; rlg.childForceExpandHeight = false;
             for (int i = 0; i < TrackLabels.Length; i++) NewTrackRow(i);
 
-            // ---- F3/F4「播放」小节：帧率（30/60/120 三段按钮）+ 自动时点击推进（toggle）。
-            //      加在 4 条音轨行下面，行高/间距与音轨行同款；单独一个纵向容器，
-            //      高度先算死（2 行 + 1 间距），与 Rows 同一套版式确定性优先。
+            // ---- F3/F4/F5「播放」小节：帧率（30/60/120 三段按钮）+ 自动时点击推进 + CG自动播放
+            //      （两个 toggle）。加在 4 条音轨行下面，行高/间距与音轨行同款；单独一个纵向容器，
+            //      高度先算死（3 行 + 2 间距），与 Rows 同一套版式确定性优先。
             playbackRowsGo = new GameObject("PlaybackRows", typeof(RectTransform), typeof(VerticalLayoutGroup));
             playbackRowsGo.transform.SetParent(content.transform, false);
-            AddLayout(playbackRowsGo, 2 * ROW_H + ROW_GAP);
+            AddLayout(playbackRowsGo, 3 * ROW_H + 2 * ROW_GAP);
             var plg = playbackRowsGo.GetComponent<VerticalLayoutGroup>();
             plg.spacing = ROW_GAP;
             plg.childAlignment = TextAnchor.UpperCenter;
@@ -458,6 +467,7 @@ namespace TkfmPlayer
             plg.childControlHeight = true; plg.childForceExpandHeight = false;
             NewFpsRow(playbackRowsGo.transform);
             NewClickAdvRow(playbackRowsGo.transform);
+            NewAutoPlayRow(playbackRowsGo.transform);
 
             // ---- 数据小节：「游戏数据包」行（label 左 + 「导入/更新」按钮右），2026-11-14。
             //      直接挂 content（单行，无需独立容器），与 CgSettingsUi 的静音行同款做法。
@@ -646,6 +656,32 @@ namespace TkfmPlayer
             Stretch((RectTransform)clickAdvText.transform);
         }
 
+        // F5：「CG自动播放」行 —— label 左 + 右侧 toggle 开关，做法与 F4 行完全同款
+        //（ui_btn_toggle/ui_btn_toggle_on 换图 + ON/OFF 文字）。开启后每次「选好剧本起播」
+        // 自动进入 auto 推进（一次性 pending，见 CgRunner.PendingAutoStart）。
+        void NewAutoPlayRow(Transform parent)
+        {
+            var row = NewRowBackground("AutoPlay", parent);
+            var lab = NewText("Label", row.transform, font, 30,
+                              C("label", new Color(0.310f, 0.298f, 0.447f)), TextAnchor.MiddleLeft);
+            lab.text = "CG自动播放";
+            Anchor((RectTransform)lab.transform, new Vector2(0, 0), new Vector2(0, 1),
+                   new Vector2(0, 0.5f), new Vector2(240, 0), new Vector2(24, 0));
+
+            var mb = Panel("BtnAutoPlay", row.transform, Color.white);
+            autoPlayBg = mb.GetComponent<Image>();
+            autoPlayBg.sprite = Get("toggle"); autoPlayBg.type = Image.Type.Sliced;
+            Anchor((RectTransform)mb.transform, new Vector2(1, 0.5f), new Vector2(1, 0.5f),
+                   new Vector2(1, 0.5f), new Vector2(220, 64), new Vector2(-24, 0));
+            var btn = mb.AddComponent<Button>();
+            btn.targetGraphic = autoPlayBg;
+            btn.onClick.AddListener(PressAutoPlayToggle);
+            autoPlayText = NewText("TextAutoPlay", mb.transform, font, 26,
+                                   C("btnText", new Color(0.188f, 0.188f, 0.188f)), TextAnchor.MiddleCenter);
+            autoPlayText.text = "OFF";
+            Stretch((RectTransform)autoPlayText.transform);
+        }
+
         // 数据小节：「游戏数据包」行 —— label 左（同音轨行）+ 右侧「导入/更新」丝带按钮
         // （ui_btn_apply 整图拉伸，尺寸/锚点同 F4 toggle 行的 220×64）。
         void NewDataImportRow(Transform parent)
@@ -671,31 +707,11 @@ namespace TkfmPlayer
             Stretch((RectTransform)dataImportText.transform);
         }
 
-        void BuildBanner()
-        {
-            // 「未实现」横幅：白底圆角（ui_bak_white 9-slice）+ 深色字，画布内底部居中；
-            // raycastTarget=false 不挡点击，仅编辑器/PC 使用（Android 走系统 Toast）
-            bannerGo = Panel("Banner", canvasGo.transform, Color.white);
-            bannerImage = bannerGo.GetComponent<Image>();
-            bannerImage.sprite = Get("white"); bannerImage.type = Image.Type.Sliced;
-            bannerImage.raycastTarget = false;
-            var brt = (RectTransform)bannerGo.transform;
-            brt.anchorMin = new Vector2(0.5f, 0.14f); brt.anchorMax = new Vector2(0.5f, 0.14f);
-            brt.pivot = new Vector2(0.5f, 0.5f);
-            brt.sizeDelta = new Vector2(440, 76);
-            bannerText = NewText("Text", bannerGo.transform, font, 30,
-                                 C("btnText", new Color(0.188f, 0.188f, 0.188f)), TextAnchor.MiddleCenter);
-            bannerText.text = NotImplementedText;
-            Stretch((RectTransform)bannerText.transform);
-            bannerGo.SetActive(false);
-        }
-
         // ================================================================ 显隐与入口
         public void Show()
         {
             if (IsHeadless || canvasGo == null) return;
             canvasGo.SetActive(true);
-            HideBanner();
             if (settingsRoot != null) settingsRoot.SetActive(false);   // 回到纯首页（无待回滚的改动）
             ApplySlicing();
             Debug.Log("[TKFM] [home] show");
@@ -714,6 +730,13 @@ namespace TkfmPlayer
             OnOpenGallery();
         }
 
+        // 「角色鉴赏」入口：打开 CgCharaViewerUi demo（回调未注入只告警，同 OpenGallery 口径）
+        public void OpenCharaViewer()
+        {
+            if (OnOpenCharaViewer == null) { Debug.LogWarning("[TKFM] [home] OnOpenCharaViewer 未注入"); return; }
+            OnOpenCharaViewer();
+        }
+
         // 首页 3 个按钮的统一落点（Button.onClick 与冒烟直接调用共用）
         public void PressHomeButton(int i)
         {
@@ -721,7 +744,7 @@ namespace TkfmPlayer
             {
                 case 0: OpenGallery(); break;
                 case 1: OpenSettingsPage(); break;
-                case 2: ShowNotImplemented(); break;
+                case 2: OpenCharaViewer(); break;
             }
         }
 
@@ -731,11 +754,10 @@ namespace TkfmPlayer
             if (IsHeadless || settingsRoot == null || SettingsVisible) return;
             snapshotVol = audio != null ? audio.VolumesCopy() : null;   // 取消回滚的 snapshot（CgSettingsUi.Open 同款）
             snapshotMuted = audio != null && audio.IsMuted;
-            HideBanner();
             settingsRoot.SetActive(true);
             ApplySlicing();
             SyncSliders();
-            SyncPlaybackPrefs();   // F3/F4：播放两行从 PlayerPrefs 回填（音量行走 CgAudioSys）
+            SyncPlaybackPrefs();   // F3/F4/F5：播放三行从 PlayerPrefs 回填（音量行走 CgAudioSys）
             Debug.Log("[TKFM] [home] settings open");
         }
 
@@ -799,7 +821,7 @@ namespace TkfmPlayer
             }
         }
 
-        // ================================================================ 播放小节（F3/F4）
+        // ================================================================ 播放小节（F3/F4/F5）
 
         // 把任意整数吸附到 {30,60,120} 里最近的一档（手改 PlayerPrefs 出现脏值时的兜底）。
         public static int SnapFps(int v)
@@ -810,8 +832,8 @@ namespace TkfmPlayer
             return best;
         }
 
-        // F3/F4：从 PlayerPrefs 回填播放两行（音量行由 SyncSliders 从 CgAudioSys 回填）。
-        // 这两行没有「取消回滚」语义 —— 按下即生效即持久化，所以直接读键；
+        // F3/F4/F5：从 PlayerPrefs 回填播放三行（音量行由 SyncSliders 从 CgAudioSys 回填）。
+        // 这三行没有「取消回滚」语义 —— 按下即生效即持久化，所以直接读键；
         // 打开设置子页与 Initialize 各调用一次，保证 UI 恒等于持久化状态。
         public void SyncPlaybackPrefs()
         {
@@ -819,6 +841,7 @@ namespace TkfmPlayer
             int idx = Array.IndexOf(FpsChoices, SnapFps(PlayerPrefs.GetInt(PrefFps, DefaultFps)));
             SetFpsSelected(idx < 0 ? 1 : idx);   // 兜底索引 1 = 默认 60
             SetClickAdvUi(PlayerPrefs.GetInt(PrefClickAdv, DefaultClickAdv) != 0);
+            SetAutoPlayUi(PlayerPrefs.GetInt(PrefAutoPlay, DefaultAutoPlay) != 0);
         }
 
         // 帧率三段按钮的统一落点（Button.onClick 与冒烟共用）：更新选中态 → 通知 Bootstrap。
@@ -867,6 +890,27 @@ namespace TkfmPlayer
             }
         }
 
+        // F5「CG自动播放」开关的统一落点：翻转 UI 态 → 通知 Bootstrap
+        //（持久化到 PrefAutoPlay，生效时机 = 下一次选剧本起播，见 CgPlayerBootstrap.SetAutoPlayOnStart）。
+        public void PressAutoPlayToggle()
+        {
+            if (building) return;
+            SetAutoPlayUi(!autoPlayOn);
+            Debug.Log($"[TKFM] [home] CG自动播放 -> {(autoPlayOn ? "ON" : "OFF")}");
+            OnAutoPlayChanged?.Invoke(autoPlayOn);
+        }
+
+        void SetAutoPlayUi(bool on)
+        {
+            autoPlayOn = on;
+            if (autoPlayBg != null) autoPlayBg.sprite = Get(on ? "toggleOn" : "toggle");
+            if (autoPlayText != null)
+            {
+                autoPlayText.text = on ? "ON" : "OFF";
+                autoPlayText.color = on ? Color.white : C("btnText", new Color(0.188f, 0.188f, 0.188f));
+            }
+        }
+
         // ================================================================ 数据小节（导入/更新游戏包数据）
 
         // 「导入/更新」按钮的统一落点（Button.onClick 与冒烟共用）：
@@ -893,91 +937,9 @@ namespace TkfmPlayer
                 () => dataFlowRunning = false));
         }
 
-        // ================================================================ 角色鉴赏（未实现提示）
-        void ShowNotImplemented()
-        {
-            Debug.Log("[TKFM] [home] 角色鉴赏：" + NotImplementedText);
-            ToastShownText = NotImplementedText;
-            if (Application.platform == RuntimePlatform.Android)
-            {
-                ShowAndroidToast(NotImplementedText);   // 真机：系统 Toast，不再画横幅
-                return;
-            }
-            ShowBanner(NotImplementedText);             // 编辑器/PC：首页画布内横幅
-        }
-
-        // 系统 Toast：UnityPlayer.currentActivity.runOnUiThread + LENGTH_SHORT。
-        // 只在 Android 运行时调用（ShowNotImplemented 的平台分支保证）；任何 JNI 失败都只告警不抛。
-        // 关键：runOnUiThread 的回调在 UI 线程**异步**执行，外层 using 的 activity 句柄在方法返回
-        // 时就 Dispose 了，闭包进去回调里就是已释放对象（Toast 永远弹不出）——
-        // 回调内部重新取 currentActivity，用完即弃。
-        void ShowAndroidToast(string msg)
-        {
-            try
-            {
-                using (var up = new AndroidJavaClass("com.unity3d.player.UnityPlayer"))
-                using (var activity = up.GetStatic<AndroidJavaObject>("currentActivity"))
-                {
-                    activity.Call("runOnUiThread", new AndroidJavaRunnable(() =>
-                    {
-                        try
-                        {
-                            using (var up2 = new AndroidJavaClass("com.unity3d.player.UnityPlayer"))
-                            using (var act2 = up2.GetStatic<AndroidJavaObject>("currentActivity"))
-                            using (var toastClass = new AndroidJavaClass("android.widget.Toast"))
-                            using (var toast = toastClass.CallStatic<AndroidJavaObject>("makeText",
-                                act2, msg, toastClass.GetStatic<int>("LENGTH_SHORT")))
-                            {
-                                toast.Call("show");
-                            }
-                        }
-                        catch (Exception e) { Debug.LogWarning("[TKFM] [home] toast 失败: " + e.Message); }
-                    }));
-                }
-            }
-            catch (Exception e) { Debug.LogWarning("[TKFM] [home] toast 失败: " + e.Message); }
-        }
-
-        void ShowBanner(string msg)
-        {
-            if (bannerGo == null) return;
-            bannerText.text = msg;
-            bannerShownAt = Time.unscaledTime;   // unscaled：快进 timeScale=10 / 暂停都不影响倒计时
-            SetBannerAlpha(1f);
-            bannerGo.SetActive(true);
-        }
-
-        void HideBanner()
-        {
-            if (bannerGo == null || !bannerGo.activeSelf) return;
-            bannerGo.SetActive(false);
-        }
-
-        void SetBannerAlpha(float a)
-        {
-            var c = bannerImage.color; c.a = a; bannerImage.color = c;
-            if (bannerText != null) { c = bannerText.color; c.a = a; bannerText.color = c; }
-        }
-
-        void TickBanner(float now)
-        {
-            float elapsed = Mathf.Max(0f, now - bannerShownAt);
-            if (elapsed <= BannerHoldSeconds) { SetBannerAlpha(1f); return; }
-            if (elapsed >= BannerHoldSeconds + BannerFadeSeconds) { HideBanner(); return; }
-            SetBannerAlpha(1f - (elapsed - BannerHoldSeconds) / BannerFadeSeconds);
-        }
-
-        // edit-mode 无 PlayerLoop，Update 不跑：冒烟/诊断显式推进横幅相位
-        public void TickToastForTest(float unscaledNow)
-        {
-            if (IsHeadless || bannerGo == null || !bannerGo.activeSelf) return;
-            TickBanner(unscaledNow);
-        }
-
         Vector2 lastScreen;
         void Update()
         {
-            if (bannerGo != null && bannerGo.activeSelf) TickBanner(Time.unscaledTime);
             // 分辨率变化后重新切 9-slice（窗口拉伸时边框不变形，同 CgSettingsUi）
             var s = new Vector2(Screen.width, Screen.height);
             if (s == lastScreen) return;

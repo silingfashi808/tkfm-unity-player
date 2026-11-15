@@ -1233,6 +1233,12 @@ namespace TkfmPlayer
         void Play(string sid)
         {
             if (string.IsNullOrEmpty(sid)) return;
+            /* F5「CG自动播放」：图鉴卡片点击是「选好剧本」的主入口 —— 置一次性 pending，
+             * 由 runner.StartScript 消费一次（与 CgPlayerBootstrap.RequestScript 双入口互补：
+             * 那边覆盖开场剧本 / R / N / B，这边覆盖点击预览图）。
+             * boot == null 的 edit-mode 冒烟装配、无头会话、图鉴浏览都不置位。 */
+            if (runner != null && boot != null && boot.AutoPlayOnStart && !runner.Headless)
+                runner.PendingAutoStart = true;
             Debug.Log("[TKFM] [gallery] play savg" + sid);
             if (!Application.isPlaying || boot == null || boot.Headless || boot.Loading == null)
             {

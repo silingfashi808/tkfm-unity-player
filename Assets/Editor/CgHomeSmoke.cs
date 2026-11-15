@@ -3,10 +3,10 @@
 //     -executeMethod CgHomeSmoke.Run -logFile out/home_smoke.log
 // 不依赖 Play Mode：CgHomeUi 的构建/显隐/设置子页都是同步的，直接驱动并断言
 // 首页 3 按钮 + 标题、OpenGallery 回调、设置子页 4 轨（音量即时生效/确定持久化/取消回滚）、
-// 播放小节（F3 帧率三段按钮 / F4 自动时点击推进：回调、持久化、新实例回填、Runner 推进门）、
-// 角色鉴赏的「未实现」横幅、Headless 不建画布。
+// 播放小节（F3 帧率三段按钮 / F4 自动时点击推进 / F5 CG自动播放：回调、持久化、新实例回填、
+// Runner 起播钩子）、角色鉴赏按钮触发 viewer 打开回调、Headless 不建画布。
 // edit-mode 没有 PlayerLoop：布局断言靠 Canvas.ForceUpdateCanvases（CgHomeUi 内部已做），
-// 横幅相位用 TickToastForTest 显式推进，销毁一律 DestroyImmediate（同 CgGallerySmoke）。
+// 销毁一律 DestroyImmediate（同 CgGallerySmoke）。
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -36,9 +36,10 @@ public static class CgHomeSmoke
         try
         {
             CgSettingsUi.ClearPrefs();   // 键集合与 CgHomeUi 写入的完全一致（tkfm.cg.settings.v1.*）
-            // F3/F4 的键不在 ClearPrefs 里，单独清（上次冒烟可能留下 120/OFF）：
+            // F3/F4/F5 的键不在 ClearPrefs 里，单独清（上次冒烟可能留下 120/OFF/ON）：
             PlayerPrefs.DeleteKey(CgHomeUi.PrefFps);
             PlayerPrefs.DeleteKey(CgHomeUi.PrefClickAdv);
+            PlayerPrefs.DeleteKey(CgHomeUi.PrefAutoPlay);
             var data = new CgData();
             data.LoadManifest();
             var audio = new CgAudioSys(data, null) { Enabled = false };
@@ -231,25 +232,71 @@ public static class CgHomeSmoke
             rr.Headless = svHeadless; rr.awaitingAdvance = svAwait;
             home.CloseSettingsPage();   // 回到纯首页，后续 9-slice/横幅断言与改动前状态一致
 
+            // ================================================================ F5 CG自动播放
+            // ---- F5-1) 默认 OFF（PrefAutoPlay 已在开头清掉 → CgHomeUi.DefaultAutoPlay=0）
+            Check("autoplay-default-off", !home.AutoPlayUi && home.AutoPlayToggleText == "OFF",
+                  $"{home.AutoPlayUi}/{home.AutoPlayToggleText}");
+
+            // ---- F5-2) toggle 回调：翻到 ON / OFF 各断言一次（回调注入捕获）
+            bool autoGot = false;
+            home.OnAutoPlayChanged = v => autoGot = v;
+            home.PressAutoPlayToggle();
+            Check("autoplay-on-callback", autoGot && home.AutoPlayUi && home.AutoPlayToggleText == "ON",
+                  $"{autoGot}/{home.AutoPlayUi}/{home.AutoPlayToggleText}");
+            home.PressAutoPlayToggle();
+            Check("autoplay-back-off", !autoGot && !home.AutoPlayUi && home.AutoPlayToggleText == "OFF",
+                  $"{autoGot}/{home.AutoPlayUi}/{home.AutoPlayToggleText}");
+
+            // ---- F5-3) 持久化（真实落点 = Bootstrap.SetAutoPlayOnStart）+ 新实例回填。
+            //      home3 是 F4-4 建的新实例，建时该键缺省 = OFF；重开设置子页
+            //      （OpenSettingsPage → SyncPlaybackPrefs）后应回填到持久化值 ON。
+            boot.SetAutoPlayOnStart(true);
+            Check("autoplay-pref-persisted", PlayerPrefs.HasKey(CgHomeUi.PrefAutoPlay)
+                  && PlayerPrefs.GetInt(CgHomeUi.PrefAutoPlay, -1) == 1,
+                  PlayerPrefs.GetInt(CgHomeUi.PrefAutoPlay, -1));
+            Check("autoplay-ui-refill-before-open", !home3.AutoPlayUi && home3.AutoPlayToggleText == "OFF",
+                  $"{home3.AutoPlayUi}/{home3.AutoPlayToggleText}");
+            // F4-4 建完后 home3 的设置子页一直开着（OpenSettingsPage 有 SettingsVisible 早退），
+            // 先关再开才是真实的「打开子页 → SyncPlaybackPrefs 回填」路径。
+            home3.CloseSettingsPage();
+            home3.OpenSettingsPage();
+            Check("autoplay-refill-new-instance", home3.AutoPlayUi && home3.AutoPlayToggleText == "ON",
+                  $"{home3.AutoPlayUi}/{home3.AutoPlayToggleText}");
+            home3.CloseSettingsPage();
+
+            // ---- F5-4) Runner 起播钩子：PendingAutoStart 由 StartScript 消费一次后
+            //      自动进入 auto；没有 pending 时不强开 auto（不能把用户手动关掉的 auto 打开）。
+            //      用 F4-5 同款手工摆状态手法（session.Runner 装配齐全，PausedStart=true
+            //      所以 Execute 停在 WaitUnpause，StartScript 的同步段在首个 await 前完成；
+            //      savg10091 的页面/bundle 已被 session.Run 装过，走进程级缓存很便宜）。
+            var rr2 = session.Runner;
+            bool svAuto2 = rr2.autoMode, svHeadless2 = rr2.Headless;
+            rr2.Headless = false;
+            rr2.autoMode = false;
+            rr2.PendingAutoStart = true;
+            rr2.StartScript("10091", true);
+            Check("runner-pending-autostart", rr2.autoMode && !rr2.PendingAutoStart,
+                  $"auto={rr2.autoMode} pending={rr2.PendingAutoStart}");
+            rr2.autoMode = false;
+            rr2.PendingAutoStart = false;
+            rr2.StartScript("10091", true);
+            Check("runner-no-pending-stays-manual", !rr2.autoMode && !rr2.PendingAutoStart,
+                  $"auto={rr2.autoMode} pending={rr2.PendingAutoStart}");
+            rr2.autoMode = svAuto2; rr2.Headless = svHeadless2; rr2.PendingAutoStart = false;
+
             // ---- 9-slice：首页面板乘数应按 1142×2060 设计尺寸等比换算（CgSettingsUi.SliceTo 口径）
             var mult = home.SliceMultipliers();
             Check("panel-slice-scaled", mult.ContainsKey("homePanel") && mult["homePanel"] > 1f
                   && mult["homePanel"] < 400f, mult.ContainsKey("homePanel") ? mult["homePanel"] : -1f);
 
-            // ---- 6) 角色鉴赏点击 → PC 横幅显示且文案「功能暂时未实现」
-            //     （编辑器平台 = RuntimePlatform.WindowsEditor，走画布横幅而非 Android Toast）
+            // ---- 6) 角色鉴赏点击 → OnOpenCharaViewer 回调（CgCharaViewerUi demo，2026-11-14；
+            //     「功能暂时未实现」Toast/横幅已随 demo 下线，home 上不再有 Toast 成员）
+            bool charaOpened = false;
+            home.OnOpenCharaViewer = () => { charaOpened = true; home.Hide(); };
             home.PressHomeButton(2);
-            Check("chara-toast-text", home.ToastShownText == "功能暂时未实现", home.ToastShownText);
-            Check("chara-banner-visible", home.ToastActive
-                  && Mathf.Abs(home.ToastAlpha - 1f) < 0.01f, home.ToastAlpha);
-
-            // ---- 横幅淡出：1.6s 全亮 → 0.4s 线性淡出（CgHomeUi.BannerHoldSeconds/BannerFadeSeconds）
-            //      两句之间允许编辑器真实时钟有少量抖动，透明度只断言"正在淡出"的区间
-            home.TickToastForTest(Time.unscaledTime + 1.8f);   // 1.8s ∈ (1.6, 2.0) → 透明度应已低于 1
-            Check("banner-fading", home.ToastActive && home.ToastAlpha > 0.05f && home.ToastAlpha < 0.95f,
-                  home.ToastAlpha);
-            home.TickToastForTest(Time.unscaledTime + 2.5f);   // ≥2.0s → 关闭
-            Check("banner-fades-out", !home.ToastActive, home.ToastActive);
+            Check("chara-opens-viewer", charaOpened && !home.Visible,
+                  $"{charaOpened}/{home.Visible}");
+            home.Show();   // 还原首页可见态，后续 Headless 断言不受影响
 
             // ---- 7) Headless=true 时 Create 不建画布（不参入批跑）
             boot2Go = new GameObject("CgHomeSmokeBootHeadless");
@@ -284,8 +331,9 @@ public static class CgHomeSmoke
             if (bootGo != null) UnityEngine.Object.DestroyImmediate(bootGo);
             if (boot2Go != null) UnityEngine.Object.DestroyImmediate(boot2Go);
             CgSettingsUi.ClearPrefs();
-            PlayerPrefs.DeleteKey(CgHomeUi.PrefFps);        // F3/F4 键不归 ClearPrefs 管，单独清
+            PlayerPrefs.DeleteKey(CgHomeUi.PrefFps);        // F3/F4/F5 键不归 ClearPrefs 管，单独清
             PlayerPrefs.DeleteKey(CgHomeUi.PrefClickAdv);
+            PlayerPrefs.DeleteKey(CgHomeUi.PrefAutoPlay);
         }
 
         string outPath = "D:/Unity/exp/out/home_smoke.json";

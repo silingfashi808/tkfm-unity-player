@@ -8,8 +8,9 @@
 //   G 图鉴  M 设置（右上角菱形键同效；弹窗内 Esc = 取消）
 //   首页（OpenGalleryOnStart=true 时以首页开场，不再自动开图鉴）：CG鉴赏 → 进图鉴、
 //             设置 → 首页内嵌设置子页：4 轨音量（Esc=取消）+ 播放小节（F3 帧率 30/60/120、
-//             F4 自动时点击推进 —— 两项按下即生效即持久化，键 tkfm.cg.player.v1.*）、
-//             角色鉴赏 → 未实现提示（Toast/横幅）。
+//             F4 自动时点击推进、F5 CG自动播放 —— 三项按下即生效即持久化，键 tkfm.cg.player.v1.*）、
+//             角色鉴赏 → CgCharaViewerUi demo（列表选角色 + spine 待机展示；
+//             Esc = 关闭回首页，viewer 前台时输入整体不透传）。
 //             首页前台时输入整体不透传、Esc 无操作（不退出程序）；
 //             图鉴 Esc 且无剧本在手 = 回首页（播放中按 G 打开的图鉴 Esc 仍直接关闭回播放）
 //   对白框右下三个按钮 = ▶ 自动 / SKIP 跳过剧本 / ≡ 已播放剧本（原版 UI_Avg 的 BtnAuto/BtnSkip/BtnLog）
@@ -38,6 +39,7 @@ namespace TkfmPlayer
         public CgGallery Gallery { get; private set; }
         public CgSettingsUi Settings { get; private set; }
         public CgHomeUi Home { get; private set; }   // 首页（OpenGalleryOnStart=false 时不建，恒为 null）
+        public CgCharaViewerUi CharaViewer { get; private set; }   // 角色鉴赏 demo（随首页建；同上恒 null 场景）
         public CgLoadingUi Loading { get; private set; }   // 原版 UI_Loading 底部旋转图标 + LOADING 提示
         public bool OpenGalleryOnStart = true;   // Play 模式先显示 CG 图鉴（编辑器菜单「播放指定剧本」会置 false）
 
@@ -46,6 +48,11 @@ namespace TkfmPlayer
         public float Speed = 1f;       // 时钟加速
         public int Seed = 12345;
         public string ScriptId;        // 开场剧本
+        /* F5「CG自动播放」（首页设置子页）：开启后每次「选好剧本起播」自动进入 auto 推进。
+         * 来源 = PlayerPrefs（CgHomeUi.PrefAutoPlay = "tkfm.cg.player.v1.autoPlay"），
+         * 默认 OFF（DefaultAutoPlay）。生效时机 = 下一次起播（一次性 pending，
+         * 见 CgRunner.PendingAutoStart），不改当前正在播的剧本。 */
+        public bool AutoPlayOnStart;
         public string DumpPath;        // CLI dump 输出
         public string ShotsDir;        // CLI 抓帧目录
         public double ShotAfterCmd;    // 跑到该指令序号后抓帧（0 = 不抓）
@@ -127,13 +134,15 @@ namespace TkfmPlayer
                 OnSkip = SkipScript,
             };
 
-            // F3/F4：播放档位只在非无头时读取与应用 —— 无头批跑的逐 pc 对账基线不能被
+            // F3/F4/F5：播放档位只在非无头时读取与应用 —— 无头批跑的逐 pc 对账基线不能被
             // targetFrameRate 设置扰动（它不影响 Time.timeScale 的逻辑时钟，但别动就是了），
-            // CLI 也不建 UI；ClickAdvancesInAuto 对无头无意义（无头不点击、推进门直接短路）。
+            // CLI 也不建 UI；ClickAdvancesInAuto 对无头无意义（无头不点击、推进门直接短路）；
+            // AutoPlayOnStart 同理（无头不自动推进，RequestScript 里的 pending 也被 !Headless 挡住）。
             if (!Headless)
             {
                 SetTargetFps(PlayerPrefs.GetInt(CgHomeUi.PrefFps, CgHomeUi.DefaultFps));
                 SetClickAdvancesInAuto(PlayerPrefs.GetInt(CgHomeUi.PrefClickAdv, CgHomeUi.DefaultClickAdv) != 0);
+                AutoPlayOnStart = PlayerPrefs.GetInt(CgHomeUi.PrefAutoPlay, CgHomeUi.DefaultAutoPlay) != 0;
             }
 
             // CG 图鉴（非无头）。是否自动打开由 OpenGalleryOnStart 控制；
@@ -165,6 +174,20 @@ namespace TkfmPlayer
                     };
                     Home.OnFpsChanged = SetTargetFps;                     // F3：帧率三段按钮（立即生效+持久化）
                     Home.OnClickAdvanceChanged = SetClickAdvancesInAuto;  // F4：自动时点击推进开关（同上）
+                    Home.OnAutoPlayChanged = SetAutoPlayOnStart;          // F5：CG自动播放（下一次起播生效）
+
+                    // 角色鉴赏 demo：首页 ↔ viewer 双向切换（viewer 关闭回首页，Esc 同款走 PressBack）
+                    CharaViewer = CgCharaViewerUi.Create(this, Data, Stage, font);
+                    Home.OnOpenCharaViewer = () =>
+                    {
+                        Home.Hide();
+                        CharaViewer.Open();
+                    };
+                    CharaViewer.OnCloseRequested = () =>
+                    {
+                        CharaViewer.Close();
+                        Home.Show();
+                    };
                     Home.Show();
                 }
                 Settings.HideMenu(Gallery.Visible);
@@ -192,6 +215,11 @@ namespace TkfmPlayer
         {
             if (Runner == null || string.IsNullOrEmpty(sid)) return;
             ScriptId = sid;
+            /* F5：用户主动选剧本 = 一次性 pending 标记，StartScript 消费一次。
+             * 图鉴点击走 Gallery.PlayScript（CgGallery.Play 里有同款置位），两条入口覆盖
+             * 「选好剧本」的全部路径；op7 ChangeAvg 的内部换剧本不经过这里，所以不会把
+             * 用户手动关掉的 auto 又强行打开。无头批跑绝不置位（逐 pc 对账基线不动）。 */
+            if (!Headless) Runner.PendingAutoStart = AutoPlayOnStart;
             if (!Headless && Gallery != null && Application.isPlaying) { Gallery.PlayScript(sid); return; }
             Runner.StartScript(sid, resetPage: true);
         }
@@ -376,10 +404,11 @@ namespace TkfmPlayer
                 Finished = true;
             }
 
-            // 图鉴/首页在前台时隐藏菜单键（设置画布 1200 > 首页 1100，不隐藏就会浮在首页右上角）；
+            // 图鉴/首页/角色鉴赏在前台时隐藏菜单键（设置画布 1200 > 首页 1100，不隐藏就会浮在首页右上角）；
             // 设置弹窗打开时由它自己管菜单键显隐
             if (!Headless && Settings != null && !Settings.Visible)
-                Settings.HideMenu((Gallery != null && Gallery.Visible) || (Home != null && Home.Visible));
+                Settings.HideMenu((Gallery != null && Gallery.Visible) || (Home != null && Home.Visible)
+                                  || (CharaViewer != null && CharaViewer.Visible));
 
             // 交互输入
             if (!Headless) HandleInput(now);
@@ -425,6 +454,14 @@ namespace TkfmPlayer
             // 预载窗口（点击预览图之后、进入 CG 之前）：loading 是全屏遮罩，
             // 期间不透传点击推进 / 快进 / 切剧本 / Esc，避免旧剧本误推进或并发预载。
             if (Loading != null && Loading.Visible) return;
+
+            // 角色鉴赏 viewer 在前台：输入整体不透传；Esc（返回键）= 关闭回首页（PressBack 语义，
+            // OnCloseRequested → Close + Home.Show）。
+            if (CharaViewer != null && CharaViewer.Visible)
+            {
+                if (escDown) CharaViewer.PressBack();
+                return;
+            }
 
             // 首页在前台：输入整体不透传（点击推进/长按快进/快捷键全不吃）。
             // Esc（返回键）无操作（已消费，不退出程序）；设置子页打开时 Esc = 取消（回滚音量 snapshot）。
@@ -621,6 +658,19 @@ namespace TkfmPlayer
             PlayerPrefs.SetInt(CgHomeUi.PrefClickAdv, on ? 1 : 0);
             PlayerPrefs.Save();
             Log($"[clickAdv] 自动时点击推进 = {(on ? "ON" : "OFF")}");
+        }
+
+        /* F5：开启后每次「选好剧本起播」自动进入 auto 推进。默认 OFF（CgHomeUi.DefaultAutoPlay=0）。
+         * 生效时机 = 下一次选剧本起播（一次性 pending：RequestScript / CgGallery.Play 置
+         * Runner.PendingAutoStart，StartScript 消费一次），不打断当前正在播的剧本；
+         * 用户的 A 键手动切换仍然即时生效。持久化键 CgHomeUi.PrefAutoPlay
+         *（tkfm.cg.player.v1.autoPlay，1=开/0=关）。 */
+        public void SetAutoPlayOnStart(bool on)
+        {
+            AutoPlayOnStart = on;
+            PlayerPrefs.SetInt(CgHomeUi.PrefAutoPlay, on ? 1 : 0);
+            PlayerPrefs.Save();
+            Log($"[autoPlay] 起播自动进入 auto = {(on ? "ON" : "OFF")}（下一次选剧本起播生效）");
         }
 
         /* F1：播放终态（natural / fade-do-stop / skipped / load-failed / jump-failed /
