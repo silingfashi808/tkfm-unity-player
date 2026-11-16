@@ -211,17 +211,21 @@ namespace TkfmPlayer
                 yield return ScanImageNames(bundlesDir, fams, plan, report, log);
 
                 // ---- S6 P2 + P4 gallery 组装（worker；native/portrait 按"确定会落盘"写入）
+                // 【真机 2026-11-16】worker 里**禁止调用 log**：导入流程的 log 链最终会写
+                // AndroidImportUi 的 UI Text（SetVerticesDirty → IsActive → 主线程断言）。
+                // 日志一律回到主线程收尾再打，worker 只做纯数据 + 文件 IO。
                 CgGalleryBuilder.PageScriptMap op16 = null;
                 int chars = 0, slots = 0;
+                string galleryLog = null;
                 var buildDone = new ManualResetEvent(false);
                 Exception workerErr = null;
                 var th = new Thread(() =>
                 {
                     try
                     {
-                        (op16, chars, slots) = BuildGallery(dataRoot, scripts, mainTables.CharRows,
+                        (op16, chars, slots, galleryLog) = BuildGallery(dataRoot, scripts, mainTables.CharRows,
                             textTables.NamesSc, textTables.NamesJp, mainTables.Femdom, textTables.FemdomStr,
-                            textTables.TextSc, pageKeys, plan, log);
+                            textTables.TextSc, pageKeys, plan);
                     }
                     catch (Exception e) { workerErr = e; }
                     finally { buildDone.Set(); }
@@ -229,6 +233,7 @@ namespace TkfmPlayer
                 th.Start();
                 while (!buildDone.WaitOne(100)) yield return null;
                 if (workerErr != null) throw new Exception("gallery 组装失败: " + workerErr.Message, workerErr);
+                if (galleryLog != null) log(galleryLog);
                 report.GalleryChars = chars;
                 report.GallerySlots = slots;
                 report.NativePreviews = plan.Native.Count;
@@ -472,14 +477,14 @@ namespace TkfmPlayer
             var parseDone = new ManualResetEvent(false);
             Exception perr = null;
             int sidNameClash = 0;
+            var parseWarnings = new List<string>();     // worker 只收集，主线程再打（不碰 Unity API）
             var th = new Thread(() =>
             {
                 try
                 {
                     foreach (var kv in collected)
                     {
-                        var s = CgSavgParser.Parse(kv.Value, kv.Key,
-                            m => UnityEngine.Debug.LogWarning($"{TAG} savg{kv.Key}: {m}"));
+                        var s = CgSavgParser.Parse(kv.Value, kv.Key, m => parseWarnings.Add($"savg{kv.Key}: {m}"));
                         if (s != null)
                         {
                             if (s.HeaderSid != s.Sid) sidNameClash++;
@@ -501,6 +506,7 @@ namespace TkfmPlayer
             th.Start();
             while (!parseDone.WaitOne(100)) yield return null;
             if (perr != null) throw new Exception("savg 解析失败: " + perr.Message, perr);
+            foreach (var w in parseWarnings) report.Warnings.Add(w);
 
             scripts.AddRange(parsed);
             report.ScriptsParsed = parsed.Count;
@@ -722,20 +728,20 @@ namespace TkfmPlayer
 
         // ============================================================ S6 P2/P4 gallery（worker 内运行）
 
-        static (CgGalleryBuilder.PageScriptMap op16, int chars, int slots) BuildGallery(
+        static (CgGalleryBuilder.PageScriptMap op16, int chars, int slots, string logLine) BuildGallery(
             string dataRoot, List<SavgScript> scripts,
             Dictionary<int, CgCharRow> charRows, Dictionary<int, string[]> namesSc, Dictionary<int, string[]> namesJp,
             CgPacketTables.FemdomTable femdom, Dictionary<int, string> femdomStr,
-            Dictionary<string, string> textSc, HashSet<string> pageKeys, ImagePlan plan, Action<string> log)
+            Dictionary<string, string> textSc, HashSet<string> pageKeys, ImagePlan plan)
         {
+            // worker 线程：只做纯数据/文件 IO，绝不碰 UnityEngine / 主线程回调（见调用处注释）
             var op16 = CgGalleryBuilder.ScanOp16(scripts);
             var (json, chars, slots) = CgGalleryBuilder.Build(
                 charRows, namesSc, namesJp, femdom, femdomStr, textSc ?? new Dictionary<string, string>(),
                 scripts, op16, pageKeys, plan.PortraitIds,
                 plan.Native.ToDictionary(kv => kv.Key, kv => kv.Value.Name), null);
             File.WriteAllText(Path.Combine(dataRoot, "gallery.json"), json, new UTF8Encoding(false));
-            log($"{TAG} gallery.json {chars} 角色 / {slots} CG（native 计划 {plan.Native.Count}）");
-            return (op16, chars, slots);
+            return (op16, chars, slots, $"{TAG} gallery.json {chars} 角色 / {slots} CG（native 计划 {plan.Native.Count}）");
         }
 
         static HashSet<string> ReadPageKeys(string dataRoot)
