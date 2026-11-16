@@ -78,6 +78,26 @@ namespace TkfmPlayer
         float spinAngle;                 // 0..180° 的 Y 轴角
         string uiRoot;
 
+        // ---- 通用「加载窗口」scope（2026-11-15）：≥0.3s 的长加载才显示 loading ----
+        // 需求口径：任何需要 0.3s 以上的加载都该有提示，但短加载不许闪一下。
+        // 机制 = 引用计数的延迟阈值：BeginScope 不立即 Show，先计时；到 0.3s 还没
+        // EndScope（说明加载慢）才 Show；EndScope 在最外层收尾时 Hide。
+        // 与 PlayRoutine 的「点击预览图 → 立即 Show → 0.55s 最短显示」两条并存：
+        //   - 旧起播路径：进 CG 之前的预载窗口本来就是长加载、且分帧动画帧依赖立即 Show，
+        //     保持原样（见 CgGallery.PlayRoutine），本机制不去抢它的 Show/Hide；
+        //   - 新 scope 路径：延迟阈值，短加载全程不显示，覆盖图鉴 Open / 角色鉴赏装载等。
+        // 计时用 unscaled（与 ShownFor 同一时间基准，快进 timeScale=10 / 暂停都不误判）：
+        //   运行时由 Update() 每帧喂 Time.unscaledDeltaTime；edit-mode 无 PlayerLoop，
+        //   冒烟用 TickScopeForTest(dt) 显式推进（绝不依赖 StartCoroutine 在编辑态推进）。
+        public const float DefaultDelaySeconds = 0.3f;   // 阈值来自用户需求「0.3s 以上才显示」
+
+        int scopeDepth;              // 嵌套/重叠 scope 的引用计数（只有最外层结束才 Hide）
+        float scopeDelay;            // 当前外层 scope 的阈值（嵌套 Begin 不重置）
+        float scopeElapsed;          // 自外层 Begin 起累计的 unscaled 秒数
+        bool scopeTimerFired;        // 本轮是否已跨过阈值并 Show 过（防重复）
+        bool scopeOwnsVisible;       // 本轮 loading 是否由 scope 显示（决定 EndScope 是否 Hide；不抢 PlayRoutine 的 Show）
+        int scopeBeginCount, scopeEndCount;   // 诊断计数：只增不减，供冒烟断言 Begin/End 成对
+
         // 供冒烟/诊断读
         public bool Visible => root != null && root.activeSelf;
         public string IconFileUsed { get; private set; }
@@ -85,8 +105,18 @@ namespace TkfmPlayer
         public float CurrentSpinAngle => spinAngle;                 // Y 轴 0..180°
         public float ShownFor => Time.unscaledTime - shownAt;      // 已显示秒数（最短显示时长用）
 
+        // scope 状态（只读，供冒烟断言）：嵌套深度 / 累计秒数 / 是否正由 scope 显示
+        public int ScopeDepth => scopeDepth;
+        public float ScopeElapsed => scopeElapsed;
+        public bool ScopeVisible => scopeDepth > 0 && scopeOwnsVisible && Visible;
+        // 诊断计数：冒烟断言「Open/换角色路径调用了 BeginScope 且成对 End」用
+        public int ScopeBeginCount => scopeBeginCount;
+        public int ScopeEndCount => scopeEndCount;
+
         // 冒烟/诊断显式推进（不钳制 dt，便于精确断言 PingPong 相位）
         public void TickForTest(float dt) => AdvanceSpin(dt, clamp: false);
+        // 冒烟/诊断显式推进 scope 计时（edit-mode 无 PlayerLoop，见 Update 注释）
+        public void TickScopeForTest(float dt) => TickScope(dt);
         public Rect BottomRect => bottomRt != null ? bottomRt.rect : default;
 
         public static CgLoadingUi Create(CgData data, Font font)
@@ -292,8 +322,93 @@ namespace TkfmPlayer
             Debug.Log("[TKFM] [loading] hide");
         }
 
+        // ================================================================ 通用加载窗口 scope
+        // 需求：「扩展到任何需要 0.3s 以上加载时间的加载」——短加载完全不闪，长到 0.3s
+        // 还没完才显示。机制 = 引用计数的延迟阈值（见文件头字段注释），与 PlayRoutine 的
+        // 「立即 Show + 0.55s 最短显示」两条并存、互不覆盖。
+
+        // 轻量 token：BeginScope 返回句柄，调用方 finally 里 scope.End() 收尾（内部即 EndScope()）。
+        // 不用 Coroutine：edit-mode 没有 PlayerLoop，协程不会推进；计时统一由 Update()(Play)
+        // / TickScopeForTest()(冒烟) 喂 dt（见 TickScope / Update 注释）。
+        public readonly struct Scope
+        {
+            readonly CgLoadingUi ui;
+            internal Scope(CgLoadingUi owner) { ui = owner; }
+            public bool IsValid => ui != null;
+            /// <summary>等价于 CgLoadingUi.EndScope()；无效 token = no-op（异常收尾/未开启都安全）。</summary>
+            public void End() { if (ui != null) ui.EndScope(); }
+        }
+
+        /// <summary>
+        /// 开始一个「加载窗口」。不立即 Show，而是累计 unscaled 时间：到 delay 秒仍未 EndScope
+        /// 才 Show（说明加载慢）；delay 内结束则全程不显示（短加载不闪）。
+        /// 嵌套/重叠用引用计数：只有最外层 Begin 记阈值/归零相位，只有最外层 End 才 Hide，
+        /// 内层提前 End 不会把外层 loading 关掉；delay 只对外层生效。
+        /// 与旧起播路径并存：若计时到点时 loading 已被 PlayRoutine 的 Show() 显示，本轮不抢
+        /// 它的 Show、也不负责它的 Hide（scopeOwnsVisible 保持 false）。
+        /// 0.3s 阈值来自用户需求；计时用 unscaled（与 ShownFor 同基准，快进 timeScale=10 /
+        /// 暂停都不误判）。edit-mode 调用同样安全：只登记状态、不启协程、不 Show（无显式
+        /// Tick 时计时不走，全程可视 no-op）。
+        /// </summary>
+        public Scope BeginScope(float delay = DefaultDelaySeconds)
+        {
+            if (scopeDepth == 0)
+            {
+                scopeDelay = Mathf.Max(0f, delay);
+                scopeElapsed = 0f;
+                scopeTimerFired = false;
+                scopeOwnsVisible = false;
+                // 新窗口起手把翻转相位归零：显示时从 0° 开始，不接上一轮残相位
+                // （Show() 内也会归零；提前归零让 BeginScope 之后即可断言 CurrentSpinAngle==0）。
+                // 但若旧起播路径（PlayRoutine）已经 Show，则不重置它的相位 —— 两条并存互不覆盖，
+                // 本轮 scope 也不接管它的 Hide（见 TickScope 里 Visible 早退 + scopeOwnsVisible）。
+                if (!Visible)
+                {
+                    spinPhase = 0f;
+                    spinAngle = 0f;
+                    if (iconRt != null) iconRt.localRotation = Quaternion.identity;
+                }
+            }
+            scopeDepth++;
+            scopeBeginCount++;
+            return new Scope(this);
+        }
+
+        /// <summary>结束一个加载窗口。depth 归零时：若本轮 loading 由 scope 显示则 Hide，
+        /// 并停掉在途计时（清 elapsed/fired）；未显示过的短加载直接静默收尾。</summary>
+        public void EndScope()
+        {
+            if (scopeDepth <= 0) return;            // 多余 EndScope（异常路径重复收尾）= no-op
+            scopeEndCount++;
+            scopeDepth--;
+            if (scopeDepth > 0) return;             // 内层结束：外层还在，不 Hide（引用计数）
+            if (scopeOwnsVisible) Hide();           // 只 Hide 本轮自己 Show 的，不碰旧起播路径
+            scopeOwnsVisible = false;
+            scopeTimerFired = false;                // 停掉在途计时
+            scopeElapsed = 0f;
+            scopeDelay = DefaultDelaySeconds;
+        }
+
+        // 计时推进（唯一入口）：Update() 每帧喂 Time.unscaledDeltaTime（Play），
+        // 冒烟用 TickScopeForTest(dt) 显式喂（edit-mode 无 PlayerLoop）。
+        // 不钳制 dt —— 与 AdvanceSpin 正好相反：长同步帧造成的大 delta 本来就该算进「已耗时」，
+        // 只有累计跨过阈值才显示，正是需求要的语义。
+        void TickScope(float dt)
+        {
+            if (scopeDepth <= 0 || scopeTimerFired) return;
+            scopeElapsed += Mathf.Max(0f, dt);
+            if (scopeElapsed < scopeDelay) return;
+            scopeTimerFired = true;
+            if (Visible) return;                    // 旧起播路径已 Show：不抢、不接管 Hide
+            Show();
+            scopeOwnsVisible = true;
+        }
+
         void Update()
         {
+            // 通用 scope 计时必须在 !Visible 早退之前驱动：等待阈值那段 loading 还没显示，
+            // 但计时要靠每帧 unscaledDeltaTime 推进，否则永远跨不过 0.3s。
+            TickScope(Time.unscaledDeltaTime);
             if (!Visible) return;
             ApplyLayout(false);
             // 真值 ignoreTimeScale=1 → 用 unscaledDeltaTime，快进 timeScale=10 / 暂停都不影响。

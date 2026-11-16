@@ -1293,10 +1293,71 @@ namespace TkfmPlayer
 
         // ================================================================ 开关/暂停
 
+        /* 【2026-11-15 二修：把 Open 的长加载真正分帧，否则 loading 根本不会显示】
+         * 引擎事实（验收审查指出的功能缺陷）：
+         *   ① CgLoadingUi 的 scope 计时靠 Update() 每帧喂 Time.unscaledDeltaTime —— 单个同步
+         *      阻塞帧里没有第二次 Update()，TickScope 推不动；
+         *   ② SetActive(true) 要等帧尾渲染才上屏，Show+Hide 挤在一帧 = 永远看不见；
+         *   ③ 阻塞帧的「下一帧」Update 会拿到该帧的墙钟大 delta（0.5~2s，正是 AdvanceSpin
+         *      要钳 0.05 的那个大 dt）→ 这才是 TickScope 跨过 0.3s 阈值、Show 的时机。
+         * 旧实现把 ReleaseForGallery + Refresh(true) 压在一帧、BeginScope/EndScope 同帧收尾，
+         * 于是这三处最主要落点的长加载期间 loading 一律不显示。
+         * 修法 = 照 PlayRoutine 起协程，用 yield return null 把重活摊到多帧：
+         *   BeginScope → [首段：状态 + ReleaseForGallery] → yield×N → Refresh(true) → yield → EndScope。
+         * 状态（root.SetActive/Visible/Paused/AudioListener.pause）在首段同步置好（StartCoroutine
+         * 会把协程体执行到第一个 yield），不把图鉴变成"异步半初始化"；只把重活分帧。
+         * 0.3s 阈值仍生效：分帧后短加载累计不到阈值 → 全程不闪；长加载的某个阻塞帧让下一帧
+         * Update 一次跨阈值 → Show，且 Show 之后必有帧尾渲染才轮到 Hide（≥2 帧可见）。
+         * edit-mode（!Application.isPlaying / boot==null / 无 Loading）走同步直通路：手动泵同一个
+         * 迭代器到结束（yield null 被忽略），CgGallerySmoke 的立即断言与旧行为一字不变。 */
+        Coroutine openRoutine;
+        CgLoadingUi.Scope openScope;
+        bool openScopeActive;
+
+        // 冒烟/诊断只读钩子（不依赖 PlayerLoop；ForceAsyncOpen 是 edit-mode 注入开关）
+        public bool ForceAsyncOpen;
+        public bool LastOpenWasAsync { get; private set; }        // 上次 Open 是否「判定」该走分帧路径
+        public bool LastOpenUsedCoroutine { get; private set; }   // 上次 Open 是否真的 StartCoroutine（仅 Play）
+        public bool LastOpenDone { get; private set; }            // 上次 Open 的迭代器是否跑完
+        public int LastOpenFrameYields { get; private set; }      // 上次 Open 迭代器的 yield return null 个数
+
         public void Open()
         {
             if (root == null || chars.Count == 0) return;
-            if (Visible) return;
+            if (Visible) return;   // 状态在首段同步置好 → 连点/重复 Open 直接挡掉，不会并发 Refresh
+            var loading = Application.isPlaying && boot != null && !boot.Headless ? boot.Loading : null;
+            // 运行时且确有 Loading → 分帧协程；ForceAsyncOpen 供 edit-mode 冒烟模拟该「判定」
+            bool async = loading != null || ForceAsyncOpen;
+            LastOpenWasAsync = async;
+            LastOpenUsedCoroutine = false;
+            LastOpenDone = false;
+            LastOpenFrameYields = 0;
+
+            if (!Application.isPlaying || !async)
+            {
+                // edit-mode / 无 Loading：手动泵同一个迭代器到结束（yield null 被忽略 → 全同步）。
+                // 绝不 StartCoroutine（编辑态没有 PlayerLoop，起了也不会推进）。
+                PumpOpenSteps(OpenScoped(loading));
+                return;
+            }
+
+            // 真机 / Play：由 PlayerLoop 分帧驱动（不改 Bootstrap，直接用 boot.Loading 公有属性）
+            if (openRoutine != null) StopCoroutine(openRoutine);
+            EndOpenScope();                         // 收掉上一次被中断协程可能悬挂的 scope
+            LastOpenUsedCoroutine = true;
+            openRoutine = StartCoroutine(OpenScoped(loading));
+        }
+
+        // Open 的全部步骤写成迭代器：yield return null = 运行时分帧点 / 同步直通时被忽略。
+        const int OpenPreFrames = 2;    // ReleaseForGallery 之后、Refresh 之前的分帧数
+        const int OpenSettleFrames = 3; // Refresh 之后的沉降帧数（保证 Show 上屏 ≥2 帧才 Hide）
+
+        // 重活步骤（纯迭代器，不含 try/finally）。拆出这两层是为了让 scope 收尾放在
+        // finally 里、而 finally 块本身不含 yield（C# 允许「try 里 yield + finally」，
+        // 但不允许「finally 里 yield」；拆开后异常/早退都能 EndScope，结构最清晰）。
+        IEnumerator OpenSteps(CgLoadingUi loading)
+        {
+            // ---- 首段（StartCoroutine 调用帧同步执行到第一个 yield）：状态先置好 + 重活 1
             /* 【F1】图鉴加载时的批量清理：只在**没有播放态**时做（播放结束/跳过/启动）。
              * 播放中按 G/Esc 打开图鉴仍保持"暂停可恢复"的旧语义：页面实例和 pngCache
              * 都留给 Close() 后继续播放；此时清场会破坏恢复。 */
@@ -1307,14 +1368,77 @@ namespace TkfmPlayer
             root.SetActive(true);
             Visible = true;
             lastMainWidth = -1f;
-            Refresh(true);
+
+            // ① ReleaseForGallery 是同步阻塞帧：它的墙钟耗时体现在「下一帧」的
+            //    unscaledDeltaTime 上 → 那一帧 CgLoadingUi.Update() 的 TickScope 一次跨过 0.3s
+            //    → Show()，并在该帧尾渲染上屏。这里先垫 2 帧，让 Show 确实画出来再进 Refresh。
+            for (int i = 0; i < OpenPreFrames; i++)
+            {
+                LastOpenFrameYields++;
+                yield return null;
+            }
+
+            Refresh(true);       // ---- 重活 2：重建 215 角色/621 槽 UI（被已上屏的 loading 盖住整段冻结）
+
+            // ② 若阈值直到 Refresh 这个阻塞帧之后的下一帧才跨过，Show 会在这里的某一帧
+            //    触发；沉降帧保证 Show 之后至少还有 ≥2 次帧尾渲染，loading 才轮到 Hide。
+            for (int i = 0; i < OpenSettleFrames; i++)
+            {
+                LastOpenFrameYields++;
+                yield return null;
+            }
+
             UpdateFilterBtnLabel();
             Debug.Log("[TKFM] [gallery] open");
+        }
+
+        // 外层包裹迭代器：try/finally 包住「手动泵 OpenSteps」（finally 里不含 yield，合法）。
+        // 这样异常与早退都能 EndScope；yield return 透传 work.Current → 运行时由 PlayerLoop
+        // 分帧、同步直通时被忽略。
+        IEnumerator OpenScoped(CgLoadingUi loading)
+        {
+            if (loading != null && !openScopeActive)
+            {
+                openScope = loading.BeginScope();
+                openScopeActive = true;
+            }
+            var work = OpenSteps(loading);
+            try
+            {
+                while (work.MoveNext()) yield return work.Current;
+            }
+            finally
+            {
+                LastOpenDone = true;
+                EndOpenScope();      // 最外层 EndScope 才 Hide（scopeOwnsVisible 语义）；绝不碰 PlayRoutine 的 Show
+            }
+        }
+
+        // edit-mode 无 PlayerLoop：手动把迭代器泵到结束（yield return null 被忽略 → 全同步，finally 照跑）
+        static void PumpOpenSteps(IEnumerator it)
+        {
+            while (it.MoveNext()) { }
+        }
+
+        // 幂等收尾：StopCoroutine 不保证跑迭代器 finally，故 Open/Close 都显式调用它防 Begin/End 失配
+        void EndOpenScope()
+        {
+            if (openScopeActive)
+            {
+                openScopeActive = false;
+                openScope.End();     // → CgLoadingUi.EndScope：引用计数归零才 Hide
+                openScope = default(CgLoadingUi.Scope);
+            }
+            openRoutine = null;
         }
 
         public void Close()
         {
             if (!Visible) return;
+            // 分帧 Open 协程未跑完就被 Esc 关闭：Stop 掉并收掉悬挂 scope
+            // （StopCoroutine 不跑迭代器 finally，必须在这里显式 EndOpenScope 兜底）
+            if (openRoutine != null) { StopCoroutine(openRoutine); openRoutine = null; }
+            EndOpenScope();
             CloseFilterPopup();   // 弹窗挂canvas不挂root，关图鉴必须连带关（否则盖住播放画面）
             root.SetActive(false);
             Visible = false;

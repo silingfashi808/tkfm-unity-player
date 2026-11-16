@@ -33,6 +33,7 @@ public static class CgCharaViewerSmoke
         GameObject bootGo = null;
         CgHeadlessSession session = null;
         CgCharaViewerUi viewer = null;
+        CgLoadingUi injectedLoading = null;   // 【2026-11-15】scope 注入实例（见 §9 断言）
         try
         {
             // ---- 装配：无头会话（PausedStart → StartScript 停在暂停点，只装数据/舞台不推进）
@@ -56,6 +57,13 @@ public static class CgCharaViewerSmoke
             viewer = CgCharaViewerUi.Create(boot, data, stage, CgPlayerBootstrap.LoadUiFont());
             Check("created", viewer != null && !viewer.IsHeadless && !viewer.Visible,
                   $"{viewer != null}/{viewer?.IsHeadless}/{viewer?.Visible}");
+
+            /* 【2026-11-15 通用加载 scope】edit-mode 无 PlayerLoop 时 scope 必须全程 no-op：
+             * boot.Loading 恒为 null（Start 不跑），viewer.Loading 走 boot.Loading 回退，
+             * Open/ShowChar 的 ScopeLoading() 返回 null → Begin/End 都不登记、不抛异常，
+             * 下面 22 项既有选中装载断言的行为一字不变。 */
+            Check("scope-editmode-not-playing", !Application.isPlaying, Application.isPlaying);
+            Check("scope-noop-loading-null", viewer.Loading == null, viewer.Loading);
 
             // ---- 1) Open：画布可见 + bgCamera 背景换成深色
             var bgBefore = stage.bgCamera.backgroundColor;
@@ -129,6 +137,63 @@ public static class CgCharaViewerSmoke
             Check("capture-png", viewer.CapturePng(shot) && File.Exists(shot) && new FileInfo(shot).Length > 0,
                   shot);
 
+            /* ---- 9) 通用加载 scope 接线（2026-11-15）：注入一个真实 CgLoadingUi 实例，
+             * 断言 Open / 换角色路径的 BeginScope/EndScope 成对、引用计数归零，且 edit-mode
+             * 下（无 PlayerLoop、不显式 Tick）计时跨不过 0.3s → 不 Show/Hide、不改装载行为。
+             * 不引入需要 PlayerLoop 的协程（同 CgLoadingSmoke 的显式 Tick 口径）。 */
+            injectedLoading = CgLoadingUi.Create(data, CgPlayerBootstrap.LoadUiFont());
+            viewer.Loading = injectedLoading;
+            Check("scope-injected-loading-bound", viewer.Loading == injectedLoading, viewer.Loading != null);
+            Check("scope-injected-hidden-on-create", !injectedLoading.Visible && injectedLoading.ScopeDepth == 0,
+                  $"{injectedLoading.Visible}/{injectedLoading.ScopeDepth}");
+
+            int sBegin0 = injectedLoading.ScopeBeginCount, sEnd0 = injectedLoading.ScopeEndCount;
+            viewer.Close();                  // 先关，保证下面 Open 不是 no-op
+            viewer.Open();                   // Open 主体被 scope 包住 → +1 Begin / +1 End
+            Check("scope-open-paired",
+                  injectedLoading.ScopeBeginCount == sBegin0 + 1 && injectedLoading.ScopeEndCount == sEnd0 + 1
+                  && injectedLoading.ScopeDepth == 0,
+                  $"begin+={injectedLoading.ScopeBeginCount - sBegin0} end+={injectedLoading.ScopeEndCount - sEnd0} depth={injectedLoading.ScopeDepth}");
+            Check("scope-open-still-hidden", !injectedLoading.Visible && !injectedLoading.ScopeVisible,
+                  "edit-mode 无 PlayerLoop，计时不推进 → 不闪 loading");
+
+            int sBegin1 = injectedLoading.ScopeBeginCount, sEnd1 = injectedLoading.ScopeEndCount;
+            viewer.SelectChar(999999);       // 未知 id：SelectChar 提前返回，不进 ShowChar → 不登记
+            Check("scope-unknown-id-no-begin",
+                  injectedLoading.ScopeBeginCount == sBegin1 && injectedLoading.ScopeEndCount == sEnd1,
+                  $"begin+={injectedLoading.ScopeBeginCount - sBegin1} end+={injectedLoading.ScopeEndCount - sEnd1}");
+
+            viewer.SelectIndex(0);           // 真实 actors.Load → ShowChar 的 scope → +1/+1
+            Check("scope-selectindex-paired",
+                  injectedLoading.ScopeBeginCount == sBegin1 + 1 && injectedLoading.ScopeEndCount == sEnd1 + 1
+                  && injectedLoading.ScopeDepth == 0,
+                  $"begin+={injectedLoading.ScopeBeginCount - sBegin1} end+={injectedLoading.ScopeEndCount - sEnd1} depth={injectedLoading.ScopeDepth}");
+            Check("scope-select-behavior-unchanged",
+                  viewer.SpineLoaded && viewer.SpineAnimationName == "AVG_Idle",
+                  $"{viewer.SpineLoaded}/{viewer.SpineAnimationName}");
+            /* 【2026-11-15 二修】分帧回归：edit-mode 仍同步泵（不起 PlayerLoop 协程），
+             * 但 ShowChar 的迭代器确实带 ≥1 个分帧点 —— 运行时靠它让 Update 推进 TickScope。 */
+            Check("scope-load-editmode-sync-path",
+                  viewer.LastLoadDone && !viewer.LastLoadUsedCoroutine,
+                  $"done={viewer.LastLoadDone} coroutine={viewer.LastLoadUsedCoroutine}");
+            Check("scope-load-has-frame-yields", viewer.LastLoadFrameYields >= 2,
+                  viewer.LastLoadFrameYields + "（SettleFrames）");
+
+            viewer.SelectIndex(1);           // 换角色（最典型的 0.5~2s 装载）→ 再 +1/+1
+            Check("scope-switch-paired",
+                  injectedLoading.ScopeBeginCount == sBegin1 + 2 && injectedLoading.ScopeEndCount == sEnd1 + 2
+                  && injectedLoading.ScopeDepth == 0,
+                  $"begin={injectedLoading.ScopeBeginCount} end={injectedLoading.ScopeEndCount} depth={injectedLoading.ScopeDepth}");
+            // 累计 = Open(+1) + SelectIndex(0)(+1) + SelectIndex(1)(+1) = +3；
+            // Close 不套 scope、SelectChar(999999) 提前返回不登记（见各断言）
+            Check("scope-all-paired",
+                  injectedLoading.ScopeBeginCount == injectedLoading.ScopeEndCount
+                  && injectedLoading.ScopeBeginCount == sBegin0 + 3,
+                  $"begin={injectedLoading.ScopeBeginCount} end={injectedLoading.ScopeEndCount}");
+            Check("scope-no-visible-leak", !injectedLoading.Visible && !injectedLoading.ScopeVisible);
+
+            viewer.Loading = null;           // 解绑注入引用（finally 仍显式销毁注入实例的 GameObject）
+
             if (fails.Count == 0) result["result"] = "PASS";
             else { result["result"] = "FAIL"; result["fails"] = fails; }
         }
@@ -143,6 +208,8 @@ public static class CgCharaViewerSmoke
         {
             if (viewer != null) UnityEngine.Object.DestroyImmediate(viewer.gameObject);
             if (bootGo != null) UnityEngine.Object.DestroyImmediate(bootGo);
+            // 注入的 loading 是独立 GameObject，viewer 的 OnDestroy 不会连带销毁 → 显式清
+            if (injectedLoading != null) UnityEngine.Object.DestroyImmediate(injectedLoading.gameObject);
         }
 
         string outPath = "D:/Unity/exp/out/chara_smoke.json";

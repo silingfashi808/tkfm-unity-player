@@ -420,13 +420,23 @@ namespace TkfmPlayer
             }
             var r = ComputeViewport(ViewW, ViewH, screenW, screenH);
             Viewport = r;
-            ViewportPixels = new Rect(r.x * screenW, r.y * screenH, r.width * screenW, r.height * screenH);
+            /* 分屏极端窗口（如 300×1600 / 1600×300 甚至 1×1）下 r.width*r.screenW 仍是正的，
+             * 但浮点取整后可能逼近 0；ViewportPixels 会被 willRenderCanvases 的
+             * Mathf.Max(1f, ViewportPixels.height) 与 InsideView.Contains 使用，这里把宽高
+             * 钳到 >=1px 与那条兜底同口径。注意：相机 rect 仍用纯归一化 r（contain 语义不变），
+             * 钳制只作用于像素口径的 ViewportPixels，不改取景。 */
+            float pw = Mathf.Max(1f, r.width * screenW);
+            float ph = Mathf.Max(1f, r.height * screenH);
+            ViewportPixels = new Rect(Mathf.Max(0f, r.x * screenW), Mathf.Max(0f, r.y * screenH), pw, ph);
+            // ViewH 恒 >=1（默认 1600，SetAspect 取 720*ratio>=1360），仍用 Max 兜住任何
+            // 外部把 ViewH 置 0 的病态情况，避免 aspect 除零得到 NaN/Infinity 污染相机。
+            float viewAspect = (float)ViewW / Mathf.Max(1, ViewH);
             foreach (var c in new[] { bgCamera, cgCamera, uiCamera })
             {
                 if (c == null) continue;
                 c.rect = r;
                 // 关键：aspect 默认值按整屏比例算（与 rect 无关），不显式钉住就会把画面区内容再拉一次。
-                c.aspect = (float)ViewW / ViewH;
+                c.aspect = viewAspect;
             }
             bool bars = r.width < 0.999f || r.height < 0.999f;
             if (clearCamera != null) { clearCamera.rect = FullRect; clearCamera.enabled = bars; }

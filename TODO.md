@@ -327,6 +327,91 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
 - F1 的图鉴批量清理依赖 `ReleaseForGallery` 的显式调用；若未来新增绕过 `CgGallery.Open`/`HandleScriptEnd` 的装载入口，需要同样调用。
 - F2 确认弹窗的观感/点击手感未做真机目视；本轮只用 UI 结构、状态与日志断言。
 
+## 新需求（2026-11-15 四任务，统一验收）
+
+来源：用户「unity侧cg播放器需要补全功能，优化用户体验」。本轮由 4 个子代理并行写码 + 主代理统一验收，
+**只做 PC batchmode / 无头 / 静态审查，未做真机或 MuMu 实机验收**（分屏、返回键、长加载观感需上机）。
+完整验收记录：`D:/手游文件夹/tkfm/work/out/unity-cg-player-4tasks-2026-11-15.md`。
+
+### T1 画幅自适应 / 分屏
+- 状态：**已实现（2026-11-15，PC 侧验收）**。
+- 根因实证：解析已构建 APK `TkfmPlayer.v4_diag.apk` 的二进制 manifest 得 `resizeableActivity="false"`
+  （挂在 UnityPlayerActivity 上），系统据此直接禁止分屏——门槛是 manifest，不是画面渲染。
+- 实现：`ProjectSettings.asset` `androidResizableWindow: 0→1`、`androidMaxAspectRatio: 2.1→2.4`
+  （20:9=2.222 原本会被 letterbox）；`TkfmAndroidPostprocess.cs` 在 Gradle 生成期对
+  `<application>` 与 `UnityPlayerActivity` 两级幂等补 `android:resizeableActivity="true"`、
+  已有 `android.max_aspect` <2.4 才抬高（不新增，避免与 Unity 生成项重复）；
+  `CgStage.ApplyScreenFit` 的极端分屏窗口把 `ViewportPixels` 宽高钳 ≥1px、aspect 防除零
+  （相机 rect 仍用纯归一化 r，contain 语义/无头分支/Offscreen 路径未动）。
+- 运行时 `ScreenFit`（三相机 contain 居中、`aspect` 钉死、`FitClearCamera` 黑边、`InsideView`、
+  `Bootstrap.Update` 的 Screen 尺寸变化重排）本就具备，本次只补系统配置与极端尺寸健壮性。
+- 验收：`CgScreenFitSmoke` **19/19 PASS**（初跑 18/19，唯一失败是冒烟自己把 float32 的
+  `r.x*1080=108.0000229` 当整数 108 撞 `Rect.Contains` 边界，已改为画面区内缩 2px 点）。
+- 局限：未构建新 APK（900s）、未做真机/MuMu 分屏实测；manifest 兜底的实际产物需出包后解析确认。
+
+### T2 on/off/帧率 UI 按钮样式补全
+- 状态：**已实现（2026-11-15，PC 侧验收）**。
+- 真值：`uis.bundle / UI_Option`（用户参考截图）的 `UIbtn_089`=蓝胶囊(ON/选中)、
+  `UIbtn_089a`=白胶囊(OFF/未选)，276×108、9-slice border (136,0,136,0)、四角透明；
+  原版 FPS 弹窗 Btn_0/1/2 与设置页开关行同款。
+- 实现：`work/tools/export_ui_skin.py` 新增 `pillOn/pillOff` 导出（ETC1+alpha 合成、按
+  `m_RD.textureRect` 裁剪翻 Y、像素断言中心色），`public/ui` 与 `playerdata/ui` 同步
+  （旧 8 张 UI_Avg 素材 byte 级不变，CgSettingsUi 静音行仍用旧的 toggle/toggleOn）；
+  `CgHomeUi` 的 F3 三段与 F4/F5 开关改用胶囊（等比 276:108、
+  `pixelsPerUnitMultiplier=108/显示高` 让 136px 饰件区随高度缩放、ON 白字/OFF #4F4C72）。
+- 验收：`CgHomeSmoke` **75 项 ALL PASS**（含 14 项 pill 断言 + CapturePng 像素断言）；
+  CgSettingsSmoke / CgGallerySmoke / CgLoadingSmoke 回归全绿。
+- 推导非真值：显示尺寸（原版 360×108 放不进首页窄行，等比缩为 104×40.7 / 163.6×64）、
+  multiplier 公式（uGUI 9-slice 反推，原版是 NGUI UISprite）、文案 30/60/120 沿用现有档位。
+
+### T3 首页系统返回 → 退出确认弹窗
+- 状态：**已实现（2026-11-15，PC 侧验收）**。
+- 实现：把 `CgDialogUi.BuildSkipConfirm` 的原版 `CanvasSkipMsg` 抽成独立 `CgConfirmPopup`
+  （几何/动画/素材/文案参数化，自带 unscaled `Update` 推进入场动画）；`CgDialogUi` 持有
+  `skipPopup` 并**一字不差保留 57 项 `SkipXxx` 转发接口**（SKIP 路径不变）；
+  `CgPlayerBootstrap` 另建首页 `exitConfirm`（「是否退出播放器」、sortingOrder=1300），
+  确定 → `QuitApp()`（真机 `Application.Quit()`，`#if UNITY_EDITOR` 只置
+  `QuitRequestedForTest` 不真退出），取消 → 隐藏。
+- `HandleInput` 前台分支抽成 `HandleForegroundInput(escDown, loadingVisible, mDown, gDown)`
+  （真机与 edit-mode 冒烟共用同一段，顺序不漂移）：退出弹窗分支排 ①，
+  **先于 `Loading.Visible`**（否则与 T4 scope loading 重叠时 Esc 关不掉）；纯首页 Esc 弹窗，
+  设置子页 Esc 仍 `CancelSettings`；Android 返回键仍每帧无条件先消费。
+- 验收：`CgDialogSmoke` **85 项 ALL PASS**（57 项 SKIP 基线 + 5 项抽离回归 + 其余）、
+  `CgHomeSmoke` **75 项**（13 项退出弹窗断言，含 `exit-esc-beats-loading` 优先级用例）。
+- 复用动机：`Runner.Dialog` 由 `EnsureDialog()` 懒建，首页阶段为 null，不能借用 SKIP 实例。
+
+### T4 loading 扩展到任何 ≥0.3s 的加载
+- 状态：**已实现（2026-11-15，PC 侧验收；审查打回一次后二修）**。
+- 实现：`CgLoadingUi` 新增 `BeginScope/EndScope/TickScopeForTest` —— 0.3s 延迟阈值 +
+  引用计数（嵌套 scope 只有最外层 End 才 Hide）+ `scopeOwnsVisible`（不抢 `PlayRoutine`
+  的立即 Show/0.55s 最短显示/0.18s SpinIn）。落点：`CgGallery.Open`（ReleaseForGallery+
+  Refresh）、`CgCharaViewerUi.Open/ShowChar`（actors.Load+FitSpine）。
+- **审查打回**：一修把三处接成单帧同步块，帧内没有 `Update` 推 `TickScope`、且
+  `SetActive` 要帧尾才上屏 → 真机长加载期间 loading 根本不显示。二修改为运行时分帧协程
+  （`OpenPreFrames=2`/`OpenSettleFrames=3`/`SettleFrames=3`，阻塞帧墙钟 delta 由下一帧
+  `Update` 一次喂给 `TickScope` 跨阈值），edit-mode 手动泵同一迭代器同步直通（不起
+  `StartCoroutine`），连点用 `openRoutine`/`loadRoutine` + `StopCoroutine` 前显式收悬挂 scope。
+- 有意排除：数据包导入/更新（`CgUpdateImportFlow`）自带 `AndroidImportUi` 全屏进度页，
+  再套 loading 会重复盖层。
+- 验收：`CgLoadingSmoke` **73 项**（25 项 scope + 5 项 frame-*）、`CgGallerySmoke` 45、
+  `CgCharaViewerSmoke` 36，全 PASS。
+
+### 统一验收数字（2026-11-15）
+
+| 项 | 结果 |
+|---|---|
+| 全工程编译 + `CgPlayerProbe` | **259 PASS / 0 FAIL**（`acceptance_00_compile.log`） |
+| 9 个冒烟（Gallery/Settings/Home/Dialog/Loading/Chara/Import/Cache/ScreenFit） | 全部 ALL PASS（Home 75 / Dialog 85 / Loading 73 / Gallery 45 / Chara 36 / Import 42 / Cache 35 / Settings 27 / ScreenFit 19） |
+| 8 剧本无头批跑 | exit 0、8 dump、`check_script_unity.py` **55/55** |
+| web↔Unity 逐 pc 对账 | **40/40 PASS** |
+| `CgFfCameraAudit` | `savg12071-cam-miss-no-worse` FAIL（正常=1/快进=2/op26@266）——**既有问题**：`out/ff_audit_final.log`（2026-11-13，本次任务前两天）已记录同样 FAIL，与四任务无关；本次未修 |
+
+**局限 / 未做**：① 未构建新 APK、未做真机/MuMu 分屏与返回键实测（系统分屏与 Android 返回键
+只能在设备上验）；② T4 的分帧时序依据 Unity 帧模型推定，未做真机长加载目视；
+③ `CgFfCameraAudit` 的既有 12071 失败未修（不属本轮范围）；
+④ 并行写码期 A 违规跑过 Unity 冒烟、与 C 中间态撞过一次全工程编译失败，最终数字以
+主代理统一重跑为准。
+
 ## 记录约定
 
 - 本文件只登记问题与需求，不写未经实测的根因结论。

@@ -5,11 +5,21 @@
 // 首页 3 按钮 + 标题、OpenGallery 回调、设置子页 4 轨（音量即时生效/确定持久化/取消回滚）、
 // 播放小节（F3 帧率三段按钮 / F4 自动时点击推进 / F5 CG自动播放：回调、持久化、新实例回填、
 // Runner 起播钩子）、角色鉴赏按钮触发 viewer 打开回调、Headless 不建画布。
+// 【2026-11-15 新增】F3/F4/F5 的 UI_Option 花纹胶囊样式断言：胶囊 sprite/border/白字深字/
+// 点击切换/等比宽高比/pixelsPerUnitMultiplier 换算 + CapturePng 出图
+// out/home_smoke/pill_buttons.png（只做像素统计，不看图片内容）。
+// 【2026-11-15 任务3】首页系统返回键 → 「是否退出播放器」确认弹窗（复用 CgConfirmPopup，与
+// CG 播放 SKIP 确认同一个类）：纯首页 Esc 弹窗 / 取消不退出 / 确定触发编辑态退出标志 /
+// 设置子页 Esc 仍走 CancelSettings 不弹 / Loading.Visible 为真时 Esc 仍能取消（优先级坑）/
+// 弹窗打开输入不透传 / 无 Home 安全 no-op / CgHomeUi 注入点。edit-mode 不真退出编辑器
+//（QuitApp 在 UNITY_EDITOR 下只置 QuitRequestedForTest），入场动画用 StepAnimForTest 显式推进。
+// 真值出处：uis.bundle / UI_Option typetree → work/tmp/fps_toggle_probe/fps_toggle_probe.json。
 // edit-mode 没有 PlayerLoop：布局断言靠 Canvas.ForceUpdateCanvases（CgHomeUi 内部已做），
 // 销毁一律 DestroyImmediate（同 CgGallerySmoke）。
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Newtonsoft.Json;
 using TkfmPlayer;
 using UnityEditor;
@@ -284,6 +294,138 @@ public static class CgHomeSmoke
                   $"auto={rr2.autoMode} pending={rr2.PendingAutoStart}");
             rr2.autoMode = svAuto2; rr2.Headless = svHeadless2; rr2.PendingAutoStart = false;
 
+            // ================================================================ F3/F4/F5 花纹胶囊样式（2026-11-15）
+            // 真值：uis.bundle / UI_Option（work/tmp/fps_toggle_probe/fps_toggle_probe.json）：
+            //   UIbtn_089(蓝/ON) 与 UIbtn_089a(白/OFF) 均 276×108、m_Border=(136,0,136,0)、
+            //   四角 alpha=0；选中/ON = 蓝胶囊+白字，未选/OFF = 白胶囊+#4F4C72 深字。
+            // 全部用数值断言；末尾 CapturePng 出一张图供人眼比对，并对该 PNG 做像素统计
+            //（禁看图片内容 —— 只按按钮中心区取 RGB 均值）。
+            home.CloseSettingsPage();
+            home.OpenSettingsPage();          // 重新打开 = SyncPlaybackPrefs 回填（fps 已被写成 120）
+            const float DESIGN_W = 276f, DESIGN_H = 108f, DESIGN_BORDER = 136f;
+            Color deep = CgHomeUi.PillDeepColor;
+            bool ColorNear(Color a, Color b) =>
+                Mathf.Abs(a.r - b.r) < 0.02f && Mathf.Abs(a.g - b.g) < 0.02f && Mathf.Abs(a.b - b.b) < 0.02f;
+            bool BorderOk(Vector4 b) =>
+                Mathf.Abs(b.x - DESIGN_BORDER) < 0.01f && Mathf.Abs(b.y) < 0.01f
+                && Mathf.Abs(b.z - DESIGN_BORDER) < 0.01f && Mathf.Abs(b.w) < 0.01f;
+
+            // ---- P1) 胶囊 sprite 本体：pillOn/pillOff 底图、border、白 tint、Sliced
+            var sel = home.FpsPill(home.FpsSelectedIndex);      // 当前选中段（默认回填 120 → idx2）
+            var off = home.FpsPill(0);                          // 未选中段
+            Check("pill-sprite-on-pillOn", sel != null && sel.SpriteName == "pillOn",
+                  sel != null ? sel.SpriteName : "null");
+            Check("pill-sprite-off-pillOff", off != null && off.SpriteName == "pillOff",
+                  off != null ? off.SpriteName : "null");
+            Check("pill-border-136-0-136-0", sel != null && off != null
+                  && BorderOk(sel.Border) && BorderOk(off.Border),
+                  $"on={sel?.Border} off={off?.Border}");
+            Check("pill-white-tint-sliced", sel != null && off != null
+                  && sel.IsWhiteTint && off.IsWhiteTint
+                  && sel.ImgType == Image.Type.Sliced && off.ImgType == Image.Type.Sliced,
+                  $"on={sel?.IsWhiteTint}/{sel?.ImgType} off={off?.IsWhiteTint}/{off?.ImgType}");
+
+            // ---- P2) F3 选中/未选中文字色：选 = 白，未选 = #4F4C72 深字
+            Check("fps-selected-white-unselected-deep", sel != null && off != null
+                  && ColorNear(sel.TextColor, Color.white) && ColorNear(off.TextColor, deep),
+                  $"sel={sel?.TextColor} off={off?.TextColor} deep={deep}");
+
+            // ---- P3) 点击切换：点 30 段 → 它变 pillOn+白字，原选中段（120）变 pillOff+深字
+            int prevSelIdx = home.FpsSelectedIndex;
+            home.PressFpsButton(0);
+            var p0 = home.FpsPill(0);
+            var pPrev = home.FpsPill(prevSelIdx);
+            Check("fps-click-switches-pill", p0.SpriteName == "pillOn" && ColorNear(p0.TextColor, Color.white)
+                  && pPrev.SpriteName == "pillOff" && ColorNear(pPrev.TextColor, deep),
+                  $"idx0={p0.SpriteName}/{p0.TextColor} prev{prevSelIdx}={pPrev.SpriteName}/{pPrev.TextColor}");
+
+            // ---- P4) F4/F5 ON = pillOn+白字、OFF = pillOff+深字；点击翻转
+            //      SyncPlaybackPrefs 后（pref clickAdv=0 / autoPlay=1）：F4=OFF(白) / F5=ON(蓝)。
+            var ca0 = home.ClickAdvPill();
+            var ap0 = home.AutoPlayPill();
+            Check("f4-off-pilloff-deep", ca0.SpriteName == "pillOff" && ColorNear(ca0.TextColor, deep)
+                  && ca0.Text == "OFF", $"{ca0.SpriteName}/{ca0.TextColor}/{ca0.Text}");
+            Check("f5-on-pillon-white", ap0.SpriteName == "pillOn" && ColorNear(ap0.TextColor, Color.white)
+                  && ap0.Text == "ON", $"{ap0.SpriteName}/{ap0.TextColor}/{ap0.Text}");
+            home.PressClickAdvToggle();      // F4 OFF -> ON
+            home.PressAutoPlayToggle();      // F5 ON -> OFF
+            var ca = home.ClickAdvPill();
+            var ap = home.AutoPlayPill();
+            Check("f4f5-click-flips-pill", ca.SpriteName == "pillOn" && ColorNear(ca.TextColor, Color.white)
+                  && ap.SpriteName == "pillOff" && ColorNear(ap.TextColor, deep),
+                  $"f4={ca.SpriteName}/{ca.TextColor} f5={ap.SpriteName}/{ap.TextColor}");
+
+            // ---- P5) 宽高比 ≈ 276:108（F3 三段 + F4/F5 开关，全部等比）
+            bool RatioOk(CgHomeUi.PillProbe p) => p != null && p.Height > 1f
+                && Mathf.Abs(p.Width / p.Height - DESIGN_W / DESIGN_H) < 0.02f;
+            bool allRatio = Enumerable.Range(0, home.FpsButtonCount).All(i => RatioOk(home.FpsPill(i)))
+                            && RatioOk(ca) && RatioOk(ap);
+            Check("pill-aspect-276-108", allRatio,
+                  $"fps={home.FpsPill(0)?.Width:F1}x{home.FpsPill(0)?.Height:F1} " +
+                  $"f4={ca.Width:F1}x{ca.Height:F1} f5={ap.Width:F1}x{ap.Height:F1} " +
+                  $"target={DESIGN_W/DESIGN_H:F4}");
+
+            // ---- P6) pixelsPerUnitMultiplier 换算：= 108/显示高，且换算后左右 border 合计 ≤ 按钮宽
+            //      （左右 136 固定饰件区不能溢出按钮；136/mult = 136*showH/108）
+            bool MultOk(CgHomeUi.PillProbe p) => p != null && p.Height > 1f
+                && Mathf.Abs(p.Multiplier - DESIGN_H / p.Height) < 0.05f
+                && p.BorderUiPx <= p.Width + 0.5f;
+            bool allMult = Enumerable.Range(0, home.FpsButtonCount).All(i => MultOk(home.FpsPill(i)))
+                           && MultOk(ca) && MultOk(ap);
+            var f4p = ca;
+            Check("pill-multiplier-scales-border", allMult,
+                  $"f4 mult={f4p.Multiplier:F4} borderUI={f4p.BorderUiPx:F1} w={f4p.Width:F1} " +
+                  $"(108/{f4p.Height:F1}={DESIGN_H/f4p.Height:F4})");
+
+            // ---- P7) Text 版式：108 基准下 80 高 / y +5，换算到实际显示高
+            bool TextLayoutOk(CgHomeUi.PillProbe p) => p != null && p.Height > 1f
+                && Mathf.Abs(p.TextH - 80f / DESIGN_H * p.Height) < 0.6f
+                && Mathf.Abs(p.TextY - 5f / DESIGN_H * p.Height) < 0.6f;
+            bool allText = Enumerable.Range(0, home.FpsButtonCount).All(i => TextLayoutOk(home.FpsPill(i)))
+                           && TextLayoutOk(ca) && TextLayoutOk(ap);
+            Check("pill-text-80h-y5-scaled", allText,
+                  $"f4 TextH={ca.TextH:F2} TextY={ca.TextY:F2} h={ca.Height:F1} " +
+                  $"exp={80f/DESIGN_H*ca.Height:F2}/{5f/DESIGN_H*ca.Height:F2}");
+
+            // ---- P8) CapturePng 出图 + 像素统计（禁看图片内容，只按中心区取 RGB 均值）
+            //      把画布钉成 720×1600 的 WorldSpace 渲染，量到的 5 枚按钮矩形也在这一刻取回。
+            string shot = "D:/Unity/exp/out/home_smoke/pill_buttons.png";
+            Color32[] px; Dictionary<string, Rect> rects;
+            bool shotOk = home.CapturePng(shot, 720, 1600, out px, out rects)
+                          && File.Exists(shot) && px != null && px.Length == 720 * 1600;
+            Check("pill-capture-png", shotOk, shot);
+
+            // 把「画布左上角原点、y 向下」的 Rect 换成 GetPixels32 行序（y=0 是屏幕底行），
+            // 取按钮中心区 x∈[0.30,0.70]、y∈[0.30,0.70]（避开左右菱形饰件与文字）算 RGB 均值。
+            Func<Rect, Color> CenterColor = (r) =>
+            {
+                int w = 720, h = 1600;
+                int x0 = (int)(r.xMin + r.width * 0.30f), x1 = (int)(r.xMin + r.width * 0.70f);
+                int yTop = (int)(r.yMin + r.height * 0.30f), yBot = (int)(r.yMin + r.height * 0.70f);
+                double sr = 0, sg = 0, sb = 0; int n = 0;
+                for (int py = yTop; py < yBot; py++)
+                    for (int pxx = x0; pxx < x1; pxx++)
+                    {
+                        int row = h - 1 - py;          // 翻到 GetPixels32 的底行起序
+                        if (row < 0 || row >= h || pxx < 0 || pxx >= w) continue;
+                        var c = px[row * w + pxx];
+                        sr += c.r; sg += c.g; sb += c.b; n++;
+                    }
+                return n > 0 ? new Color((float)(sr / n / 255.0), (float)(sg / n / 255.0),
+                                         (float)(sb / n / 255.0)) : Color.clear;
+            };
+            // P3 把选中段切到了 fps0（30），所以这里按当前 FpsSelectedIndex 动态取「选中/未选中」
+            // 两枚按钮的矩形，不能写死 fps2=蓝 / fps0=白。
+            int selIdx = home.FpsSelectedIndex;
+            int offIdx = selIdx == 0 ? 2 : 0;
+            Color cOn = rects.ContainsKey("fps" + selIdx) ? CenterColor(rects["fps" + selIdx]) : Color.clear;
+            Color cOff = rects.ContainsKey("fps" + offIdx) ? CenterColor(rects["fps" + offIdx]) : Color.clear;
+            Check("pill-png-selected-blue", cOn.b > cOn.r + 0.20f && cOn.b > 0.65f && cOn.g > 0.45f,
+                  $"选中心(fps{selIdx}) RGB=({cOn.r:F3},{cOn.g:F3},{cOn.b:F3}) 期望蓝≈(0.22,0.71,0.96)");
+            Check("pill-png-unselected-near-white", cOff.r > 0.78f && cOff.g > 0.78f && cOff.b > 0.78f,
+                  $"未选中心(fps{offIdx}) RGB=({cOff.r:F3},{cOff.g:F3},{cOff.b:F3}) 期望白≈(0.94,0.96,0.99)");
+            home.CloseSettingsPage();        // 还原纯首页，后续 9-slice/角色鉴赏断言与改动前一致
+
             // ---- 9-slice：首页面板乘数应按 1142×2060 设计尺寸等比换算（CgSettingsUi.SliceTo 口径）
             var mult = home.SliceMultipliers();
             Check("panel-slice-scaled", mult.ContainsKey("homePanel") && mult["homePanel"] > 1f
@@ -310,6 +452,115 @@ public static class CgHomeSmoke
             homeHeadless.OpenSettingsPage();
             Check("headless-show-noop", !homeHeadless.Visible && !homeHeadless.SettingsVisible,
                   $"{homeHeadless.Visible}/{homeHeadless.SettingsVisible}");
+
+            // ================================================================ 任务3：首页返回键 → 退出确认弹窗
+            // 复用 CgConfirmPopup（与 SKIP 确认同一个类）。edit-mode 无 PlayerLoop：
+            //   StepForegroundForTest 驱动与真机完全同一段 HandleForegroundInput（分支顺序不漂移），
+            //   显式给 escDown / loadingVisible；入场动画用 StepAnimForTest 显式推进，不靠帧循环。
+            //   退出动作 QuitApp 在 UNITY_EDITOR 下只置 QuitRequestedForTest，绝不真退出编辑器。
+            // 用独立的 boot3/home4 装配，与上面的 home/home2/home3 状态解耦；每个用例前重置静态标志。
+            GameObject boot3Go = null;
+            CgHomeUi home4 = null;
+            try
+            {
+                boot3Go = new GameObject("CgHomeSmokeBootExit");
+                var boot3 = boot3Go.AddComponent<CgPlayerBootstrap>();
+                home4 = CgHomeUi.Create(boot3, data, audio, CgPlayerBootstrap.LoadUiFont());
+                home4.Show();
+                home4.OnQuitRequested = () => { };   // 本冒烟不经首页按钮触发退出，仅留注入点
+                boot3.SetupExitConfirmForTest(home4, CgPlayerBootstrap.LoadUiFont());
+                var popup = boot3.ExitConfirmForTest;
+                Check("exit-popup-class", popup != null
+                      && popup.GetType().Name == "CgConfirmPopup"
+                      && !boot3.ExitConfirmVisible,
+                      popup != null ? popup.GetType().Name : "null");
+                Check("exit-popup-text", popup != null && popup.BodyString == CgConfirmPopup.ExitBody
+                      && popup.BodyString == "是否退出播放器",
+                      popup != null ? popup.BodyString : "null");
+                Check("exit-popup-order", popup != null
+                      && popup.SortingOrder == CgPlayerBootstrap.ExitConfirmSortingOrder
+                      && popup.SortingOrder > home4.CanvasOrder,
+                      popup != null ? $"{popup.SortingOrder} > home {home4.CanvasOrder}" : "null");
+
+                // ① 纯首页按 Esc → 弹窗显示，分支 = home-exit-confirm-open；输入被整体吞掉
+                CgPlayerBootstrap.QuitRequestedForTest = false;
+                string br1 = boot3.StepForegroundForTest(true, false);
+                Check("exit-esc-opens-popup", br1 == "home-exit-confirm-open"
+                      && boot3.ExitConfirmVisible && boot3.LastInputSwallowedForTest,
+                      $"branch={br1} visible={boot3.ExitConfirmVisible} swallowed={boot3.LastInputSwallowedForTest}");
+                // 入场动画（0.4s 收尾）用显式步进，不靠 PlayerLoop
+                popup.StepAnimForTest(0.4f);
+                Check("exit-popup-anim-settled", !popup.AnimPlaying
+                      && Mathf.Abs(popup.PanelScaleY - 1f) < 0.01f
+                      && Mathf.Abs(popup.MaskAlpha - 0.5019608f) < 0.003f
+                      && popup.MaskBlocksRay,
+                      $"sy={popup.PanelScaleY:F3} a={popup.MaskAlpha:F4} ray={popup.MaskBlocksRay}");
+
+                // ② 弹窗打开期间再按 Esc → 取消（关闭弹窗、不退出）；分支 = exit-confirm
+                string br2 = boot3.StepForegroundForTest(true, false);
+                Check("exit-esc-cancels", br2 == "exit-confirm" && !boot3.ExitConfirmVisible
+                      && !CgPlayerBootstrap.QuitRequestedForTest && boot3.LastInputSwallowedForTest,
+                      $"branch={br2} visible={boot3.ExitConfirmVisible} quit={CgPlayerBootstrap.QuitRequestedForTest}");
+
+                // ③ 确定按钮 → QuitRequestedForTest=true（编辑态不真退出），注入回调也触发一次；
+                //    退出弹窗自身的 onConfirm 同时 Hide（首页无 CgRunner 回调链，隐藏由 Bootstrap 负责）
+                boot3.StepForegroundForTest(true, false);   // 重新打开弹窗
+                int quitCb = 0;
+                boot3.OnQuitRequested = () => quitCb++;
+                CgPlayerBootstrap.QuitRequestedForTest = false;
+                popup.Confirm();
+                Check("exit-confirm-quits", CgPlayerBootstrap.QuitRequestedForTest && quitCb == 1,
+                      $"flag={CgPlayerBootstrap.QuitRequestedForTest} cb={quitCb}");
+                Check("exit-popup-hidden-after-confirm", !boot3.ExitConfirmVisible, boot3.ExitConfirmVisible);
+
+                // ④ 【优先级坑】弹窗打开时 Loading.Visible=true：Esc 仍走 exit-confirm 取消，不被 loading 吞掉
+                boot3.StepForegroundForTest(true, false);   // 打开弹窗
+                string br4 = boot3.StepForegroundForTest(true, true);
+                Check("exit-esc-beats-loading", br4 == "exit-confirm" && !boot3.ExitConfirmVisible,
+                      $"branch={br4} visible={boot3.ExitConfirmVisible}（loadingVisible=true 仍应能取消）");
+
+                // ⑤ 设置子页打开时 Esc → CancelSettings，绝不弹退出确认
+                home4.OpenSettingsPage();
+                string br5 = boot3.StepForegroundForTest(true, false);
+                Check("exit-settings-esc-no-popup", br5 == "home-settings"
+                      && !boot3.ExitConfirmVisible && !home4.SettingsVisible,
+                      $"branch={br5} popup={boot3.ExitConfirmVisible} settings={home4.SettingsVisible}");
+
+                // ⑥ 弹窗打开时输入整体不透传（点击/其它键都不吃到推进分支）
+                home4.CloseSettingsPage();
+                boot3.StepForegroundForTest(true, false);   // 打开弹窗
+                string br6 = boot3.StepForegroundForTest(false, false, mDown: true, gDown: true);
+                Check("exit-popup-swallows-input", br6 == "exit-confirm"
+                      && boot3.ExitConfirmVisible && boot3.LastInputSwallowedForTest,
+                      $"branch={br6} swallowed={boot3.LastInputSwallowedForTest}");
+                boot3.StepForegroundForTest(true, false);   // 关掉弹窗，保持纯首页
+
+                // ⑦ Headless / 无 Home 时安全 no-op：新建无 Home 的 boot，建弹窗后按 Esc 不抛异常
+                CgPlayerBootstrap.QuitRequestedForTest = false;   // 用例前重置（③ 刚置过 true）
+                var boot4Go = new GameObject("CgHomeSmokeBootNoHome");
+                try
+                {
+                    var boot4 = boot4Go.AddComponent<CgPlayerBootstrap>();
+                    boot4.SetupExitConfirmForTest(null, CgPlayerBootstrap.LoadUiFont());
+                    string br7 = boot4.StepForegroundForTest(true, false);
+                    Check("exit-no-home-noop", boot4.ExitConfirmForTest != null
+                          && !boot4.ExitConfirmVisible && !CgPlayerBootstrap.QuitRequestedForTest,
+                          $"branch={br7} visible={boot4.ExitConfirmVisible}");
+                }
+                finally { UnityEngine.Object.DestroyImmediate(boot4Go); }
+
+                // ⑧ CgHomeUi 注入点存在（RequestQuit 未来按钮共用；本任务退出动作在 Bootstrap 侧）
+                int homeQuitCb = 0;
+                home4.OnQuitRequested = () => homeQuitCb++;
+                home4.RequestQuit();
+                Check("exit-home-injection-point", homeQuitCb == 1, homeQuitCb);
+            }
+            finally
+            {
+                if (home4 != null) UnityEngine.Object.DestroyImmediate(home4.gameObject);
+                if (boot3Go != null) UnityEngine.Object.DestroyImmediate(boot3Go);
+                CgPlayerBootstrap.QuitRequestedForTest = false;   // 每个用例后复位静态标志
+            }
 
             if (fails.Count == 0) result["result"] = "PASS";
             else { result["result"] = "FAIL"; result["fails"] = fails; }

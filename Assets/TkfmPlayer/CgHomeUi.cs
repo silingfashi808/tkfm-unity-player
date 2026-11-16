@@ -9,10 +9,15 @@
 //              仍是 CgSettingsUi 弹窗（5 轨 + 静音）的职责。改动即时生效
 //              audio.SetVolume；确定 = PlayerPrefs 持久化，取消 = snapshot 回滚
 //             （audio.LoadState，与 CgSettingsUi.Open/Close 同一套）。
-//   播放小节（F3/F4/F5，2026-11-14）：音轨行下面三行 —— 帧率（30/60/120 三段式按钮，
-//              选中档 skin blue 填充）、「自动时点击推进」与「CG自动播放」（右侧 toggle
-//              开关，复用 CgSettingsUi 静音行的 ui_btn_toggle/ui_btn_toggle_on + ON/OFF
-//              文字做法）。F5 = 每次「选好剧本起播」时自动进入 auto 推进（默认 OFF，
+//   播放小节（F3/F4/F5，2026-11-14；2026-11-15 补全花纹胶囊样式）：音轨行下面三行 ——
+//              帧率（30/60/120 三段「花纹胶囊」按钮）、「自动时点击推进」与「CG自动播放」
+//              （右侧「花纹胶囊」开关）。样式 = 游戏原版设置页 UI_Option：ON/选中 = UIbtn_089
+//              蓝色渐变胶囊（银边+左右菱形饰件+白字），OFF/未选 = UIbtn_089a 白-淡紫同款
+//              胶囊（深字 #4F4C72）。素材由 work/tools/export_ui_skin.py 导出，真值出处
+//              work/tmp/fps_toggle_probe/fps_toggle_probe.json（uis.bundle / UI_Option typetree）。
+//              注意：CgSettingsUi 静音行的 ui_btn_toggle/toggleOn 是 UI_Avg 的另一套真值
+//              （白色圆角方块 + 预乘蓝），首页这三行不复用、也不改动它们。
+//              F5 = 每次「选好剧本起播」时自动进入 auto 推进（默认 OFF，
 //              一次性生效于下一次起播，见 CgRunner.PendingAutoStart）。
 //              这三行没有「取消回滚」语义：按下即经 Bootstrap 注入的回调立即生效并
 //              持久化（见 OnFpsChanged / OnClickAdvanceChanged / OnAutoPlayChanged），
@@ -30,16 +35,23 @@
 // 层级：自带 Canvas sortingOrder=1100 —— 图鉴(1000)之上、CgSettingsUi 设置弹窗(1200)之下
 //       （M 键/菱形菜单键唤出的设置弹窗盖在首页上属预期），加载提示(2000)/致命错误(9999)仍在其上。
 //
-// 输入契约（实现在 CgPlayerBootstrap.HandleInput，本类不读键盘）：
-//   Home.Visible 时输入整体不透传；Esc 无操作（不退出程序）；
-//   设置子页打开（SettingsVisible）时 Esc = 取消（回滚 snapshot）。
+// 输入契约（实现在 CgPlayerBootstrap.HandleForegroundInput，本类不读键盘）：
+//   Home.Visible 时输入整体不透传；
+//   【任务3 2026-11-15】纯首页按 Esc（系统返回键）= 弹「是否退出播放器」确认弹窗
+//     （复用 CgConfirmPopup，确定 → QuitApp 退出 app，取消/Esc → 关闭弹窗、不退出）；
+//     弹窗打开期间输入整体吞掉，Esc = 取消；弹窗的 Esc 优先级高于 Runner.Frozen 与
+//     预载 Loading.Visible（避免任务4 scope loading 重叠时弹窗关不掉）。
+//   设置子页打开（SettingsVisible）时 Esc = 取消（回滚 snapshot），不弹退出确认。
 //
 // 皮肤：与 CgSettingsUi.FindUiRoot 同口径 —— data.webPublic/ui 优先、data.dataRoot/ui 兜底，
 //       skin.json 的 colors/sprites（ui_bak_panel/ui_bak_row/ui_bak_white/ui_btn_apply/
-//       ui_btn_cancel/ui_bak_handle）；白底面板、淡蓝点缀（skin 的 blue/title 色），按钮文字深色。
+//       ui_btn_cancel/ui_bak_handle/ui_btn_pill_on/ui_btn_pill_off）；白底面板、淡蓝点缀
+//       （skin 的 blue/title 色），按钮文字深色。
 //       9-slice 口径照抄 CgSettingsUi.SliceTo：sprite 以 PPU=100 创建，
 //       pixelsPerUnitMultiplier = 100k，k = min(控件宽/设计宽, 控件高/设计高)；
 //       ui_bak_panel 的设计尺寸与设置弹窗同源（1142×2060，游戏 1242 设计宽口径）。
+//       胶囊按钮另用一套：m_Border=(136,0,136,0)，pixelsPerUnitMultiplier=108/显示高
+//       （让左右 136px 菱形饰件区随高度等比缩放，见 PillMultiplier/StylePill）。
 //
 // 持久化：PlayerPrefs 键必须与 CgSettingsUi 成套一致：
 //   "tkfm.cg.settings.v1" + ".vol." + CgAudioSys.TrackKeys[i]（i=0..3） 与 ".muted"。
@@ -99,6 +111,36 @@ namespace TkfmPlayer
         // 面板用的同一对数值，9-slice 边框随控件尺寸等比换算）
         const float PanelDesignW = 1142f, PanelDesignH = 2060f;
 
+        // ---- 原版 UI_Option 花纹胶囊按钮（UIbtn_089 蓝=ON/选中、UIbtn_089a 白=OFF/未选中）----
+        // 真值：uis.bundle / UI_Option prefab typetree（dump 在
+        //       work/tmp/fps_toggle_probe/fps_toggle_probe.json）：sprite 276×108，
+        //       m_Border=(136,0,136,0)（Unity 口径 x=left,y=bottom,z=right,w=top；
+        //       左右各 136px 固定区装菱形饰件，中段拉伸），四角 alpha=0。
+        //       FpsBox 三个按钮 360×108 内画 276×108 sliced sprite，内嵌 Text 276×80 @(0,5)；
+        //       原版开关行 320×108 内画 276×108 胶囊，Text 90×80 @(0,5)。
+        //       选中键 = 蓝胶囊 + 白字(1,1,1)，未选中 = 白胶囊 + #4F4C72(0.3098,0.2941,0.4431)。
+        //   （probe json 实证：Btn_0 选中 Text 白(1,1,1)，Btn_1/2 未选 #4F4C72；Mute 行同款。）
+        // 显示口径（本工程 720×1600 参考系，行高 ROW_H=88）：沿用旧 toggle 槽位 220×64 的
+        //   显示高 PillShowH=64（不动行版式），宽按 276:108 等比 = 276/108*64 ≈ 163.6。
+        //   F3 三段按钮由横向布局把高度撑成 56，宽度由布局均分（原版 FpsBox 也是 360×108
+        //   按钮里 sliced 276×108、中段横向拉伸，比例不强制 276:108）。
+        // 9-slice 换算：Get() 里 sprite 以 PPU=100 创建、canvas referencePixelsPerUnit=100
+        //   → 上屏边框(UI 单位) = m_Border / pixelsPerUnitMultiplier。要让左右 136 饰件区
+        //   随显示高 showH 等比缩放（border_UIpx = 136 * showH/108），解得
+        //   pixelsPerUnitMultiplier = 108/showH（= 设计高/显示高，同 SliceTo 的设计尺寸口径）。
+        const float PillDesignW = 276f, PillDesignH = 108f;  // 胶囊 sprite 原始尺寸 / 9-slice 设计基准
+        const float PillShowH = 64f;                          // F4/F5 开关胶囊的显示高（旧槽位高）
+        const float PillShowW = PillDesignW / PillDesignH * PillShowH; // ≈163.6，等比显示宽
+        const float PillTextHFrac = 80f / PillDesignH;        // 原版 Text 高 80 / 108 基准
+        const float PillTextYFrac = 5f / PillDesignH;         // 原版 Text y 偏移 +5 / 108 基准
+        // F3 三段按钮：3 枚 276:108 等比小胶囊居中排在 label 右侧（原版 FpsBox 是 3 个
+        //   360×108 大按钮，我们行宽只有 ~580，等比缩小到能并排放下 3 枚 + 间距）。
+        //   Choices 容器宽 = 行宽 580 - 238（左 190+24、右 24 缩进）≈ 342；
+        //   3*104 + 2*8 = 328 < 342，留 14px 余量不溢出（钉 720×1600 画布实测）。
+        const float FpsPillW = 104f;
+        const float FpsPillH = FpsPillW * PillDesignH / PillDesignW;  // ≈40.7，等比 276:108
+        const float FpsPillGap = 8f;
+
         // ================================================================ 对外状态
         public bool Visible => canvasGo != null && canvasGo.activeSelf;
         public bool SettingsVisible => settingsRoot != null && settingsRoot.activeSelf;
@@ -138,6 +180,20 @@ namespace TkfmPlayer
         /// </summary>
         public Action OnDataImportRequested;
 
+        // ---- 首页退出确认（任务3，2026-11-15）：只留一个注入点，退出动作本身在
+        //      CgPlayerBootstrap 侧（QuitApp / 编辑态不真退出）。首页当前没有「退出」按钮，
+        //      返回键弹窗由 Bootstrap.HandleForegroundInput 驱动，本类不读键盘、不改
+        //      Visible / SettingsVisible 语义（Esc 在设置子页仍走 CancelSettings）。
+        //      未来若首页加「退出」按钮，统一落点 = RequestQuit() → 此回调。
+        /// <summary>「请求退出播放器」的注入点（Bootstrap 挂 QuitApp；冒烟可拦截）。</summary>
+        public Action OnQuitRequested;
+        /// <summary>退出请求的统一落点（按钮/未来入口共用），未注入回调时安全 no-op。</summary>
+        public void RequestQuit()
+        {
+            if (OnQuitRequested == null) { Debug.LogWarning("[TKFM] [home] OnQuitRequested 未注入"); return; }
+            OnQuitRequested();
+        }
+
         public int SliderCount => sliders.Count;
         public string TitleLabel => titleText != null ? titleText.text : "";
         public string ButtonLabel(int i) => i >= 0 && i < homeBtnTexts.Count ? homeBtnTexts[i].text : "";
@@ -156,6 +212,9 @@ namespace TkfmPlayer
         public string ClickAdvToggleText => clickAdvText != null ? clickAdvText.text : "";
         public bool AutoPlayUi => autoPlayOn;                       // F5「CG自动播放」的 UI 态
         public string AutoPlayToggleText => autoPlayText != null ? autoPlayText.text : "";
+        // UI_Option 未选中/深字色 #4F4C72 (0.3098,0.2941,0.4431) —— FpsBox Btn_1/2 的
+        // UILabel.m_Color 真值（fps_toggle_probe.json），冒烟断言取同一处口径。
+        public static Color PillDeepColor => new Color(0.3098f, 0.2941f, 0.4431f, 1f);
 
         // ---- 数据小节验收接口（edit-mode 冒烟断言用）
         public bool DataImportRowBuilt => dataImportText != null;
@@ -324,6 +383,10 @@ namespace TkfmPlayer
                 case "cancel": return "ui_btn_cancel.png";
                 case "toggle": return "ui_btn_toggle.png";
                 case "toggleOn": return "ui_btn_toggle_on.png";
+                // 2026-11-15 新增：UI_Option 花纹胶囊（CgHomeUi F3 帧率 / F4 F5 开关用）。
+                // 文件由 work/tools/export_ui_skin.py 导出，与 ui_btn_toggle*（UI_Avg 真值）互不干扰。
+                case "pillOn": return "ui_btn_pill_on.png";     // UIbtn_089 蓝
+                case "pillOff": return "ui_btn_pill_off.png";   // UIbtn_089a 白
                 default: return null;
             }
         }
@@ -337,6 +400,9 @@ namespace TkfmPlayer
                 case "white": return new Vector4(10, 10, 10, 10);
                 case "apply": case "cancel": return new Vector4(230, 0, 180, 0);
                 case "toggle": case "toggleOn": return new Vector4(50, 86, 50, 18);   // 抄自 CgSettingsUi
+                // UI_Option 胶囊 m_Border=(136,0,136,0)：左右 136 固定菱形饰件区、上下 0（整高拉伸）。
+                // 出处 work/tmp/fps_toggle_probe/fps_toggle_probe.json 的 UIbtn_089/089a.border。
+                case "pillOn": case "pillOff": return new Vector4(136, 0, 136, 0);
                 default: return Vector4.zero;
             }
         }
@@ -587,8 +653,12 @@ namespace TkfmPlayer
             valueTexts.Add(val);
         }
 
-        // F3：帧率行 —— label 左（同音轨行）+ 右侧三段式按钮 30/60/120。
-        // 选中档用 skin blue 色填充 + 白字，未选中用 rowTint 浅底 + label 色字（同行风格）。
+        // F3：帧率行 —— label 左（同音轨行）+ 右侧三段「花纹胶囊」按钮 30/60/120。
+        // 2026-11-15 改成游戏原版 UI_Option/FpsBox 样式（uis.bundle 真值见文件头常量注释）：
+        //   选中 = UIbtn_089 蓝胶囊 + 白字；未选中 = UIbtn_089a 白胶囊 + #4F4C72 深字。
+        //   胶囊按 276:108 原比例显示（FpsPillW/FpsPillH），Image.Type.Sliced +
+        //   pixelsPerUnitMultiplier=108/显示高 让左右 136px 菱形饰件区随高度等比缩放。
+        //   3 枚胶囊居中排在 label 右侧，行背景/label/布局容器沿用旧版式（只改按钮本体）。
         void NewFpsRow(Transform parent)
         {
             var row = NewRowBackground("Fps", parent);
@@ -598,7 +668,8 @@ namespace TkfmPlayer
             Anchor((RectTransform)lab.transform, new Vector2(0, 0), new Vector2(0, 1),
                    new Vector2(0, 0.5f), new Vector2(190, 0), new Vector2(24, 0));
 
-            // 三段按钮容器：从 label 右缘（214）拉伸到行右缘 -24，高 56 垂直居中
+            // 三段按钮容器：从 label 右缘（214）拉伸到行右缘 -24，高沿用旧 56 垂直居中。
+            // 里面不再三等分铺满，而是放 3 枚等比小胶囊（固定宽 FpsPillW、间距 FpsPillGap）。
             var group = new GameObject("Choices", typeof(RectTransform));
             group.transform.SetParent(row.transform, false);
             var grt = (RectTransform)group.transform;
@@ -607,32 +678,38 @@ namespace TkfmPlayer
             grt.sizeDelta = new Vector2(-(190 + 24) - 24, 56);   // 左缩进 214、右缩进 24
             grt.anchoredPosition = new Vector2(((190 + 24) - 24) / 2f, 0);
 
+            // 3 枚胶囊整体居中：总宽 = 3*FpsPillW + 2*FpsPillGap，起点 = -总宽/2 + FpsPillW/2
+            float totalW = FpsChoices.Length * FpsPillW + (FpsChoices.Length - 1) * FpsPillGap;
             for (int i = 0; i < FpsChoices.Length; i++)
             {
                 var b = Panel("Fps" + FpsChoices[i], group.transform, Color.white);
                 var brt = (RectTransform)b.transform;
-                // 三等分 + 4px 缝隙（首尾贴边不留外缝）
-                brt.anchorMin = new Vector2(i / (float)FpsChoices.Length, 0f);
-                brt.anchorMax = new Vector2((i + 1) / (float)FpsChoices.Length, 1f);
-                brt.offsetMin = new Vector2(i == 0 ? 0f : 4f, 0f);
-                brt.offsetMax = new Vector2(i == FpsChoices.Length - 1 ? 0f : -4f, 0f);
+                float cx = -totalW / 2f + FpsPillW / 2f + i * (FpsPillW + FpsPillGap);
+                brt.anchorMin = brt.anchorMax = brt.pivot = new Vector2(0.5f, 0.5f);
+                brt.sizeDelta = new Vector2(FpsPillW, FpsPillH);   // 276:108 等比
+                brt.anchoredPosition = new Vector2(cx, 0);
                 var img = b.GetComponent<Image>();
+                img.sprite = Get("pillOff"); img.type = Image.Type.Sliced;
+                img.pixelsPerUnitMultiplier = PillMultiplier(FpsPillH);
                 var btn = b.AddComponent<Button>();
                 btn.targetGraphic = img;
-                var t = NewText("Text", b.transform, font, 28, Color.white, TextAnchor.MiddleCenter);
-                t.text = FpsChoices[i].ToString();
-                Stretch((RectTransform)t.transform);
+                // 文字版式：原版 108 基准下 80 高、y +5；按实际显示高 FpsPillH 换算。
+                var t = NewText("Text", b.transform, font, 24, PillDeepColor, TextAnchor.MiddleCenter);
+                t.text = FpsChoices[i].ToString();   // 沿用我们的 30/60/120（原版文案是 30/45/60 fps）
+                AnchorPillText((RectTransform)t.transform, FpsPillH);
                 int idx = i;
                 btn.onClick.AddListener(() => PressFpsButton(idx));
                 fpsButtons.Add(btn);
                 fpsImages.Add(img);
                 fpsTexts.Add(t);
             }
-            SetFpsSelected(fpsSelected);   // 构建期先按默认（60）上色
+            SetFpsSelected(fpsSelected);   // 构建期先按默认（60）换上蓝胶囊 + 白字
         }
 
-        // F4：「自动时点击推进」行 —— label 左 + 右侧 toggle 开关，
-        // 复用 CgSettingsUi 静音行的做法（ui_btn_toggle/ui_btn_toggle_on 换图 + ON/OFF 文字）。
+        // F4：「自动时点击推进」行 —— label 左 + 右侧「花纹胶囊」开关。
+        // 2026-11-15 改成 UI_Option 开关行样式：ON = UIbtn_089 蓝胶囊 + 白字，
+        // OFF = UIbtn_089a 白胶囊 + #4F4C72 深字（与 CgSettingsUi 的 UI_Avg 白色方块
+        // ui_btn_toggle/toggleOn 是两套真值，互不动）。胶囊按 276:108 等比 = PillShowW×PillShowH。
         void NewClickAdvRow(Transform parent)
         {
             var row = NewRowBackground("ClickAdv", parent);
@@ -644,21 +721,22 @@ namespace TkfmPlayer
 
             var mb = Panel("BtnClickAdv", row.transform, Color.white);
             clickAdvBg = mb.GetComponent<Image>();
-            clickAdvBg.sprite = Get("toggle"); clickAdvBg.type = Image.Type.Sliced;
+            clickAdvBg.sprite = Get("pillOff"); clickAdvBg.type = Image.Type.Sliced;
+            clickAdvBg.pixelsPerUnitMultiplier = PillMultiplier(PillShowH);
+            // 旧槽位 220×64 → 等比 276:108 的 PillShowW×PillShowH（≈163.6×64），右缘 -24 不变。
             Anchor((RectTransform)mb.transform, new Vector2(1, 0.5f), new Vector2(1, 0.5f),
-                   new Vector2(1, 0.5f), new Vector2(220, 64), new Vector2(-24, 0));
+                   new Vector2(1, 0.5f), new Vector2(PillShowW, PillShowH), new Vector2(-24, 0));
             var btn = mb.AddComponent<Button>();
             btn.targetGraphic = clickAdvBg;
             btn.onClick.AddListener(PressClickAdvToggle);
             clickAdvText = NewText("TextClickAdv", mb.transform, font, 26,
                                    C("btnText", new Color(0.188f, 0.188f, 0.188f)), TextAnchor.MiddleCenter);
             clickAdvText.text = "ON";
-            Stretch((RectTransform)clickAdvText.transform);
+            AnchorPillText((RectTransform)clickAdvText.transform, PillShowH);
         }
 
-        // F5：「CG自动播放」行 —— label 左 + 右侧 toggle 开关，做法与 F4 行完全同款
-        //（ui_btn_toggle/ui_btn_toggle_on 换图 + ON/OFF 文字）。开启后每次「选好剧本起播」
-        // 自动进入 auto 推进（一次性 pending，见 CgRunner.PendingAutoStart）。
+        // F5：「CG自动播放」行 —— label 左 + 右侧「花纹胶囊」开关，做法与 F4 行完全同款。
+        // 开启后每次「选好剧本起播」自动进入 auto 推进（一次性 pending，见 CgRunner.PendingAutoStart）。
         void NewAutoPlayRow(Transform parent)
         {
             var row = NewRowBackground("AutoPlay", parent);
@@ -670,16 +748,17 @@ namespace TkfmPlayer
 
             var mb = Panel("BtnAutoPlay", row.transform, Color.white);
             autoPlayBg = mb.GetComponent<Image>();
-            autoPlayBg.sprite = Get("toggle"); autoPlayBg.type = Image.Type.Sliced;
+            autoPlayBg.sprite = Get("pillOff"); autoPlayBg.type = Image.Type.Sliced;
+            autoPlayBg.pixelsPerUnitMultiplier = PillMultiplier(PillShowH);
             Anchor((RectTransform)mb.transform, new Vector2(1, 0.5f), new Vector2(1, 0.5f),
-                   new Vector2(1, 0.5f), new Vector2(220, 64), new Vector2(-24, 0));
+                   new Vector2(1, 0.5f), new Vector2(PillShowW, PillShowH), new Vector2(-24, 0));
             var btn = mb.AddComponent<Button>();
             btn.targetGraphic = autoPlayBg;
             btn.onClick.AddListener(PressAutoPlayToggle);
             autoPlayText = NewText("TextAutoPlay", mb.transform, font, 26,
                                    C("btnText", new Color(0.188f, 0.188f, 0.188f)), TextAnchor.MiddleCenter);
             autoPlayText.text = "OFF";
-            Stretch((RectTransform)autoPlayText.transform);
+            AnchorPillText((RectTransform)autoPlayText.transform, PillShowH);
         }
 
         // 数据小节：「游戏数据包」行 —— label 左（同音轨行）+ 右侧「导入/更新」丝带按钮
@@ -860,12 +939,15 @@ namespace TkfmPlayer
             for (int i = 0; i < fpsImages.Count; i++)
             {
                 bool on = i == idx;
-                // 选中档：skin blue 填充 + 白字；未选中：rowTint 浅底 + label 色字
+                // 选中 = UIbtn_089 蓝胶囊 + 白字；未选中 = UIbtn_089a 白胶囊 + #4F4C72 深字。
+                // 真值（UI_Option/FpsBox typetree，fps_toggle_probe.json）：Btn_0 选中键
+                // UILabel 白(1,1,1)、Btn_1/2 未选 #4F4C72；silver/蓝胶囊换图见
+                // 「静音模式 ON 序列化为 UIbtn_089」。颜色全在 sprite 里，Image.color 恒白
+                //（StylePill 保证），不再用 tint 把白图染蓝/改浅底。
                 if (fpsImages[i] != null)
-                    fpsImages[i].color = on ? C("blue", new Color(0.180f, 0.729f, 0.973f))
-                                            : C("rowTint", new Color(0.302f, 0.278f, 0.522f, 0.071f));
+                    StylePill(fpsImages[i], on, FpsPillH);
                 if (i < fpsTexts.Count && fpsTexts[i] != null)
-                    fpsTexts[i].color = on ? Color.white : C("label", new Color(0.310f, 0.298f, 0.447f));
+                    fpsTexts[i].color = on ? Color.white : PillDeepColor;
             }
         }
 
@@ -882,11 +964,13 @@ namespace TkfmPlayer
         void SetClickAdvUi(bool on)
         {
             clickAdvOn = on;
-            if (clickAdvBg != null) clickAdvBg.sprite = Get(on ? "toggleOn" : "toggle");
+            // ON = 蓝胶囊 pillOn(UIbtn_089) + 白字；OFF = 白胶囊 pillOff(UIbtn_089a) + 深字
+            //（别接反；颜色全在 sprite，文字色规则与 F3 一致：ON 白 / OFF #4F4C72）。
+            if (clickAdvBg != null) StylePill(clickAdvBg, on, PillShowH);
             if (clickAdvText != null)
             {
                 clickAdvText.text = on ? "ON" : "OFF";
-                clickAdvText.color = on ? Color.white : C("btnText", new Color(0.188f, 0.188f, 0.188f));
+                clickAdvText.color = on ? Color.white : PillDeepColor;
             }
         }
 
@@ -903,11 +987,11 @@ namespace TkfmPlayer
         void SetAutoPlayUi(bool on)
         {
             autoPlayOn = on;
-            if (autoPlayBg != null) autoPlayBg.sprite = Get(on ? "toggleOn" : "toggle");
+            if (autoPlayBg != null) StylePill(autoPlayBg, on, PillShowH);
             if (autoPlayText != null)
             {
                 autoPlayText.text = on ? "ON" : "OFF";
-                autoPlayText.color = on ? Color.white : C("btnText", new Color(0.188f, 0.188f, 0.188f));
+                autoPlayText.color = on ? Color.white : PillDeepColor;
             }
         }
 
@@ -969,6 +1053,117 @@ namespace TkfmPlayer
                 SliceTo(settingsPanelGo.GetComponent<Image>(), PanelDesignW, PanelDesignH);
             }
             SliceTo(panelGo.GetComponent<Image>(), PanelDesignW, PanelDesignH);
+            ApplyPillSlicing();   // 胶囊按钮的 9-slice 乘数随控件尺寸重算（窗口拉伸/画布重建后）
+        }
+
+        // 胶囊按钮的 pixelsPerUnitMultiplier 只跟显示高有关（StylePill/PillMultiplier 口径），
+        // 布局重建后 rect.height 可能变（如画布尺寸变化），这里按实际高度刷新一遍。
+        void ApplyPillSlicing()
+        {
+            Canvas.ForceUpdateCanvases();
+            for (int i = 0; i < fpsImages.Count; i++)
+                if (fpsImages[i] != null) fpsImages[i].pixelsPerUnitMultiplier = PillMultiplier(fpsImages[i].rectTransform.rect.height);
+            if (clickAdvBg != null) clickAdvBg.pixelsPerUnitMultiplier = PillMultiplier(clickAdvBg.rectTransform.rect.height);
+            if (autoPlayBg != null) autoPlayBg.pixelsPerUnitMultiplier = PillMultiplier(autoPlayBg.rectTransform.rect.height);
+        }
+
+        /// <summary>
+        /// 把首页画布（当前应处于「设置子页打开」态）渲染成一张 PNG 供人眼比对胶囊样式。
+        /// 与 CgSettingsUi.CapturePng 同款：临时切 WorldSpace + 1:1 正交相机把版式钉在 w×h，
+        /// 抓完还原 Overlay + Scaler。edit-mode 无 PlayerLoop，全程同步。
+        /// 冒烟对这张 PNG 只做像素统计（不查看内容）。
+        /// </summary>
+        public bool CapturePng(string path, int w, int h,
+                               out Color32[] pixels, out Dictionary<string, Rect> pillRects)
+        {
+            pixels = null;
+            pillRects = new Dictionary<string, Rect>();
+            if (canvasGo == null || !Visible) return false;
+            var canvas = canvasGo.GetComponent<Canvas>();
+            var scaler = canvasGo.GetComponent<CanvasScaler>();
+            var crt = (RectTransform)canvasGo.transform;
+
+            var camGo = new GameObject("CgHomeCaptureCam");
+            var cam = camGo.AddComponent<Camera>();
+            cam.clearFlags = CameraClearFlags.SolidColor;
+            cam.backgroundColor = new Color(0.10f, 0.08f, 0.13f, 1f);
+            cam.orthographic = true;
+            cam.orthographicSize = h / 2f;           // 1 canvas unit = 1 px
+            cam.transform.position = new Vector3(0, 0, -100f);
+            cam.nearClipPlane = 0.1f; cam.farClipPlane = 1000f;
+
+            var prevMode = canvas.renderMode;
+            var prevCam = canvas.worldCamera;
+            var prevSize = crt.sizeDelta;
+            var prevPos = crt.localPosition;
+            bool prevScaler = scaler != null && scaler.enabled;
+
+            if (scaler != null) scaler.enabled = false;
+            canvas.renderMode = RenderMode.WorldSpace;
+            crt.SetParent(null, false);
+            crt.sizeDelta = new Vector2(w, h);
+            crt.localPosition = Vector3.zero;
+            Canvas.ForceUpdateCanvases();
+            ApplySlicing();          // 钉尺寸后重算全部 9-slice（面板 + 胶囊）
+
+            // 画布被钉成 W×H 的 WorldSpace 这一刻取按钮矩形（供冒烟按中心区采样像素）。
+            // 必须在还原 Overlay 之前取，否则量到的是 batchmode 屏幕尺寸下的另一套版式。
+            pillRects = CapturePillRects(w, h);
+
+            var rt = new RenderTexture(w, h, 24, RenderTextureFormat.ARGB32);
+            cam.targetTexture = rt;
+            cam.Render();
+            var prevActive = RenderTexture.active;
+            RenderTexture.active = rt;
+            var tex = new Texture2D(w, h, TextureFormat.RGBA32, false);
+            tex.ReadPixels(new Rect(0, 0, w, h), 0, 0);
+            tex.Apply();
+            RenderTexture.active = prevActive;
+            pixels = tex.GetPixels32();
+
+            bool ok = true;
+            try
+            {
+                var dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllBytes(path, tex.EncodeToPNG());
+            }
+            catch (Exception e) { Debug.LogWarning("[TKFM] [home] 截图失败: " + e.Message); ok = false; }
+
+            cam.targetTexture = null;
+            DestroyNow(tex); DestroyNow(rt); DestroyNow(camGo);
+            crt.SetParent(transform, false);
+            crt.sizeDelta = prevSize;
+            crt.localPosition = prevPos;
+            canvas.renderMode = prevMode;
+            canvas.worldCamera = prevCam;
+            if (scaler != null) scaler.enabled = prevScaler;
+            Canvas.ForceUpdateCanvases();
+            ApplySlicing();
+            return ok;
+        }
+
+        // 画布处于「钉死 w×h 的 WorldSpace」时，把 5 枚胶囊按钮的矩形量成
+        // 「画布左上角为原点、y 向下」的像素 Rect（与 GetPixels32 的行序一致）。
+        Dictionary<string, Rect> CapturePillRects(int w, int h)
+        {
+            var d = new Dictionary<string, Rect>();
+            void Add(string key, Image img)
+            {
+                if (img == null) return;
+                var rt = img.rectTransform;
+                var corners = new Vector3[4];
+                rt.GetWorldCorners(corners);
+                // 画布 pivot=0.5,0.5、localScale=1、position=0 → 世界坐标原点在画布中心，
+                // corners[0]=左下、corners[2]=右上。换算到左上角原点（y 向下）。
+                float x0 = corners[0].x + w / 2f;
+                float y0 = h / 2f - corners[2].y;   // corners[2].y = 上边缘（最大 y）
+                d[key] = new Rect(x0, y0, rt.rect.width, rt.rect.height);
+            }
+            for (int i = 0; i < fpsImages.Count; i++) Add("fps" + i, fpsImages[i]);
+            Add("clickAdv", clickAdvBg);
+            Add("autoPlay", autoPlayBg);
+            return d;
         }
 
         static void SliceTo(Image img, float designW, float designH)
@@ -980,7 +1175,93 @@ namespace TkfmPlayer
             img.pixelsPerUnitMultiplier = Mathf.Max(0.01f, 100f * k);
         }
 
+        // ---- 胶囊按钮专用 9-slice（UI_Option / UIbtn_089 口径）----
+        // 上屏边框 = sprite.border / pixelsPerUnitMultiplier（sprite PPU=100、canvas
+        // referencePixelsPerUnit=100）。让左右 136 饰件区随显示高 showH 等比缩放：
+        //   border_UIpx = 136 * showH/108  →  pixelsPerUnitMultiplier = 108/showH。
+        // 与 SliceTo 同一套「设计尺寸 / 显示尺寸」推导，但这里只按高度一个维度（胶囊是
+        // 左右饰件固定、中段横向拉伸，宽度由布局给，不需要 min(宽比,高比)）。
+        static float PillMultiplier(float showH)
+        {
+            // 108 = PillDesignH；showH<=1 时钳到 0.01 防除零（ApplySlicing 早退已挡掉 0 高控件）
+            return Mathf.Max(0.01f, PillDesignH / Mathf.Max(1f, showH));
+        }
+
+        // 给一枚胶囊 Image 上 sprite、切 Sliced、设 pixelsPerUnitMultiplier。
+        // 实例方法（Get() 走本实例的 spriteCache）：冒烟会同时建 4 个 CgHomeUi，
+        // 不能用静态委托桥接把各实例的贴图缓存串到一起（否则先销毁的实例会带走别人的 sprite）。
+        // on=true → pillOn(蓝/UIbtn_089)，false → pillOff(白/UIbtn_089a)。
+        void StylePill(Image img, bool on, float showH)
+        {
+            if (img == null) return;
+            img.sprite = Get(on ? "pillOn" : "pillOff");
+            img.type = Image.Type.Sliced;
+            img.color = Color.white;                 // 不再用纯色填充改蓝/浅底，颜色全在 sprite 里
+            img.pixelsPerUnitMultiplier = PillMultiplier(showH);
+        }
+
+        // Text 版式：原版 108 高基准下 Text 高 80、y 偏移 +5；换算到实际显示高 showH，
+        // 用锚点比例定位（高 = 80/108*showH，y = 5/108*showH），与按钮宽解耦。
+        static void AnchorPillText(RectTransform rt, float showH)
+        {
+            rt.anchorMin = new Vector2(0, 0.5f); rt.anchorMax = new Vector2(1, 0.5f);
+            rt.pivot = new Vector2(0.5f, 0.5f);
+            rt.sizeDelta = new Vector2(0, PillTextHFrac * showH);
+            rt.anchoredPosition = new Vector2(0, PillTextYFrac * showH);
+        }
+
         // ================================================================ 验收接口
+        /// <summary>
+        /// 胶囊按钮的验收探针（2026-11-15 UI_Option 样式补全冒烟用）。
+        /// 字段全部取自真实控件，不做目测：sprite 名 / 类型 / color / 边框 / 实际矩形 / 文字色。
+        /// 出处：UI_Option typetree（work/tmp/fps_toggle_probe/fps_toggle_probe.json）。
+        /// </summary>
+        public class PillProbe
+        {
+            public string SpriteName;       // "pillOn" / "pillOff"（Get 给 sprite 起的名）
+            public Image.Type ImgType;
+            public bool IsWhiteTint;        // Image.color == Color.white（颜色在 sprite 里，不靠 tint）
+            public Vector4 Border;          // sprite.border（应 = (136,0,136,0)）
+            public float Multiplier;        // pixelsPerUnitMultiplier（应 = 108/显示高）
+            public float Width, Height;     // RectTransform.rect 实际宽高
+            public Color TextColor;
+            public string Text;
+            public float TextH, TextY;      // Text 的高与 y 偏移（108 基准换算后的实际值）
+            public float BorderUiPx => Border.x / Multiplier + Border.z / Multiplier;  // 左右换算后的 UI px 合计
+        }
+
+        static PillProbe Probe(Image img, Text txt)
+        {
+            var p = new PillProbe();
+            if (img != null)
+            {
+                p.SpriteName = img.sprite != null ? img.sprite.name : "";
+                p.ImgType = img.type;
+                p.IsWhiteTint = img.color == Color.white;
+                p.Border = img.sprite != null ? img.sprite.border : Vector4.zero;
+                p.Multiplier = img.pixelsPerUnitMultiplier;
+                var r = img.rectTransform.rect;
+                p.Width = r.width; p.Height = r.height;
+            }
+            if (txt != null)
+            {
+                p.TextColor = txt.color;
+                p.Text = txt.text;
+                var tr = txt.rectTransform;
+                p.TextH = tr.rect.height;
+                p.TextY = tr.anchoredPosition.y;
+            }
+            return p;
+        }
+
+        /// <summary>F3 三段按钮各自的胶囊探针（按 30/60/120 顺序）。</summary>
+        public PillProbe FpsPill(int i) =>
+            i >= 0 && i < fpsImages.Count ? Probe(fpsImages[i], i < fpsTexts.Count ? fpsTexts[i] : null) : null;
+        /// <summary>F4「自动时点击推进」开关胶囊探针。</summary>
+        public PillProbe ClickAdvPill() => Probe(clickAdvBg, clickAdvText);
+        /// <summary>F5「CG自动播放」开关胶囊探针。</summary>
+        public PillProbe AutoPlayPill() => Probe(autoPlayBg, autoPlayText);
+
         // 验收用：9-slice 实际用的 pixelsPerUnitMultiplier（应随控件尺寸等比变化）
         public Dictionary<string, float> SliceMultipliers()
         {

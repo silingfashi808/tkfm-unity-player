@@ -44,7 +44,17 @@ public static class CgGallerySmoke
 
             Check("total-chars", gallery.TotalCharacters == 212, gallery.TotalCharacters);   // 2026-11-07 剔除 3 个特殊剧情 NPC（29151/42001/47375）
             Check("total-slots", gallery.TotalSlots == 621, gallery.TotalSlots);             // 槽位真值 = Femdom_C 调教房间表：642 房 - 16 空（doneAvgID=0）- 2 非图鉴角色
+            /* 【2026-11-15 二修】长加载窗口改分帧后的 edit-mode 回归：冒烟没有 PlayerLoop，
+             * Open() 必须走「同步泵同一迭代器」直通路 —— 不起 StartCoroutine、迭代器跑完、
+             * 状态同帧可断言；同时验证迭代器本身确实带 ≥1 个分帧点（运行时才生效）。 */
+            gallery.ForceAsyncOpen = true;          // 模拟「运行时判定该分帧」，但仍在 edit-mode
             gallery.Open();
+            Check("open-editmode-sync-path",
+                  gallery.LastOpenWasAsync && !gallery.LastOpenUsedCoroutine && gallery.LastOpenDone,
+                  $"async={gallery.LastOpenWasAsync} coroutine={gallery.LastOpenUsedCoroutine} done={gallery.LastOpenDone}");
+            Check("open-has-frame-yields", gallery.LastOpenFrameYields >= 2,
+                  gallery.LastOpenFrameYields + "（OpenPreFrames + OpenSettleFrames）");
+            gallery.ForceAsyncOpen = false;
             Check("visible", gallery.Visible);
             // 背景 = 魔王寝室 bg0009（op9 同源，1024×2048；gallery/bg/bg0009.png → avgbg 兜底）
             Check("gallery-bg", gallery.BackgroundTexture != null

@@ -154,6 +154,115 @@ public static class CgLoadingSmoke
                 Check("hidden-after-hide", !ui.Visible);
             }
 
+            // ---- 2b) 通用加载窗口 scope（2026-11-15）：延迟阈值 0.3s + 引用计数嵌套
+            // edit-mode 无 PlayerLoop，全部用 TickScopeForTest(dt) 显式推进计时（不依赖协程）。
+            {
+                // 阈值常量来自用户需求
+                Check("scope-default-delay-0.3",
+                      Mathf.Abs(CgLoadingUi.DefaultDelaySeconds - 0.3f) < 1e-5f,
+                      CgLoadingUi.DefaultDelaySeconds);
+                Check("scope-clean-initial",
+                      ui.ScopeDepth == 0 && ui.ScopeBeginCount == 0 && ui.ScopeEndCount == 0
+                      && !ui.ScopeVisible,
+                      $"depth={ui.ScopeDepth} begin={ui.ScopeBeginCount} end={ui.ScopeEndCount}");
+
+                // 短加载：BeginScope 后 0.1s 内 EndScope → 全程不显示、无残留
+                int b0 = ui.ScopeBeginCount, e0 = ui.ScopeEndCount;
+                var sShort = ui.BeginScope();
+                Check("scope-short-token-valid", sShort.IsValid);
+                Check("scope-short-begins-hidden", !ui.Visible && !ui.ScopeVisible,
+                      $"visible={ui.Visible} scopeVisible={ui.ScopeVisible}");
+                ui.TickScopeForTest(0.1f);
+                Check("scope-short-still-hidden", !ui.Visible, ui.Visible);
+                sShort.End();
+                Check("scope-short-no-residue",
+                      !ui.Visible && ui.ScopeDepth == 0
+                      && ui.ScopeBeginCount == b0 + 1 && ui.ScopeEndCount == e0 + 1,
+                      $"depth={ui.ScopeDepth} begin={ui.ScopeBeginCount} end={ui.ScopeEndCount}");
+
+                // 延迟阈值：0.29s 仍隐藏，0.02s 后（累计 0.31s）显示；相位从 0 起
+                var sLong = ui.BeginScope();
+                Check("scope-long-visible-false-after-begin", !ui.Visible);
+                Check("scope-phase-reset-0", Mathf.Abs(ui.CurrentSpinAngle) < 0.01f, ui.CurrentSpinAngle);
+                ui.TickScopeForTest(0.29f);
+                Check("scope-hidden-before-threshold", !ui.Visible && ui.ScopeElapsed < CgLoadingUi.DefaultDelaySeconds,
+                      ui.ScopeElapsed);
+                ui.TickScopeForTest(0.02f);
+                Check("scope-shows-after-threshold",
+                      ui.Visible && ui.ScopeVisible && Mathf.Abs(ui.CurrentSpinAngle) < 0.01f,
+                      $"visible={ui.Visible} scopeVisible={ui.ScopeVisible} angle={ui.CurrentSpinAngle}");
+                // 长加载显示后 EndScope → Hide、depth 归零
+                sLong.End();
+                Check("scope-long-end-hides",
+                      !ui.Visible && !ui.ScopeVisible && ui.ScopeDepth == 0,
+                      $"visible={ui.Visible} depth={ui.ScopeDepth}");
+                Check("scope-elapsed-reset", Mathf.Abs(ui.ScopeElapsed) < 1e-5f, ui.ScopeElapsed);
+
+                // 再次 BeginScope 相位重置为 0（短加载收尾后残留相位必须清零）
+                ui.TickForTest(0.4f);                 // 先把角度拨到 90° 制造残相位
+                Check("scope-residual-angle-nonzero", ui.CurrentSpinAngle > 1f, ui.CurrentSpinAngle);
+                var sAgain = ui.BeginScope();
+                Check("scope-rebegin-phase-reset-0", Mathf.Abs(ui.CurrentSpinAngle) < 0.01f, ui.CurrentSpinAngle);
+                sAgain.End();
+
+                // 嵌套 scope：内层 End 不关外层，外层 End 才 Hide；引用计数归零
+                ui.TickScopeForTest(1.0f);            // 无在途 scope：喂再大 dt 也不启动计时、不显示
+                Check("scope-idle-no-show", !ui.Visible && ui.ScopeDepth == 0,
+                      $"visible={ui.Visible} depth={ui.ScopeDepth}");
+                var sOuter = ui.BeginScope();
+                var sInner = ui.BeginScope();
+                Check("scope-nested-depth-2", ui.ScopeDepth == 2, ui.ScopeDepth);
+                ui.TickScopeForTest(0.31f);           // 跨阈值显示
+                Check("scope-nested-shown", ui.Visible && ui.ScopeVisible, ui.Visible);
+                sInner.End();
+                Check("scope-nested-inner-end-still-shown",
+                      ui.Visible && ui.ScopeDepth == 1 && ui.ScopeVisible,
+                      $"visible={ui.Visible} depth={ui.ScopeDepth}");
+                sOuter.End();
+                Check("scope-nested-outer-end-hides",
+                      !ui.Visible && ui.ScopeDepth == 0 && !ui.ScopeVisible,
+                      $"visible={ui.Visible} depth={ui.ScopeDepth}");
+
+                // 与旧 Show/Hide 兼容：手动 Show 立即可见、ShownFor 语义不变；
+                // scope 期间 TickForTest 旋转照走（scope 不破坏 loading 动画）
+                ui.Show();
+                Check("scope-compat-manual-show-visible", ui.Visible);
+                float shownFor = ui.ShownFor;         // edit-mode unscaledTime 不推进，仅断言非负
+                Check("scope-compat-shownfor-nonneg", shownFor >= 0f, shownFor);
+                var sSpin = ui.BeginScope();          // loading 已显示 → scope 不抢 Show/不重置相位
+                float before = ui.CurrentSpinAngle;
+                ui.TickForTest(0.4f);
+                Check("scope-spin-still-advances", Mathf.Abs(ui.CurrentSpinAngle - before) > 1f,
+                      $"{before:F1} -> {ui.CurrentSpinAngle:F1}");
+                ui.TickScopeForTest(0.5f);           // 到点但 Visible 已真 → 不抢（仍只 1 层、不接管 Hide）
+                Check("scope-does-not-steal-visible-show", ui.Visible && ui.ScopeDepth == 1);
+                sSpin.End();
+                Check("scope-does-not-hide-foreign-show", ui.Visible, ui.Visible);
+                ui.Hide();
+                Check("scope-compat-hidden-after-hide", !ui.Visible);
+            }
+
+            /* ---- 2c) 分帧加载的阈值推进（2026-11-15 二修）：模拟 CgGallery.Open /
+             * CgCharaViewerUi.ShowChar 分帧协程的真实时序 —— 同步阻塞帧（Load）本身没有
+             * 第二次 Update，墙钟耗时体现在「下一帧」的 unscaledDeltaTime 上。
+             * 这里用显式 TickScopeForTest 喂同样的大 delta，验证 TickScope 能一次跨 0.3s
+             * 触发 Show（这正是修复后长加载期间 loading 能显示的机制）。 */
+            {
+                Check("frame-precondition-hidden", !ui.Visible && ui.ScopeDepth == 0);
+                var sFrame = ui.BeginScope();
+                ui.TickScopeForTest(0.05f);           // 帧① 正常帧：未跨阈值
+                Check("frame-short-not-shown", !ui.Visible && ui.ScopeElapsed < CgLoadingUi.DefaultDelaySeconds,
+                      ui.ScopeElapsed);
+                ui.TickScopeForTest(0.5f);            // 帧② = 阻塞帧之后的下一帧（大 wall-clock delta）
+                Check("frame-long-delta-shows", ui.Visible && ui.ScopeVisible,
+                      $"visible={ui.Visible} elapsed={ui.ScopeElapsed:F2}");
+                ui.TickScopeForTest(0.05f);           // 沉降帧：已显示、不重复 Show
+                Check("frame-settle-still-shown", ui.Visible && ui.ScopeVisible);
+                sFrame.End();                         // 收尾 Hide
+                Check("frame-end-hides-clean", !ui.Visible && ui.ScopeDepth == 0,
+                      $"visible={ui.Visible} depth={ui.ScopeDepth}");
+            }
+
             // ---- 3) 剧本 op16 页集合：预载必须覆盖剧本里所有 CG 页，而不是只有第一张
             var cmds = data.LoadScript("10091");
             var pages = CgRunner.AllCgPages(cmds);

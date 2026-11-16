@@ -6,6 +6,9 @@
 //       下拉隐藏（UI_Avg 真值：-200 阈值 / 0.2s 线性位移 / auto+快进不强制显示 /
 //       点击恢复不推进 / 剧本边界重置）、SKIP 弹窗 = CanvasSkipMsg 复刻（2026-11-14：
 //       入场动画 Recorded (4)/(3) 真值曲线 + 几何/素材/文字真值，12 项），共 79 项。
+//       【2026-11-15 任务3】追加 5 项抽离回归：CanvasSkipMsg 已抽成独立可复用组件
+//       CgConfirmPopup（供首页退出弹窗共用），验证 CgDialogUi 仍持有实例 + 全部 SkipXxx
+//       转发接口不回归（类存在/参数化文案/节点层级/排序层级/确认取消回调各触发一次）。
 //       （注：上一版头注释写"57 项"是陈旧口径，实际当时已有 67 条 Check。）
 // 退出码 0 = 全过；产物 out/dialog_smoke/dialog_box.png、log_panel.png。
 using System;
@@ -405,6 +408,50 @@ public static class CgDialogSmoke
             Check("end-success-notify-once", naturalConsumed
                   && (naturalKind == "natural" || naturalKind == "fade-do-stop"),
                   $"consumed={naturalConsumed} kind={naturalKind}");
+
+            /* ======================================================== 任务3 抽离回归（追加，不改动上面 79 项）
+             * SKIP 确认弹窗已抽成独立可复用组件 CgConfirmPopup，CgDialogUi 持有实例并保留全部
+             * SkipXxx 转发接口。这里复用已在手、剧本已跑到 natural 的同一个 dlg 做静态断言
+             * （不新建 runner/剧本，避免同一舞台重复建 UI 扰动前面的状态）：类存在、被持有、
+             * 参数化文案生效、节点层级仍能被 Find 找到、排序层级不变；再单建一个探针弹窗验证
+             * 确认/取消回调各触发一次。 */
+            Check("extract-popup-held", dlg != null && dlg.SkipPopup != null
+                  && dlg.SkipPopup.GetType().Name == "CgConfirmPopup",
+                  dlg != null && dlg.SkipPopup != null ? dlg.SkipPopup.GetType().Name : "null");
+            Check("extract-body-param", dlg != null && dlg.SkipBodyText != null
+                  && dlg.SkipBodyText.text == CgConfirmPopup.DefaultSkipBody
+                  && dlg.SkipBodyText.text == "要跳过本段剧情吗？",
+                  dlg != null && dlg.SkipBodyText != null ? dlg.SkipBodyText.text : "null");
+            // 层级 CanvasSkipMsg(root) / SkipDesign / {Mask, Background} / Background 下 TitleText/Text/BtnClose/BtnOk
+            var dlgRoot = dlg != null && dlg.SkipPopup != null ? dlg.SkipPopup.RootRect : null;
+            Check("extract-node-tree", dlg != null && dlg.SkipPanelRect != null
+                  && dlg.SkipPanelRect.Find("BtnClose") != null
+                  && dlg.SkipPanelRect.Find("BtnOk") != null
+                  && dlg.SkipPanelRect.Find("TitleText") != null
+                  && dlg.SkipPanelRect.Find("Text") != null
+                  && dlgRoot != null
+                  && dlgRoot.Find("SkipDesign") != null
+                  && dlgRoot.Find("SkipDesign/Mask") != null
+                  && dlgRoot.Find("SkipDesign/Background") != null,
+                  dlg != null && dlg.SkipPanelRect != null ? "CanvasSkipMsg/Mask/Background 层级完整" : "null");
+            Check("extract-sorting-order", dlg != null && dlg.SkipPopup != null
+                  && dlg.SkipPopup.SortingOrder == CgConfirmPopup.SkipSortingOrder,
+                  dlg != null && dlg.SkipPopup != null ? dlg.SkipPopup.SortingOrder : -1);
+
+            // 回调触发：新建 CgConfirmPopup 实例（素材传 null，只验参数化文案与回调，不看图）。
+            var popupHost = new GameObject("CgDialogSmokePopupHost");
+            int confirmHits2 = 0, cancelHits2 = 0;
+            var probe = CgConfirmPopup.Create(popupHost.transform, uiFont, null, null, null, null,
+                "抽离探针", "取消", "确定",
+                () => confirmHits2++, () => cancelHits2++, CgConfirmPopup.SkipSortingOrder);
+            probe.Show();
+            probe.Confirm();
+            probe.Cancel();
+            probe.Confirm();
+            Check("extract-callbacks", confirmHits2 == 2 && cancelHits2 == 1
+                  && probe.Visible && probe.BodyString == "抽离探针",
+                  $"confirm={confirmHits2} cancel={cancelHits2} body={probe.BodyString}");
+            UnityEngine.Object.DestroyImmediate(popupHost);
 
             // 恢复画布
             canvas.renderMode = prevMode;

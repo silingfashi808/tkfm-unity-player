@@ -16,8 +16,11 @@
 // 自动播放与快进走 DoAvgEvt，不经过 NextStepClick，因此不会强制重新显示。
 //
 // SKIP 确认弹窗（2026-11-14）：原版 UI_Avg/CanvasSkipMsg 复刻（白/淡蓝、简洁清爽、带入场动画）。
-// 真值出处见 BuildSkipConfirm 注释（dump 脚本 work/tools/dump_ui_skipmsg.py →
+// 【2026-11-15 任务3 抽离】几何/颜色/曲线/动画/按钮全部迁到独立可复用组件 CgConfirmPopup.cs，
+// 本类只持有实例（skipPopup）+ 保留全部 SkipXxx 转发接口（57 项冒烟硬基线一字不差）。
+// 真值/dump 出处随之迁到新类文件头（work/tools/dump_ui_skipmsg.py →
 // work/out/UI_SkipMsg_typetree.json；反汇编 disasm_talk_hide/dis_UI_Avg__{SkipAvgClick,DoSkipClick}.asm）。
+// 抽离动因：Runner.Dialog 懒建（首页阶段为 null），首页「是否退出播放器」弹窗必须复用同一类。
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -43,22 +46,9 @@ namespace TkfmPlayer
         const float LogLeft = 89f, LogRight = 103f, LogTop = 200f, LogBottom = 140f;
         const float LogEntryGap = 64f, LogVoiceW = 96f;
 
-        /* ---- CanvasSkipMsg（SKIP 确认弹窗）几何真值（设计单位，1242 基准宽）----
-         * 出处：work/tools/dump_ui_skipmsg.py → work/out/UI_SkipMsg_typetree.json
-         *（uis.bundle / UI_Avg.prefab / CanvasSkipMsg 子树全量 typetree，节点树见
-         * work/out/ui_avg_dump.txt 21~32 行）。调用链反汇编 work/out/disasm_talk_hide/：
-         *   SkipAvgClick @0x2171484：mIsLock(@0xC9)=true + SetGobjActive(mSkipMsgObj@0x148, true)
-         *     —— 只激活子画布，入场动画由其自带 PlayableDirector 播放；
-         *   DoSkipClick @0x217165C：SetGobjActive(mSkipMsgObj,false) → 尾调 FadeDoStop @0x216CE94；
-         *   CloseSkipMsgClick @0x2171638：只隐藏弹窗。关闭 = SetGobjActive(false) 瞬时，无出场动画。 */
-        const float SkipMaskW = 1844f, SkipMaskH = 2956f;   // Mask sizeDelta（中心锚点，全屏暗幕）
-        const float SkipPanelH = 800f;                      // Background sizeDelta.y（横向拉伸到满宽）
-        const float SkipTitleW = 600f, SkipTitleH = 110f, SkipTitleY = -86f, SkipTitleSize = 60f;
-        const float SkipBodyW = 1242f, SkipBodyH = 200f, SkipBodyY = 30f, SkipBodySize = 48f;
-        const float SkipBtnW = 416f, SkipBtnH = 108f, SkipBtnX = 275f, SkipBtnY = 126f;
-        const float SkipBtnTextSize = 48f;
-        const float SkipBtnTextDY = -14f, SkipBtnTextY = 7f; // 按钮文字 stretch：sizeDelta.y=-14、pos.y=7
-        const int SkipSortingOrder = 20;                     // CanvasSkipMsg Canvas m_SortingOrder（overrideSorting）
+        /* ---- CanvasSkipMsg（SKIP 确认弹窗）几何/颜色/曲线/文案真值已全部迁到 CgConfirmPopup.cs
+         * ---- （任务3 抽离，2026-11-15；dump 与反汇编出处见新类文件头）。本类不再持有这些常量，
+         * BuildSkipConfirm 只负责把 LoadSkin 加载的原版素材 + Skip 文案传给 CgConfirmPopup.Create()。*/
 
         /* UI_Avg 常量与 rodata 真值（反汇编）：
          * AVG_TALK_CLOSE_VALUE  = -200  : OnGestureDragging @0x2172CA4 的 f32 -200，
@@ -80,63 +70,16 @@ namespace TkfmPlayer
         static readonly Color AutoOnColor = Color.white;
         public static readonly Color AutoOffColor = new Color(1f, 1f, 1f, 0.5f);
 
-        /* CanvasSkipMsg 的 UISprite/Text 序列化色（dump 原值，线性 0..1）：
-         * Mask UISprite m_Color=(0,0,0,0.5019608)（UIbak_001 白图 × 黑，Sliced）；
-         * TitleText #4D4785 / 正文 #4F4C72（与 skin.json colors.title/label 同源）；
-         * 按钮文字 #303030（skin.json colors.btnText）。 */
-        static readonly Color SkipMaskColor = new Color(0f, 0f, 0f, 0.5019608f);
-        static readonly Color SkipTitleColor = new Color(0.3019608f, 0.2784314f, 0.5215687f, 1f);   // #4D4785
-        static readonly Color SkipBodyColor = new Color(0.3098039f, 0.2980392f, 0.4470588f, 1f);    // #4F4C72
-        static readonly Color SkipBtnTextColor = new Color(0.1882353f, 0.1882353f, 0.1882353f, 1f); // #303030
-
-        /* 文案：prefab m_Text 原文（dump）—— TitleText '確認@11001@'、正文 Text '@30181@'、
-         * BtnClose '取消@11311\r@'、BtnOk '確定@11310@'。@n@ 是游戏 UI 字符串表键（stringdata 包），
-         * text/*.json 是剧本台词表（无 30181）。
-         * 标题：'確認@11001@' 是开发期残留文本 + 表键 —— 实际游戏运行时标题不显示
-         * （编辑器 Simulator 实测我们照翻"确认"后弹窗多出一行大字，与游戏不符），
-         * 节点保留、文本置空。其余 literal 部分（取消/確定）按语义翻成简体中文，
-         * 正文表键不可得按语义补。 */
-        const string SkipTitleStr = "";
-        const string SkipBodyStr = "要跳过本段剧情吗？";
-        const string SkipCloseStr = "取消";
-        const string SkipOkStr = "确定";
-
-        /* ---- 入场动画（PlayableDirector UI_Avg/CanvasSkipMsg/Timeline/In → TimelineAsset UI_AVG_In）----
-         * 场景绑定（uis.bundle m_SceneBindings，已按 GO 链核对）：
-         *   AnimationTrack "Mask"       → CanvasSkipMsg/Mask（clip "Recorded (4)", pid 2357650571853650383）
-         *   AnimationTrack "Backgrount" → CanvasSkipMsg/Background（clip "Recorded (3)", pid -2449757218545749637）
-         *   "Event"（EventClip 0.5s，事件载体）、"Dark"（仅顶层 UI_Avg/Timeline/In/Dark 绑定）、
-         *   "DarkAct"（activation 0..0.25s）对本弹窗无视觉，忽略。
-         * 流式关键帧 = (index, coeff[4])，是三次多项式系数 p(t)=c0·t³+c1·t²+c2·t+c3（AssetStudio
-         * StreamedCurveKey 口径：coeff[2]=outSlope、coeff[3]=value；下一键 inSlope 由 p'(Δt) 重建，
-         * 并不独立存储）——work/out/UI_Avg_transitions.json 把 coeff[0]/coeff[1] 误标成 in/out slope，
-         * 且其 CanvasSkipMsg 条目只含共享 timeline 的顶层轨道（restore_transitions.py 不下钻
-         * GroupTrack），那条 "sizeDelta 400→0 / 暗幕 1→0" 是顶层 UI_Avg 的开场（整个 AVG 从屏下
-         * 滑入 + 黑幕闪出），不是本弹窗的动画。下面两条曲线按重建后的 Keyframe 原值构造，逐帧
-         * Evaluate 与 Unity 关键帧插值完全一致（多项式与 Hermite 端点斜率一一对应）：
-         *   Recorded (4)：Mask alpha 0 → 0.5019608（0.25s；p(t)=-64.250984t³+24.094120t²，
-         *     p'(0)=0、p'(0.25)=0 = smoothstep 淡入；终值 = Mask 序列化 m_Color.a，动画后停留）；
-         *   Recorded (3)：Background scale.y 0 → 1.2 → 1.0（0.4s；p1(t)=-150t³+30t²+6t 起步线性
-         *     out=6=1.2/0.2、峰值两端斜率 0；p2(t)=50t³-15t²+1.2 平滑回落；scale.x/z 常值 1 不动画）。
-         *   验算：p1(0.2)=1.2、p2(0.2 位移)=1.0、p_alpha(0.25)=0.501961，均与关键帧值吻合。 */
-        static readonly Keyframe[] SkipMaskAlphaKeys =
-        {
-            new Keyframe(0f, 0f, 0f, 0f),
-            new Keyframe(0.25f, 0.5019608f, 0f, 0f),
-        };
-        static readonly Keyframe[] SkipPanelScaleKeys =
-        {
-            new Keyframe(0f, 0f, 6f, 6f),
-            new Keyframe(0.2f, 1.2f, 0f, 0f),
-            new Keyframe(0.4f, 1f, 0f, 0f),
-        };
-        const float SkipPanelPopSecs = 0.4f;    // Recorded (3) stop = 入场动画总时长（暗幕 0.25s 内先到位）
-        static readonly AnimationCurve SkipMaskAlphaCurve = new AnimationCurve(SkipMaskAlphaKeys);
-        static readonly AnimationCurve SkipPanelScaleCurve = new AnimationCurve(SkipPanelScaleKeys);
+        /* SKIP 文案（prefab m_Text 原文 TitleText '確認@11001@' / 正文 '@30181@' /
+         * BtnClose '取消@11311\r@' / BtnOk '確定@11310@'）：标题恒空（开发期残留表键，游戏不显示），
+         * 其余 literal 按语义翻简中、正文表键不可得按语义补。四个常量已迁到 CgConfirmPopup
+         * （DefaultSkipBody / DefaultSkipCancel / DefaultSkipOk / SkipTitleStr），BuildSkipConfirm 直接引用。*/
 
         public bool Headless { get; private set; }
         public bool LogVisible { get; private set; }
-        public bool SkipConfirmVisible { get; private set; }
+        // 转发到抽离后的弹窗：CgRunner 的去重门 / Hide() 联动 / 冒烟都读这一个值，
+        // 必须与 skipPopup.Visible 恒等（ShowSkipConfirm/HideSkipConfirm 不再自己置标志）。
+        public bool SkipConfirmVisible => skipPopup != null && skipPopup.Visible;
         public Text BodyText { get; private set; }
         public Text SpeakerText { get; private set; }
         public Action OnSkipRequest;          // SKIP 键 / X 键 → 先确认（CgRunner.RequestSkipConfirm）
@@ -184,17 +127,19 @@ namespace TkfmPlayer
         float designScale = 1f;
 
         RectTransform canvasRect, dialogRoot, logRoot, logDesignRoot, logViewport, logContent;
-        RectTransform skipConfirmRoot, skipDesignRoot, skipPanelRect;
+        RectTransform skipConfirmRoot;   // = skipPopup.RootRect；保留引用供 ShowSkipConfirm 的空值守卫
         Image dialogBack, autoIcon, skipIcon, logIcon;
-        Image skipMaskImg, skipCloseImg, skipOkImg;
         Text logTitle, logCount, logEmpty;
-        Text skipTitle, skipBody;
         ScrollRect logScroll;
         Scrollbar logBar;
         Sprite spBack, spAuto, spLog, spSkip, spVoice, spCancel, spWhite, spHandle, spApply, spPanel;
         Button closeButton;
-        float skipAnimT;          // 入场动画时钟（unscaled 秒，ShowSkipConfirm 时清零）
-        bool skipAnimPlaying;
+        /* SKIP 确认弹窗已抽离成独立可复用组件 CgConfirmPopup（任务3，2026-11-15）：
+         * 面板几何/动画/素材/文案/回调全部由它承载，CgDialogUi 只持有实例并保留全部 SkipXxx
+         * 转发接口（57 项冒烟硬基线）。入场动画由弹窗自身 Update 用 unscaledDeltaTime 推进，
+         * CgDialogUi.Update 不再自己 StepSkipAnim。spWhite/spPanel/spCancel/spApply 仍由
+         * LoadSkin 按 LoadSpriteRaw 口径加载（素材真值路径不变），在 BuildSkipConfirm 传给弹窗。*/
+        CgConfirmPopup skipPopup;
 
         // ================================================================ 创建
 
@@ -562,164 +507,40 @@ namespace TkfmPlayer
             logRoot.gameObject.SetActive(false);
         }
 
-        /* ---- SKIP 确认弹窗 = 原版 CanvasSkipMsg 复刻（2026-11-14）--------------------
-         * 节点名与 prefab 一致（CanvasSkipMsg/Mask/Background/TitleText/Text/BtnClose/BtnOk，
-         * 方便对照 work/out/UI_SkipMsg_typetree.json）。几何/颜色/文字/动画全部按 dump 真值
-         * （见文件头 Skip* 常量与曲线注释），按 1242 设计宽随 designScale 缩放。
-         * Mask raycastTarget=true 常开：弹窗期间挡住透传点击（原版 Mask UISprite m_RaycastTarget=1），
-         * 按钮只调 OnSkipConfirmed / OnSkipCancelled，冻结/恢复由 CgRunner 负责（RequestSkipConfirm
-         * 的去重 = 原版 SkipAvgClick 的 mIsLock 门）。BlurMaskMgr（模糊管理器）无数据可复刻，忽略。 */
+        /* ---- SKIP 确认弹窗（2026-11-15 任务3 抽离）-------------------------------------
+         * 节点名与几何/颜色/文案/动画真值全部由独立可复用组件 CgConfirmPopup 承载
+         * （见 CgConfirmPopup.cs 文件头 dump 出处）。这里只按 SKIP 语义把 LoadSkin 加载的
+         * 原版素材（spWhite/spPanel/spCancel/spApply）+ 文案 + 回调传进去：
+         *   确认 → OnSkipConfirmed（CgRunner.ConfirmSkip → Bootstrap.SkipScript）
+         *   取消 → OnSkipCancelled（CgRunner.CancelSkipConfirm，恢复现场）
+         * 冻结/恢复仍由 CgRunner 负责（RequestSkipConfirm 去重 = 原版 SkipAvgClick 的 mIsLock 门）。
+         * BlurMaskMgr（模糊管理器）无数据可复刻，忽略。
+         * 保留 skipConfirmRoot 引用（= 弹窗根），供 Hide()/ShowSkipConfirm 的空值守卫与联动。*/
         void BuildSkipConfirm()
         {
-            var root = NewUi("CanvasSkipMsg", canvasRect);
-            skipConfirmRoot = (RectTransform)root.transform;
-            Stretch(skipConfirmRoot);
-            // 原版 CanvasSkipMsg 自带 Canvas（renderMode=2 ScreenSpaceOverlay、overrideSorting=true、
-            // m_SortingOrder=20，dump 原值）+ GraphicRaycaster —— 嵌套画布保证盖在对白框(order 6)上。
-            var cv = root.AddComponent<Canvas>();
-            cv.overrideSorting = true;
-            cv.sortingOrder = SkipSortingOrder;
-            root.AddComponent<GraphicRaycaster>();
-
-            var design = NewUi("SkipDesign", skipConfirmRoot);
-            skipDesignRoot = (RectTransform)design.transform;
-            skipDesignRoot.anchorMin = skipDesignRoot.anchorMax = new Vector2(0.5f, 0.5f);
-            skipDesignRoot.pivot = new Vector2(0.5f, 0.5f);
-            skipDesignRoot.sizeDelta = new Vector2(DesignWidth, 1600f);
-            skipDesignRoot.anchoredPosition = Vector2.zero;
-
-            // Mask：全屏暗幕（UIbak_001 白图 × 黑 0.5019608、Sliced、1844×2956 中心锚点）。
-            // alpha 由入场动画 0 → 0.5019608 淡入（0.25s）并停在终值（= 序列化静息值）。
-            var mask = NewUi("Mask", skipDesignRoot);
-            var mrt = (RectTransform)mask.transform;
-            mrt.anchorMin = mrt.anchorMax = new Vector2(0.5f, 0.5f);
-            mrt.pivot = new Vector2(0.5f, 0.5f);
-            mrt.sizeDelta = new Vector2(SkipMaskW, SkipMaskH);
-            mrt.anchoredPosition = Vector2.zero;
-            skipMaskImg = mask.AddComponent<Image>();
-            skipMaskImg.sprite = spWhite;
-            skipMaskImg.type = Image.Type.Sliced;      // UISprite m_Type=1、m_FillCenter=1
-            skipMaskImg.color = SkipMaskColor;
-            skipMaskImg.raycastTarget = true;
-
-            // Background：白/淡蓝面板（UIbak_045 = ui_bak_panel.png，与设置弹窗同素材），
-            // 横向拉伸到满宽、竖向 800 居中（anchorMin=(0,0.5)/anchorMax=(1,0.5)/sizeDelta=(0,800)）；
-            // scale.y 由入场动画 0 → 1.2 → 1 弹性展开（0.4s，横带展开到满）。
-            var bg = NewUi("Background", skipDesignRoot);
-            skipPanelRect = (RectTransform)bg.transform;
-            skipPanelRect.anchorMin = new Vector2(0f, 0.5f);
-            skipPanelRect.anchorMax = new Vector2(1f, 0.5f);
-            skipPanelRect.pivot = new Vector2(0.5f, 0.5f);
-            skipPanelRect.sizeDelta = new Vector2(0f, SkipPanelH);
-            skipPanelRect.anchoredPosition = Vector2.zero;
-            var bi = bg.AddComponent<Image>();
-            bi.sprite = spPanel;
-            bi.type = Image.Type.Sliced;               // UISprite m_Type=1
-            bi.color = Color.white;                    // UISprite m_Color (1,1,1,1)
-            bi.raycastTarget = true;
-
-            // TitleText：顶部中心锚点(0.5,1) 600×110 @(0,-86)，60 号 #4D4785，MiddleCenter（dump 原值）。
-            // 2026-11-14 修正：此前漏传 anchorPoint 落在默认 (0.5,0.5)，标题掉到面板中部
-            //（截图可见"确认"悬在正文下方）——虽然文本已置空不可见，锚点仍按 dump 对齐。
-            skipTitle = NewText("TitleText", skipPanelRect, SkipTitleSize, SkipTitleColor,
-                                TextAnchor.MiddleCenter, new Vector2(0f, SkipTitleY),
-                                new Vector2(SkipTitleW, SkipTitleH), new Vector2(0.5f, 1f),
-                                new Vector2(0.5f, 1f));
-            skipTitle.text = SkipTitleStr;
-            // 正文 Text：中心 1242×200 @(0,30)，48 号 #4F4C72，m_LineSpacing=1.35。
-            skipBody = NewText("Text", skipPanelRect, SkipBodySize, SkipBodyColor,
-                               TextAnchor.MiddleCenter, new Vector2(0f, SkipBodyY),
-                               new Vector2(SkipBodyW, SkipBodyH), new Vector2(0.5f, 0.5f));
-            skipBody.text = SkipBodyStr;
-            skipBody.lineSpacing = 1.35f;
-            // 字体注：prefab 里 TitleText/按钮 Text 的 font pid 9055909708535192519、正文 pid
-            // -6266439097423492187（= dialogue_skin.json 的 NotoSansCJKtc-Medium）。前者不在
-            // uis.bundle（游戏侧另一字体 bundle），工程只带 Noto → 四条文字统一用正文字体。
-
-            MakeSkipButton("BtnClose", spCancel, SkipCloseStr, new Vector2(-SkipBtnX, SkipBtnY),
-                           () => OnSkipCancelled?.Invoke());
-            MakeSkipButton("BtnOk", spApply ?? spCancel, SkipOkStr, new Vector2(SkipBtnX, SkipBtnY),
-                           () => OnSkipConfirmed?.Invoke());
-
-            skipConfirmRoot.gameObject.SetActive(false);
-        }
-
-        // 按钮：416×108 @底部中心锚点(0.5,0)；UIbtn_005/006（ui_btn_cancel/apply.png，与设置弹窗
-        // 底键同素材）整图拉伸（UISprite m_Type=0 Simple）；Button transition=ColorTint（序列化
-        // colors = uGUI 默认值）；文字 stretch inset (0,-14) @(0,7)、48 号 #303030。
-        void MakeSkipButton(string name, Sprite sprite, string label, Vector2 pos, Action onClick)
-        {
-            var go = NewUi(name, skipPanelRect);
-            var rt = (RectTransform)go.transform;
-            rt.anchorMin = rt.anchorMax = new Vector2(0.5f, 0f);
-            rt.pivot = new Vector2(0.5f, 0.5f);
-            rt.sizeDelta = new Vector2(SkipBtnW, SkipBtnH);
-            rt.anchoredPosition = pos;
-            var img = go.AddComponent<Image>();
-            img.sprite = sprite;
-            img.type = Image.Type.Simple;
-            img.raycastTarget = true;
-            var btn = go.AddComponent<Button>();
-            btn.targetGraphic = img;
-            btn.onClick.AddListener(() => onClick());
-            if (name == "BtnClose") skipCloseImg = img; else skipOkImg = img;
-            var t = NewText("Text", rt, SkipBtnTextSize, SkipBtnTextColor, TextAnchor.MiddleCenter,
-                            new Vector2(0f, SkipBtnTextY), new Vector2(0f, SkipBtnTextDY),
-                            new Vector2(0.5f, 0.5f));
-            var trt = (RectTransform)t.transform;      // 拉伸铺满按钮（NewText 只支持点锚点）
-            trt.anchorMin = Vector2.zero;
-            trt.anchorMax = Vector2.one;
-            t.text = label;
+            skipPopup = CgConfirmPopup.Create(canvasRect, font,
+                spWhite, spPanel, spCancel, spApply,
+                CgConfirmPopup.DefaultSkipBody, CgConfirmPopup.DefaultSkipCancel, CgConfirmPopup.DefaultSkipOk,
+                () => OnSkipConfirmed?.Invoke(), () => OnSkipCancelled?.Invoke(),
+                CgConfirmPopup.SkipSortingOrder);
+            skipConfirmRoot = skipPopup.RootRect;
         }
 
         public void ShowSkipConfirm()
         {
-            if (Headless || skipConfirmRoot == null) return;
+            if (Headless || skipPopup == null || skipConfirmRoot == null) return;
             if (SkipConfirmVisible) return;    // 对齐 SkipAvgClick 的 mIsLock 门：重复调用不重置入场动画
-            SkipConfirmVisible = true;
-            skipAnimT = 0f;
-            skipAnimPlaying = true;
-            ApplySkipAnim();                   // t=0 状态：暗幕 alpha=0、面板 scale.y=0（横带未展开）
-            skipConfirmRoot.gameObject.SetActive(true);
+            skipPopup.Show();                  // 内部置 Visible / 清零入场时钟 / 激活根（t=0 暗幕 alpha=0、面板 scale.y=0）
             SetButtonsActive(false);           // 确认期间不再响应对白框三键
-            Canvas.ForceUpdateCanvases();
             Debug.Log("[TKFM] [dialog] skip confirm open");
         }
 
         public void HideSkipConfirm()
         {
-            SkipConfirmVisible = false;
-            skipAnimPlaying = false;
-            // 原版 DoSkipClick/CloseSkipMsgClick 都是 SetGobjActive(false)：瞬时隐藏，无出场动画
-            if (skipConfirmRoot != null) skipConfirmRoot.gameObject.SetActive(false);
+            if (skipPopup != null) skipPopup.Hide();   // 瞬时隐藏，无出场动画（原版 SetGobjActive(false)）
             // 没被手势隐藏时恢复三键（确认/取消都会回到原对白状态）
             if (!talkClosed) SetButtonsActive(true);
             Debug.Log("[TKFM] [dialog] skip confirm close");
-        }
-
-        /* 入场动画驱动（两个 AnimationCurve 逐帧 Evaluate）。用 unscaledDeltaTime —— 与对白框
-         * 补间（Time.deltaTime，与原版 DOTween 默认受 Time.timeScale 影响的口径一致）相反：
-         * SKIP 弹窗打开时 CgRunner.Frozen 会把 Time.timeScale 置 0（原版只用 mIsLock 锁输入、
-         * 不动 timeScale），scaled 时间在冻结期不走表，而原版 PlayableDirector 的入场动画
-         * 照播 —— 所以这里必须走 unscaled 时间，播完停在终值（暗幕 0.5019608、scale.y=1）。 */
-        void StepSkipAnim(float dt)
-        {
-            if (!skipAnimPlaying) return;
-            skipAnimT = Mathf.Min(skipAnimT + dt, SkipPanelPopSecs);
-            ApplySkipAnim();
-            if (skipAnimT >= SkipPanelPopSecs - 1e-4f) skipAnimPlaying = false;
-        }
-
-        void ApplySkipAnim()
-        {
-            if (skipMaskImg != null)
-            {
-                var c = SkipMaskColor;
-                c.a = SkipMaskAlphaCurve.Evaluate(skipAnimT);
-                skipMaskImg.color = c;
-            }
-            if (skipPanelRect != null)
-                skipPanelRect.localScale = new Vector3(1f, SkipPanelScaleCurve.Evaluate(skipAnimT), 1f);
         }
 
         public void AddLog(string speaker, string text, string voice)
@@ -1019,7 +840,8 @@ namespace TkfmPlayer
             if (Headless) return;
             ApplyScale(false);
             StepTalkTween(Time.deltaTime);
-            if (skipAnimPlaying) StepSkipAnim(Time.unscaledDeltaTime);
+            // SKIP 弹窗的入场动画由 CgConfirmPopup 自身 Update 用 unscaledDeltaTime 推进（Runner.Frozen
+            // 置 timeScale=0 时 scaled 时间不走表），本类不再 StepSkipAnim。
             if (LogVisible && Input.GetKeyDown(KeyCode.Escape)) CloseLog();
         }
 
@@ -1039,13 +861,9 @@ namespace TkfmPlayer
                 logDesignRoot.localScale = new Vector3(s, s, 1f);
                 logDesignRoot.sizeDelta = new Vector2(DesignWidth, h / s);
             }
-            if (skipDesignRoot != null)
-            {
-                float h = canvasRect.rect.height;
-                if (h < 10f) h = stage != null ? stage.ViewH : 1600f;
-                skipDesignRoot.localScale = new Vector3(s, s, 1f);
-                skipDesignRoot.sizeDelta = new Vector2(DesignWidth, h / s);
-            }
+            // 抽离后的弹窗自带 ApplyScale(bool)（SkippDesign 段），本类不再持有 skipDesignRoot。
+            // force 时透传给弹窗，保证首帧/画布被钉尺寸（冒烟 RefreshLayoutForTest）时层级同步缩放。
+            if (skipPopup != null) skipPopup.ApplyScale(force);
         }
 
         // ================================================================ 工具
@@ -1128,18 +946,21 @@ namespace TkfmPlayer
         public bool ButtonsActive => buttons.Count > 0 && buttons.TrueForAll(b => b.root != null && b.root.activeSelf);
         public void StepTalkTweenForTest(float dt) => StepTalkTween(dt);
         public void RefreshLayoutForTest() => ApplyScale(true);
-        // ---- CanvasSkipMsg（SKIP 弹窗）验收接口：入场动画真值断言用 ----
-        public RectTransform SkipPanelRect => skipPanelRect;
-        public Text SkipTitleText => skipTitle;
-        public Text SkipBodyText => skipBody;
-        public Sprite SkipCloseSprite => skipCloseImg != null ? skipCloseImg.sprite : null;
-        public Sprite SkipOkSprite => skipOkImg != null ? skipOkImg.sprite : null;
-        public float SkipMaskAlpha => skipMaskImg != null ? skipMaskImg.color.a : -1f;
-        public bool SkipMaskBlocksRay => skipMaskImg != null && skipMaskImg.raycastTarget;
-        public float SkipPanelScaleY => skipPanelRect != null ? skipPanelRect.localScale.y : -1f;
-        public float SkipAnimTime => skipAnimT;
-        public bool SkipAnimPlaying => skipAnimPlaying;
-        public void StepSkipAnimForTest(float dt) => StepSkipAnim(dt);
+        // ---- CanvasSkipMsg（SKIP 弹窗）验收接口：57 项冒烟硬基线，抽离后全部一字不差转发到 skipPopup ----
+        // 节点层级 CanvasSkipMsg/Mask/Background/TitleText/Text/BtnClose/BtnOk 由 CgConfirmPopup 原样
+        // 复刻，SkipPanelRect.Find("BtnClose") 等冒烟路径仍然成立。
+        public CgConfirmPopup SkipPopup => skipPopup;   // 抽离验收用：确认 CgDialogUi 持有可复用弹窗实例
+        public RectTransform SkipPanelRect => skipPopup != null ? skipPopup.PanelRect : null;
+        public Text SkipTitleText => skipPopup != null ? skipPopup.TitleLabel : null;
+        public Text SkipBodyText => skipPopup != null ? skipPopup.BodyLabel : null;
+        public Sprite SkipCloseSprite => skipPopup != null ? skipPopup.CloseSprite : null;
+        public Sprite SkipOkSprite => skipPopup != null ? skipPopup.OkSprite : null;
+        public float SkipMaskAlpha => skipPopup != null ? skipPopup.MaskAlpha : -1f;
+        public bool SkipMaskBlocksRay => skipPopup != null && skipPopup.MaskBlocksRay;
+        public float SkipPanelScaleY => skipPopup != null ? skipPopup.PanelScaleY : -1f;
+        public float SkipAnimTime => skipPopup != null ? skipPopup.AnimTime : -1f;
+        public bool SkipAnimPlaying => skipPopup != null && skipPopup.AnimPlaying;
+        public void StepSkipAnimForTest(float dt) { if (skipPopup != null) skipPopup.StepAnimForTest(dt); }
         public void AutoClickForTest() { ToggleAuto(); }
         public void SkipClickForTest() { SkipScript(); }
         public void ConfirmSkipForTest() { if (OnSkipConfirmed != null) OnSkipConfirmed(); }

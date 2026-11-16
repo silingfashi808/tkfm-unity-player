@@ -61,6 +61,29 @@ namespace TkfmPlayer
         public bool Finished { get; internal set; }
         public string FatalError;
 
+        // ================================================================ 首页退出确认（任务3，2026-11-15）
+        // 复用 CgConfirmPopup（与 CG 播放 SKIP 确认弹窗同一个类）：Runner.Dialog 懒建，首页阶段
+        // 为 null，所以首页独立建一个「是否退出播放器」实例。挂在无 Canvas 祖先的普通宿主下 →
+        // 弹窗自成根 ScreenSpaceOverlay 画布，sortingOrder=1300 盖住首页 1100 / 设置弹窗 1200
+        //（加载 2000 / 致命错误 9999 仍在上；根画布口径避免嵌套 Canvas 层级的歧义）。
+        public const int ExitConfirmSortingOrder = 1300;
+        CgConfirmPopup exitConfirm;
+        GameObject exitConfirmHost;
+        public bool ExitConfirmVisible => exitConfirm != null && exitConfirm.Visible;
+        public CgConfirmPopup ExitConfirmForTest => exitConfirm;
+
+        // 编辑态不真退出：QuitApp 在 UNITY_EDITOR 下只置此标志 + 日志，绝不 Application.Quit
+        //（那会杀掉冒烟所在的 Unity 进程）。冒烟每个用例前重置、断言「确定 → true」。
+        public static bool QuitRequestedForTest;
+        // 可注入退出回调（冒烟拦截用；null 时走真实/编辑态分支）。
+        public Action OnQuitRequested;
+
+        // 前台分支落点记录（edit-mode 冒烟断言用）：StepForegroundForTest 驱动的是与真机 HandleInput
+        // 完全同一段 HandleForegroundInput 逻辑（分支顺序不漂移），记录本帧命中哪个前台分支、
+        // 以及输入是否被前台整体吞掉（true = 不透传到点击/推进/快捷键）。
+        public string LastInputBranchForTest { get; private set; }
+        public bool LastInputSwallowedForTest { get; private set; }
+
         Font font;
         float nextHud;
         float fpsWindowStart; int fpsFrames; float fps;
@@ -189,6 +212,10 @@ namespace TkfmPlayer
                         Home.Show();
                     };
                     Home.Show();
+
+                    // 首页「是否退出播放器」确认弹窗（任务3）：与 SKIP 确认复用同一个 CgConfirmPopup 类。
+                    // 只在有首页时建（OpenGalleryOnStart=false 的直接看片路径不弹）。
+                    BuildExitConfirm();
                 }
                 Settings.HideMenu(Gallery.Visible);
             }
@@ -318,6 +345,54 @@ namespace TkfmPlayer
             return f != null ? f : LoadUiFont();
         }
 
+        // ================================================================ 首页退出确认（任务3）
+        // 素材口径：与 SKIP 弹窗同款 LoadSpriteRaw（CgConfirmPopup.CreateFromUiRoot 内部），
+        // 从 data.webPublic/ui 优先、data.dataRoot/ui 兜底加载原版 ui_bak_white/panel/btn_cancel/apply.png。
+        // 弹窗挂在一个普通 GameObject（无 Canvas 祖先）下 → CgConfirmPopup 自成根 Overlay 画布；
+        // sortingOrder=1300 盖住首页 1100 与设置弹窗 1200。
+        void BuildExitConfirm()
+        {
+            string uiRoot = null;
+            foreach (var r in new[] { Data != null ? Data.webPublic : null, Data != null ? Data.dataRoot : null })
+            {
+                if (string.IsNullOrEmpty(r)) continue;
+                var p = Path.Combine(r, "ui");
+                if (Directory.Exists(p)) { uiRoot = p; break; }
+            }
+            // font 在 edit-mode 冒烟里可能还没经 Start() 赋值（SetupExitConfirmForTest 未传时）→ 兜底。
+            var f = font != null ? font : LoadUiFont();
+            // 宿主挂在本 Bootstrap 下：Play 模式随场景卸载，edit-mode 冒烟 DestroyImmediate(bootGo)
+            // 时整棵子树一并销毁（否则弹窗画布会残留在编辑器场景里污染后续冒烟）。
+            exitConfirmHost = new GameObject("CgExitConfirmHost");
+            exitConfirmHost.transform.SetParent(transform, false);
+            // 与 SKIP 不同：首页退出弹窗没有 CgRunner 的 HideSkipConfirm 回调链，隐藏必须由
+            // 自身回调负责。确定 = 先隐藏再 QuitApp（真机随即退出；编辑态不退出也不会把弹窗
+            // 留在场景里）；取消 = 隐藏、不退出。CgConfirmPopup.Confirm/Cancel 绝不自行 Hide
+            //（SKIP 那边由 CgRunner 负责），所以这里两个回调都显式 Hide。
+            exitConfirm = CgConfirmPopup.CreateFromUiRoot(exitConfirmHost.transform, f, uiRoot,
+                CgConfirmPopup.ExitBody, "取消", "确定",
+                () => { exitConfirm.Hide(); QuitApp(); },
+                () => exitConfirm.Hide(), ExitConfirmSortingOrder);
+        }
+
+        /// <summary>
+        /// 退出 app 的唯一落点（首页退出弹窗「确定」）。编辑态绝不真退出：
+        /// UNITY_EDITOR 下只置静态标志 QuitRequestedForTest + 日志，冒烟据此断言；真机才 Application.Quit()。
+        /// 工程里已有的 CgPlayDriver.cs:53 / CgFpsDriver.cs:122 也是 Application.Quit()，但那些不在
+        /// 冒烟路径上 —— 本路径必须带编辑态守卫，否则 batchmode 冒烟会把编辑器一起退掉。
+        /// </summary>
+        public void QuitApp()
+        {
+            QuitRequestedForTest = true;
+            if (OnQuitRequested != null) OnQuitRequested();   // 冒烟/外部注入的额外拦截点
+#if UNITY_EDITOR
+            Debug.Log("[TKFM] [home] 退出播放器（编辑态：仅置 QuitRequestedForTest，不真退出）");
+#else
+            Debug.Log("[TKFM] [home] 退出播放器");
+            Application.Quit();
+#endif
+        }
+
         // ================================================================ CLI 参数
 
         void ParseCliArgs()
@@ -437,50 +512,73 @@ namespace TkfmPlayer
 
         // ================================================================ 交互
 
-        void HandleInput(double now)
+        /* 前台面板/弹窗的 Esc 与优先级判定（任务3，2026-11-15）。
+         * 【跨任务交互坑】分支顺序逐字对齐旧 HandleInput，但退出确认弹窗的 Esc 必须排在
+         * Runner.Frozen 与 Loading.Visible 两处 early-return 之前 —— 任务4 的 scope loading 可能让
+         * Loading.Visible 为真，若退出弹窗打开期间它被前置吞掉 Esc，弹窗就关不掉。
+         *   return true  = 本帧输入被前台吞掉（整体不透传）
+         *   return false = 无前台，继续走后面的点击/手势/快进/快捷键
+         * LastInputBranchForTest 记录命中的分支，供 edit-mode 冒烟断言（生产环境无副作用）。*/
+        bool HandleForegroundInput(bool escDown, bool loadingVisible, bool mDown, bool gDown)
         {
-            /* Android 返回键 = KeyCode.Escape：Unity 的约定是「本帧有脚本查询过 GetKeyDown(Escape)
-             * 即视为已处理」，未查询的帧走默认 onBackPressed = Activity finish()（应用直接退出）。
-             * 所以这里每帧无条件先查一次（消费掉），各分支再按语义使用 —— 否则首页/普通播放这种
-             * 没有 Escape 查询分支的帧，真机按返回就会退出应用。 */
-            bool escDown = Input.GetKeyDown(KeyCode.Escape);
+            LastInputBranchForTest = "";
 
-            // SKIP 确认弹窗期间：真正冻结输入（点击/长按/键盘全部不透传），只留 Esc = 取消。
+            // ① 首页退出确认弹窗打开：整体吞输入，只留 Esc = 取消（不退出）。
+            //    必须排在最前面：优先于 SKIP 冻结、优先于 Loading.Visible、优先于首页的其它分支。
+            if (exitConfirm != null && exitConfirm.Visible)
+            {
+                if (escDown) exitConfirm.Cancel();   // onCancel → exitConfirm.Hide()
+                LastInputBranchForTest = "exit-confirm";
+                return true;
+            }
+
+            // ② SKIP 确认弹窗期间：真正冻结输入（点击/长按/键盘全部不透传），只留 Esc = 取消。
             if (Runner != null && Runner.Frozen)
             {
                 if (escDown) Runner.CancelSkipConfirm();
-                return;
+                LastInputBranchForTest = "skip-frozen";
+                return true;
             }
-            // 预载窗口（点击预览图之后、进入 CG 之前）：loading 是全屏遮罩，
-            // 期间不透传点击推进 / 快进 / 切剧本 / Esc，避免旧剧本误推进或并发预载。
-            if (Loading != null && Loading.Visible) return;
+            // ③ 预载窗口（点击预览图之后、进入 CG 之前）：loading 是全屏遮罩，
+            //    期间不透传点击推进 / 快进 / 切剧本 / Esc，避免旧剧本误推进或并发预载。
+            if (loadingVisible) { LastInputBranchForTest = "loading"; return true; }
 
-            // 角色鉴赏 viewer 在前台：输入整体不透传；Esc（返回键）= 关闭回首页（PressBack 语义，
-            // OnCloseRequested → Close + Home.Show）。
+            // ④ 角色鉴赏 viewer 在前台：输入整体不透传；Esc = 关闭回首页。
             if (CharaViewer != null && CharaViewer.Visible)
             {
                 if (escDown) CharaViewer.PressBack();
-                return;
+                LastInputBranchForTest = "chara-viewer";
+                return true;
             }
 
-            // 首页在前台：输入整体不透传（点击推进/长按快进/快捷键全不吃）。
-            // Esc（返回键）无操作（已消费，不退出程序）；设置子页打开时 Esc = 取消（回滚音量 snapshot）。
+            // ⑤ 首页在前台：输入整体不透传。纯首页按 Esc → 弹「是否退出播放器」；
+            //    设置子页打开时 Esc 仍是 CancelSettings（回滚音量 snapshot），不弹退出确认。
             if (Home != null && Home.Visible)
             {
-                if (Home.SettingsVisible && escDown) Home.CancelSettings();
-                return;
+                if (Home.SettingsVisible)
+                {
+                    if (escDown) Home.CancelSettings();
+                    LastInputBranchForTest = "home-settings";
+                }
+                else if (escDown)
+                {
+                    if (exitConfirm != null) exitConfirm.Show();
+                    LastInputBranchForTest = "home-exit-confirm-open";
+                }
+                else LastInputBranchForTest = "home";
+                return true;
             }
 
-            // 设置弹窗打开时：只允许 Esc 取消，点击推进/长按快进/其它键都不透传
+            // ⑥ 设置弹窗打开时：只允许 Esc 取消，点击推进/长按快进/其它键都不透传
             if (Settings != null && Settings.Visible)
             {
                 if (escDown) Settings.Close(true);
-                return;
+                LastInputBranchForTest = "settings";
+                return true;
             }
-            if (Settings != null && Input.GetKeyDown(KeyCode.M)) { Settings.Toggle(); return; }
+            if (mDown && Settings != null) { Settings.Toggle(); LastInputBranchForTest = "settings-toggle"; return true; }
 
-            // 图鉴打开时：只允许 Esc 关闭，其余输入（点击推进/长按快进/R/A/N/L/V/S）都不透传。
-            // Android 返回键同此分支：无剧本在手（首页进图鉴/播放结束/跳过后）按返回 = 回首页。
+            // ⑦ 图鉴打开时：只允许 Esc 关闭，其余输入都不透传。
             if (Gallery != null)
             {
                 if (Gallery.Visible)
@@ -492,17 +590,56 @@ namespace TkfmPlayer
                         // 播放中按 G 打开的图鉴 Esc 仍是原行为，直接关闭回播放。
                         if (Home != null && (Runner == null || Runner.scriptId == null)) Home.Show();
                     }
-                    return;
+                    LastInputBranchForTest = "gallery";
+                    return true;
                 }
-                if (Input.GetKeyDown(KeyCode.G)) { Gallery.Open(); return; }
+                if (gDown) { Gallery.Open(); LastInputBranchForTest = "gallery-open"; return true; }
             }
 
-            // 已播放剧本面板（对白框 ≡）打开时：只留 Esc 关闭，推进/快进/其它键都不透传
+            // ⑧ 已播放剧本面板（对白框 ≡）打开时：只留 Esc 关闭，推进/快进/其它键都不透传
             if (Runner != null && Runner.Dialog != null && Runner.Dialog.LogVisible)
             {
                 if (escDown) Runner.Dialog.CloseLog();
-                return;
+                LastInputBranchForTest = "log";
+                return true;
             }
+
+            return false;   // 无前台 → 交给 HandleInput 后半段的点击/手势/快捷键
+        }
+
+        /* edit-mode 冒烟输入注入（无 PlayerLoop / 无真实按键）：直接驱动与真机完全同一段
+         * HandleForegroundInput，参数显式给出 escDown / loadingVisible，不触碰真 Input/InputSystem。
+         * 返回本帧命中分支名（= LastInputBranchForTest）。生产环境不调用。*/
+        public string StepForegroundForTest(bool escDown, bool loadingVisible,
+                                             bool mDown = false, bool gDown = false)
+        {
+            LastInputSwallowedForTest = HandleForegroundInput(escDown, loadingVisible, mDown, gDown);
+            return LastInputBranchForTest;
+        }
+
+        /* 【仅 edit-mode 冒烟】就地装配首页 + 退出确认弹窗，不跑 Start()（无头会话/协程都不需要）。
+         * 走与生产 BuildExitConfirm 同一个方法，只是把 Home 与 font/Data 补齐到可断言的最小集。
+         * 无 Home（Headless / OpenGalleryOnStart=false）时也可只建弹窗用于「安全 no-op」断言。*/
+        public void SetupExitConfirmForTest(CgHomeUi home, Font f)
+        {
+            if (f != null) font = f;
+            Home = home;
+            if (exitConfirm == null) BuildExitConfirm();
+        }
+
+        void HandleInput(double now)
+        {
+            /* Android 返回键 = KeyCode.Escape：Unity 的约定是「本帧有脚本查询过 GetKeyDown(Escape)
+             * 即视为已处理」，未查询的帧走默认 onBackPressed = Activity finish()（应用直接退出）。
+             * 所以这里每帧无条件先查一次（消费掉），各分支再按语义使用 —— 否则首页/普通播放这种
+             * 没有 Escape 查询分支的帧，真机按返回就会退出应用。 */
+            bool escDown = Input.GetKeyDown(KeyCode.Escape);
+
+            // 前台面板/弹窗的 Esc 与优先级判定（抽成独立方法，真机与 edit-mode 冒烟共用同一段逻辑）：
+            // 一旦有前台吞掉本帧输入就整体 return，后面的点击/手势/快进/快捷键一律不透传。
+            bool mDown = Settings != null && Input.GetKeyDown(KeyCode.M);
+            bool gDown = Gallery != null && Input.GetKeyDown(KeyCode.G);
+            if (HandleForegroundInput(escDown, Loading != null && Loading.Visible, mDown, gDown)) return;
 
             // 黑边不属于画面（web 端点击绑在 cv 上，留边区域不推进）
             Vector2 pointer = Input.touchCount > 0

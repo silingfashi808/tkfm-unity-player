@@ -40,6 +40,7 @@
 // edit-mode 冒烟：CgCharaViewerSmoke（列表条数 / 选中装载 / AVG_Idle / 切换销毁 /
 // 未知 id 安全 no-op / 关闭释放 / CapturePng 出图）。
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using Newtonsoft.Json.Linq;
@@ -57,6 +58,9 @@ namespace TkfmPlayer
         const float ListW = 236f;                    // 右侧列表面板宽
         const float RowH = 64f, RowGap = 6f;         // 列表行尺寸
         const float FitMargin = 0.9f;                // 适配后再留 10% 边距
+        // 分帧加载窗口在重活之后的沉降帧数：保证 Show 之后 ≥2 次帧尾渲染才轮到 Hide
+        // （引擎事实见 BeginLoad 字段注释；与 CgGallery.OpenSettleFrames 同口径）
+        const int SettleFrames = 3;
         // spine 显示区（逻辑单位，UiRoot 画布中心为原点：x∈[-360,360] y∈[-800,800]）
         //   列表占右侧 236 → 空区 x ∈ [-360, 124]，中心 -118；
         //   顶栏占顶部 104 → 空区 y ∈ [-800, 696]，中心 -52。
@@ -95,6 +99,122 @@ namespace TkfmPlayer
         /// <summary>Bootstrap 注入的「关闭并回首页」回调（viewer.Close + Home.Show）。
         /// null 时 PressBack 只 Close。</summary>
         public Action OnCloseRequested;
+
+        /// <summary>加载窗口用的 CgLoadingUi 引用。默认读 Bootstrap 的公有 Loading 属性
+        /// （Start 里于本类之前已 Create，零 Bootstrap 改动）；setter 供 edit-mode 冒烟
+        /// 显式注入一个真实实例做 Begin/End 配对断言（见 ScopeLoading 注释）。</summary>
+        CgLoadingUi loadingOverride;
+        public CgLoadingUi Loading
+        {
+            get => loadingOverride != null ? loadingOverride : (boot != null ? boot.Loading : null);
+            set => loadingOverride = value;
+        }
+
+        // 加载窗口是否启用（2026-11-15，同 CgGallery.Open 的 scope 口径）：
+        //   Play 模式：boot.Loading 非空（Bootstrap.Start 先建 Loading 再建本类）→ 启用；
+        //   edit-mode 冒烟：boot.Loading 恒为 null（Start 不跑）→ 完全 no-op，22 项断言行为不变；
+        //   冒烟显式注入 Loading 时：即使 edit-mode 也只登记 Begin/End 引用计数供配对断言，
+        //   编辑态没有 PlayerLoop、CgLoadingUi.Update 不推进 TickScope → 计时跨不过 0.3s
+        //   → 绝不 Show/Hide，选中装载仍是同步直通路（与 !Application.isPlaying 门等价的安全）。
+        CgLoadingUi ScopeLoading()
+        {
+            if (IsHeadless) return null;
+            var l = Loading;
+            if (l == null) return null;
+            if (!Application.isPlaying && loadingOverride == null) return null;
+            return l;
+        }
+
+        /* 【2026-11-15 二修：把长加载真正分帧，否则 loading 根本不会显示】
+         * 引擎事实（验收审查指出的功能缺陷，同 CgGallery.Open 二修）：
+         *   ① CgLoadingUi 的 scope 计时靠 Update() 每帧喂 Time.unscaledDeltaTime —— 单个同步
+         *      阻塞帧里没有第二次 Update()，TickScope 推不动；
+         *   ② SetActive(true) 要等帧尾渲染才上屏，Show+Hide 挤在一帧 = 永远看不见；
+         *   ③ 阻塞帧的「下一帧」Update 会拿到这段墙钟大 delta（0.5~2s，正是 AdvanceSpin
+         *      要钳 0.05 的那个 dt）→ 那才是 TickScope 跨过 0.3s、Show 的时机。
+         * 旧实现把 actors.Load + FitSpine 压在一帧、BeginScope/EndScope 同帧收尾 → 长加载期间
+         * loading 一律不显示。修法 = 起协程把重活拆到多个帧（照 PlayRoutine 先例）：
+         *   BeginScope → [帧①：actors.Load 同步阻塞] → yield（把阻塞帧的墙钟 delta 交给下一帧
+         *   Update 的 TickScope 一次跨 0.3s → Show → 帧尾上屏）→ [帧②：FitSpine + 状态一次置好]
+         *   → yield×N 沉降帧 → EndScope。后续轻活因此跑在「loading 已可见」的帧里，而不是同帧
+         *   Show+Hide；沉降帧保证 Show 之后 ≥2 次帧尾渲染才轮到 Hide。短加载（总耗时 <0.3s）
+         *   累计不到阈值 → 全程不闪。
+         * 状态在首段同步置好（StartCoroutine 调用帧就执行到第一个 yield），Close() 中途收尾
+         * 也不会出现「已关但状态说已装载」的半初始化。
+         * edit-mode（!Application.isPlaying / 无 Loading）：手动泵同一个迭代器到结束（yield null
+         * 被忽略）→ 全同步，22 项既有冒烟 + §9 注入断言行为一字不变，绝不 StartCoroutine
+         *（编辑态没有 PlayerLoop，起了也不会推进）。 */
+        Coroutine loadRoutine;
+        CgLoadingUi.Scope loadScope;
+        bool loadScopeActive;
+
+        // 冒烟/诊断只读钩子（不依赖 PlayerLoop；ForceAsyncLoad 是 edit-mode 注入开关）
+        public bool ForceAsyncLoad;
+        public bool LastLoadWasAsync { get; private set; }        // 上次加载是否「判定」该分帧
+        public bool LastLoadUsedCoroutine { get; private set; }   // 上次加载是否真的 StartCoroutine（仅 Play）
+        public bool LastLoadDone { get; private set; }            // 上次加载迭代器是否跑完
+        public int LastLoadFrameYields { get; private set; }      // 上次加载迭代器的 yield return null 个数
+
+        // 运行时 + 确有 Loading → 分帧协程；ForceAsyncLoad 仅让 edit-mode 冒烟模拟该「判定」。
+        // 注意：是否真的走协程还要看 Application.isPlaying（edit-mode 永远同步泵），否则
+        // 注入了 Loading 的 §9 冒烟会把迭代器悬挂在 PlayerLoop 里、Begin/End 失配。
+        bool WantAsyncLoad() => (Application.isPlaying && ScopeLoading() != null) || ForceAsyncLoad;
+
+        // 唯一入口：work 是纯加载步骤迭代器；ScopedSteps 在其外面包 scope Begin/End + done 标志。
+        void BeginLoad(CgLoadingUi l, IEnumerator work)
+        {
+            bool async = WantAsyncLoad();
+            LastLoadWasAsync = async;
+            LastLoadUsedCoroutine = false;
+            LastLoadDone = false;
+            LastLoadFrameYields = 0;
+
+            // 连点/换角色：停掉上一条在途协程（StopCoroutine 不跑迭代器 finally，故下面显式
+            // EndLoadScope 兜底，防悬挂 scope 让引用计数归不了零）
+            if (loadRoutine != null) { StopCoroutine(loadRoutine); loadRoutine = null; }
+            EndLoadScope();
+
+            var scoped = ScopedSteps(l, work);
+            if (!Application.isPlaying || !async)
+            {
+                // edit-mode / 运行时无 Loading：同步泵（yield null 被忽略，Begin/End/finally 全跑到）
+                while (scoped.MoveNext()) { }
+                return;
+            }
+            // 真机 / Play：由 PlayerLoop 分帧驱动（不改 Bootstrap，直接读 boot.Loading 公有属性）
+            LastLoadUsedCoroutine = true;
+            loadRoutine = StartCoroutine(scoped);
+        }
+
+        IEnumerator ScopedSteps(CgLoadingUi l, IEnumerator work)
+        {
+            if (l != null && !loadScopeActive)
+            {
+                loadScope = l.BeginScope();
+                loadScopeActive = true;
+            }
+            try
+            {
+                while (work.MoveNext()) yield return work.Current;   // 把 work 的分帧点透传出去
+            }
+            finally
+            {
+                // 沉降帧都在 work 体内、finally 里不含 yield（C# 迭代器约束）；这里只收尾。
+                LastLoadDone = true;
+                EndLoadScope();      // 最外层 EndScope 才 Hide（scopeOwnsVisible 语义）；绝不碰 PlayRoutine 的 Show
+            }
+        }
+
+        // 幂等收尾：StopCoroutine / Close 都显式调用，防 Begin/End 失配
+        void EndLoadScope()
+        {
+            if (loadScopeActive)
+            {
+                loadScopeActive = false;
+                loadScope.End();     // → CgLoadingUi.EndScope：引用计数归零才 Hide
+                loadScope = default(CgLoadingUi.Scope);
+            }
+        }
 
         // ================================================================ 初始化
         CgPlayerBootstrap boot;
@@ -293,17 +413,35 @@ namespace TkfmPlayer
         public void Open()
         {
             if (IsHeadless || canvasGo == null || Visible) return;   // 已打开 = no-op（背景色别二次覆盖）
+            /* 【2026-11-15】Open 主体（SaveBg/SetActive/布局重建）本身轻，但与 ShowChar 的
+             * actors.Load 同属「任何 0.3s 以上加载」口径，一并纳入通用 scope 覆盖层。
+             * 二修：运行时的分帧交给 BeginLoad（见字段注释）；edit-mode/无 Loading 同步直通。 */
+            BeginLoad(ScopeLoading(), OpenWork());
+        }
+
+        // Open 的步骤迭代器：首段同步置好状态，沉降帧让 Update 推进 TickScope / 让 Show 上屏。
+        IEnumerator OpenWork()
+        {
             SaveBg();
             canvasGo.SetActive(true);
             SyncSelectionUi();
             if (listContentGo != null)
                 LayoutRebuilder.ForceRebuildLayoutImmediate((RectTransform)listContentGo.transform);
+            for (int i = 0; i < SettleFrames; i++)
+            {
+                LastLoadFrameYields++;
+                yield return null;
+            }
             Debug.Log("[TKFM] [chara] open");
         }
 
         public void Close()
         {
             if (IsHeadless || canvasGo == null || !Visible) return;   // 已关闭 = no-op（背景色别重复还原）
+            // 分帧加载协程未跑完就被返回键关闭：Stop 掉并收掉悬挂 scope
+            //（StopCoroutine 不跑迭代器 finally，必须显式 EndLoadScope 兜底）
+            if (loadRoutine != null) { StopCoroutine(loadRoutine); loadRoutine = null; }
+            EndLoadScope();
             canvasGo.SetActive(false);
             ReleaseSpine();
             RestoreBg();
@@ -357,16 +495,29 @@ namespace TkfmPlayer
 
         void ShowChar(int id, int index)
         {
+            /* 【2026-11-15】长加载窗口（最典型的「0.3s 以上加载」）：actors.Load 会同步反序列化
+             * cb prefab / 2048² 贴图，换角色 = ReleaseAll + 再 Load，单次可达 0.5~2s。
+             * 二修：运行时由 BeginLoad 起分帧协程，把「重活段」与「沉降帧」分开，让
+             * CgLoadingUi.Update() 有机会推进 TickScope 跨 0.3s → Show → 帧尾上屏（见字段注释）。
+             * edit-mode 冒烟（CgCharaViewerSmoke 直接调用 SelectIndex/ShowChar）：同步泵，
+             * 全部装配与选中装载行为一字不变，Begin/End 仍成对登记。 */
+            BeginLoad(ScopeLoading(), ShowCharWork(id, index));
+        }
+
+        // 装载步骤迭代器：首段是同步阻塞的重活（Load + FitSpine + 状态一次置好），
+        // 之后的沉降帧 yield return null = 运行时分帧点 / 同步直通时被忽略。
+        IEnumerator ShowCharWork(int id, int index)
+        {
             if (actors == null)
             {
                 if (stage == null || stage.UiRoot == null)
                 {
                     Debug.LogWarning("[TKFM] [chara] stage/UiRoot 不可用，无法装载 spine");
-                    return;
+                    yield break;                    // 早退：ScopedSteps 的 finally 仍会 EndScope
                 }
                 actors = new CgActors(stage, stage.UiRoot) { LogFn = s => Debug.Log("[TKFM] [chara] " + s) };
             }
-            actors.Load(new[] { new[] { id, 0 } });   // 内部先 ReleaseAll：销毁上一个实例
+            actors.Load(new[] { new[] { id, 0 } });   // 重活 ①：内部先 ReleaseAll，再反序列化 cb prefab / 2048² 贴图（同步阻塞帧）
             actor = actors.list.Count > 0 ? actors.list[0] : null;
             if (actor == null || actor.Root == null)
             {
@@ -375,9 +526,17 @@ namespace TkfmPlayer
                 SpineAnimationName = "";
                 spineTrans = null;
                 SyncSelectionUi();
-                return;
+                yield break;                        // 早退：同上，finally 收尾
             }
-            actor.Root.SetActive(true);
+
+            // 重活 ① 之后立刻插帧边界：这个阻塞帧的墙钟耗时体现在「下一帧」的
+            // unscaledDeltaTime 上 → 那一帧 CgLoadingUi.Update() 的 TickScope 一次跨过 0.3s
+            // → Show() → 帧尾上屏。后续 FitSpine/沉降帧于是跑在「loading 已可见」的帧里，
+            // 而不是同帧 Show+Hide（这才是旧单帧块 loading 根本不显示的根因）。
+            LastLoadFrameYields++;
+            yield return null;
+
+            actor.Root.SetActive(true);   // 重活 ②（较轻）：适配 / mesh 生成
             spineTrans = actor.transChar;
             PumpOneFrame(actor);          // 编辑态没有 PlayerLoop：手动泵一帧生成 mesh（见头注释）
             FitSpine(actor);
@@ -387,6 +546,13 @@ namespace TkfmPlayer
             SpineAnimationName = actor.SAnim != null && actor.SAnim.state != null
                 ? (actor.SAnim.state.GetCurrent(0)?.Animation?.Name ?? "") : "";
             SyncSelectionUi();
+
+            // 沉降帧：保证 Show 之后 ≥2 次帧尾渲染才轮到 finally 的 EndScope→Hide。
+            for (int i = 0; i < SettleFrames; i++)
+            {
+                LastLoadFrameYields++;
+                yield return null;
+            }
         }
 
         // 与 CgHeadlessSession.Frame 的 page.SAnim 泵法同款：Update 推进状态、LateUpdate 生成
