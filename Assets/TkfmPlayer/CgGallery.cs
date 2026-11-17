@@ -135,6 +135,39 @@ namespace TkfmPlayer
         Text selNameText, filterBtnLabel;
         readonly Dictionary<int, Image> stripCards = new Dictionary<int, Image>();
 
+        // ---- P1 角色条缩略图分批装载（2026-11-17，见 TODO「P1+P2 合并实现」） ----
+        // 卡壳（底板/属性竖线/职业图标/稀有度字样）仍然一次建满，保证布局、滚动、点击选人
+        // 与旧实现一模一样；只有**立绘贴图**改成按窗口解码，避免 212×256×512 PNG 一口气
+        // 同步 LoadImage 把首帧卡住十几秒（实机 16:23:08 open → 16:23:25 才出图）。
+        const int StripWarmCount = 25;        // 打开/选中变化时立即保证的窗口张数（含选中卡）
+        const int StripPrefetchStep = 15;     // 每滚过这么多张，再补一批
+        const int StripResidentCap = 40;      // 同一条带最多同时驻留的解码贴图数（超出按 LRU 释放）
+        const int StripFrameBudgetMs = 4;     // Update 每帧解码预算（毫秒）
+        const int StripOpenWaitMs = 1200;     // 打开时在 loading 覆盖下等首批的上限
+        const int StripOpenWaitFrames = 40;   // …同时限制帧数，别把 loading 拖太久
+        const float StripCardW = 136f;        // 卡宽（BuildStrip 的 sizeDelta）
+        const float StripCardGap = 1f;        // HorizontalLayoutGroup.spacing
+        static readonly Color StripPlaceholder = new Color(0.16f, 0.15f, 0.18f);
+
+        readonly Dictionary<int, Texture2D> thumbTex = new Dictionary<int, Texture2D>();   // 角色 id → 缩略图（跨次保留）
+        readonly List<int> thumbLru = new List<int>();                                      // 尾 = 最近使用
+        readonly Dictionary<int, RawImage> stripPics = new Dictionary<int, RawImage>();     // 角色 id → 卡内立绘槽
+        readonly Dictionary<int, string> stripPortrait = new Dictionary<int, string>();     // 角色 id → portrait 相对路径
+        readonly HashSet<int> thumbQueued = new HashSet<int>();                             // 已入队未解码
+        readonly Queue<int> thumbQueue = new Queue<int>();
+        readonly HashSet<int> thumbMissing = new HashSet<int>();                            // 确认缺失（避免反复 File.Exists）
+        readonly HashSet<int> thumbKeep = new HashSet<int>();                               // 当前保留集（窗口 25 + 前向 15）
+        readonly System.Diagnostics.Stopwatch stripClock = new System.Diagnostics.Stopwatch();
+        List<CharEntry> stripVis;          // 当前条带顺序（= 最近一次 BuildStrip 的入参）
+        int stripScrollAnchor = -1;        // 上次触发预取时的首可见索引
+        int stripLastFirst = -1;           // 上一帧的首可见索引（避免每帧重算窗口）
+        bool stripQueueIdle = true;        // 队列空 → Update 早退
+
+        /// <summary>冒烟/截图专用：强制同步解码全部缩略图（edit-mode 默认就是同步）。</summary>
+        public bool ForceStripSync;
+        /// <summary>冒烟专用：edit-mode 下也走异步窗口路径（配合 PumpStripForTest 手动泵）。</summary>
+        public bool ForceStripAsync;
+
         public bool Visible { get; private set; }
         public bool IsFilterPopupOpen => popupRoot != null && popupRoot.activeSelf;
 
@@ -860,6 +893,16 @@ namespace TkfmPlayer
                 DestroyNow(go);
             }
             stripCards.Clear();
+            stripPics.Clear();
+            stripPortrait.Clear();
+            // 队列里的 id 属于上一批过滤结果，重建时一并丢掉（贴图缓存保留，命中即秒出）
+            thumbQueue.Clear();
+            thumbQueued.Clear();
+            stripQueueIdle = true;
+            stripVis = vis;
+            stripLastFirst = -1;
+            stripScrollAnchor = -1;   // 显式复位：同步直通路径不走 EnsureStripWindow，别留旧锚点
+            bool sync = SyncStripLoad;
             foreach (var c in vis)
             {
                 var card = Panel("C_" + c.id, stripContent, new Color(0.05f, 0.045f, 0.06f, 1f));
@@ -880,9 +923,11 @@ namespace TkfmPlayer
                 Stretch(irt);
                 var raw = imgGo.GetComponent<RawImage>();
                 raw.raycastTarget = false;
-                var tex = LoadTex(c.portrait);
+                stripPics[id] = raw;
+                stripPortrait[id] = c.portrait;
+                var tex = sync ? LoadThumbNow(id) : CachedThumb(id);
                 if (tex != null) raw.texture = tex;
-                else raw.color = new Color(0.16f, 0.15f, 0.18f);
+                else raw.color = StripPlaceholder;
 
                 // 属性竖线（复刻游戏：缩略图左缘全高一道属性色竖线，色 = 游戏属性图标主色；
                 // 游戏实测 火#DA582E 暗#AC77DA，取图标主色略深，方向一致）
@@ -938,6 +983,165 @@ namespace TkfmPlayer
             UpdateStripSelection();
             ScrollToSelected();
             UpdateSelName();
+            // 同步直通（edit-mode 冒烟/截图）已在上面解完全部；运行时只排「选中卡周围 25 张」，
+            // 其余等滚动预取（见 EnsureStripWindow）。
+            if (!sync) EnsureStripWindow(FirstVisibleStripIndex(), resetAnchor: true);
+        }
+
+        // ================================================================ P1 缩略图分批装载
+
+        /// <summary>同步直通：edit-mode（无 PlayerLoop）/ 冒烟 / 截图，行为与旧实现一字不差；
+        /// ForceStripAsync 可在 edit-mode 下强制走异步窗口路径供冒烟手动泵。</summary>
+        bool SyncStripLoad => ForceStripSync || (!Application.isPlaying && !ForceStripAsync);
+
+        Texture2D CachedThumb(int id)
+        {
+            if (!thumbTex.TryGetValue(id, out var t) || t == null) return null;
+            TouchThumb(id);
+            return t;
+        }
+
+        /// <summary>解码一张缩略图（命中缓存直接返回；缺失记入 thumbMissing，不再重试）。</summary>
+        Texture2D LoadThumbNow(int id)
+        {
+            var hit = CachedThumb(id);
+            if (hit != null) return hit;
+            if (thumbMissing.Contains(id)) return null;
+            string rel = stripPortrait.TryGetValue(id, out var p) ? p : null;
+            if (string.IsNullOrEmpty(rel) || galleryRoot == null) { thumbMissing.Add(id); return null; }
+            string path = Path.Combine(galleryRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(path)) { thumbMissing.Add(id); return null; }
+            var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+            if (!tex.LoadImage(File.ReadAllBytes(path)))
+            {
+                DestroyTex(tex);
+                thumbMissing.Add(id);
+                return null;
+            }
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+            thumbTex[id] = tex;
+            TouchThumb(id);
+            return tex;
+        }
+
+        void TouchThumb(int id)
+        {
+            thumbLru.Remove(id);
+            thumbLru.Add(id);
+        }
+
+        void QueueThumb(CharEntry c)
+        {
+            if (c == null) return;
+            if (thumbTex.TryGetValue(c.id, out var t) && t != null) { TouchThumb(c.id); return; }
+            if (thumbMissing.Contains(c.id) || thumbQueued.Contains(c.id)) return;
+            thumbQueued.Add(c.id);
+            thumbQueue.Enqueue(c.id);
+            stripQueueIdle = false;
+        }
+
+        /// <summary>
+        /// 保证「首可见卡 −1 起 25 张」能出图，并在滚过 15 张后向前补一批；
+        /// 保留集 = 窗口 25 + 前向 15（正好等于驻留上限 40），窗口内的贴图永不释放。
+        /// </summary>
+        void EnsureStripWindow(int first, bool resetAnchor = false)
+        {
+            if (stripVis == null || stripVis.Count == 0) return;
+            int total = stripVis.Count;
+            first = Mathf.Clamp(first, 0, total - 1);
+            // 快速甩动：跨度超过一批预取时丢掉旧队列（否则可见卡要等旧任务解码完才轮到）
+            if (stripLastFirst >= 0 && Mathf.Abs(first - stripLastFirst) > StripPrefetchStep)
+            {
+                thumbQueue.Clear();
+                thumbQueued.Clear();
+            }
+            stripLastFirst = first;
+
+            var keep = thumbKeep;
+            keep.Clear();
+            int start = Mathf.Max(0, first - 1);
+            int end = Mathf.Min(total - 1, start + StripWarmCount - 1);
+            for (int i = start; i <= end; i++) { QueueThumb(stripVis[i]); keep.Add(stripVis[i].id); }
+
+            // 预取段：始终并入保留集（否则下一帧 keep 只装窗口 → 刚预取的 15 张被 LRU 淘汰、
+            // 滚到那里又要重解一遍，等于白做）；真正入队只在「滚过 15 张」那一刻。
+            int aheadEnd = Mathf.Min(total - 1, end + StripPrefetchStep);
+            for (int i = end + 1; i <= aheadEnd; i++) keep.Add(stripVis[i].id);
+
+            if (resetAnchor || stripScrollAnchor < 0) stripScrollAnchor = first;
+            else if (Mathf.Abs(first - stripScrollAnchor) >= StripPrefetchStep)
+            {
+                stripScrollAnchor = first;
+                for (int i = end + 1; i <= aheadEnd; i++) QueueThumb(stripVis[i]);
+            }
+
+            TrimThumbCache(keep);
+        }
+
+        /// <summary>驻留上限：只释放保留集（窗口 25 + 前向 15 = 40）之外的旧贴图，
+        /// 并把卡上 RawImage 退回占位色（回滚滚动时会重新入队）。</summary>
+        void TrimThumbCache(HashSet<int> keep)
+        {
+            if (SyncStripLoad) return;   // 同步直通是冒烟/截图路径，全量保留
+            int guard = 0;
+            while (thumbTex.Count > StripResidentCap && guard++ < 512)
+            {
+                int victim = -1;
+                for (int i = 0; i < thumbLru.Count; i++)
+                    if (!keep.Contains(thumbLru[i])) { victim = thumbLru[i]; thumbLru.RemoveAt(i); break; }
+                if (victim < 0) break;   // 保留集（≤40）全在册：等窗口移动后自然可淘汰
+                if (thumbTex.TryGetValue(victim, out var t))
+                {
+                    thumbTex.Remove(victim);
+                    if (t != null) DestroyTex(t);
+                }
+                if (stripPics.TryGetValue(victim, out var raw) && raw != null)
+                {
+                    // 贴图已销毁：RawImage 不能继续持有失效引用，退回占位色（回滚滚动时会重新入队）
+                    raw.texture = null;
+                    raw.color = StripPlaceholder;
+                }
+            }
+        }
+
+        /// <summary>按毫秒预算解码队列里的若干张；返回本帧解码张数（0 = 队列空）。
+        /// 每解一张就查一次驻留上限 —— 否则「停止滚动、队列还在消化」时只泵不 Trim，
+        /// 驻留会冲到窗口 25 + 前向 15 之外（用户口径：同一时刻最多 40 张）。</summary>
+        int PumpStripLoad(float budgetMs)
+        {
+            if (thumbQueue.Count == 0) { stripQueueIdle = true; return 0; }
+            stripClock.Restart();
+            int n = 0;
+            while (thumbQueue.Count > 0)
+            {
+                int id = thumbQueue.Dequeue();
+                thumbQueued.Remove(id);
+                var tex = LoadThumbNow(id);
+                if (stripPics.TryGetValue(id, out var raw) && raw != null)
+                {
+                    if (tex != null) { raw.texture = tex; raw.color = Color.white; }
+                    else raw.color = StripPlaceholder;
+                }
+                n++;
+                if (thumbTex.Count > StripResidentCap) TrimThumbCache(thumbKeep);
+                if (stripClock.ElapsedMilliseconds >= budgetMs) break;
+            }
+            if (thumbQueue.Count == 0) stripQueueIdle = true;
+            return n;
+        }
+
+        /// <summary>首可见卡序号（按 ScrollRect 归一化位置换算，不依赖每帧布局尺寸）。</summary>
+        int FirstVisibleStripIndex()
+        {
+            if (stripVis == null || stripVis.Count == 0) return 0;
+            int total = stripVis.Count;
+            float viewW = stripScroll != null && stripScroll.viewport != null
+                ? stripScroll.viewport.rect.width : 720f;
+            int visible = Mathf.Max(1, Mathf.CeilToInt(viewW / (StripCardW + StripCardGap)));
+            int maxFirst = Mathf.Max(0, total - visible);
+            float norm = stripScroll != null ? Mathf.Clamp01(stripScroll.horizontalNormalizedPosition) : 0f;
+            return Mathf.Clamp(Mathf.RoundToInt(norm * maxFirst), 0, Mathf.Max(0, total - 1));
         }
 
         // 名字带：只显示当前选中角色（最多一个）
@@ -1217,6 +1421,8 @@ namespace TkfmPlayer
             UpdateStripSelection();
             ScrollToSelected();
             UpdateSelName();
+            // 选中即把该位置周围的窗口排进队列（ScrollToSelected 已同步改好归一化位置）
+            if (!SyncStripLoad) EnsureStripWindow(FirstVisibleStripIndex(), resetAnchor: true);
             BuildGrid();
         }
 
@@ -1378,7 +1584,23 @@ namespace TkfmPlayer
                 yield return null;
             }
 
-            Refresh(true);       // ---- 重活 2：重建 215 角色/621 槽 UI（被已上屏的 loading 盖住整段冻结）
+            Refresh(true);       // ---- 重活 2：重建角色条卡壳 + 选中角色的 CG 网格（贴图分批，见 P1）
+
+            // P1：首批 25 张缩略图在 loading 覆盖下解完（上限 ~1.2 s / 40 帧），
+            // 之后剩余窗口由 Update 继续补 —— 不再出现「整屏空卡 + 没有匹配的角色」的十几秒空窗。
+            if (!SyncStripLoad)
+            {
+                int frames = 0;
+                float until = Time.realtimeSinceStartup + StripOpenWaitMs / 1000f;
+                while (thumbQueue.Count > 0 && frames < StripOpenWaitFrames
+                       && Time.realtimeSinceStartup < until)
+                {
+                    PumpStripLoad(6f);
+                    LastOpenFrameYields++;
+                    frames++;
+                    yield return null;
+                }
+            }
 
             // ② 若阈值直到 Refresh 这个阻塞帧之后的下一帧才跨过，Show 会在这里的某一帧
             //    触发；沉降帧保证 Show 之后至少还有 ≥2 次帧尾渲染，loading 才轮到 Hide。
@@ -1466,6 +1688,17 @@ namespace TkfmPlayer
                 dirty = false;
                 Refresh(true);
             }
+            // P1：滚动窗口 + 按帧预算补缩略图（每帧 4ms，滚动不卡顿）。
+            // Open 协程未跑完时由它自己泵首批（6ms/帧），这里让路，避免同一帧双泵（10ms）。
+            if (openRoutine == null)
+            {
+                if (stripVis != null && stripVis.Count > 0)
+                {
+                    int first = FirstVisibleStripIndex();
+                    if (first != stripLastFirst) EnsureStripWindow(first);
+                }
+                if (!stripQueueIdle) PumpStripLoad(StripFrameBudgetMs);
+            }
             if (mainRect != null && Mathf.Abs(mainRect.rect.width - lastMainWidth) > 2f)
             {
                 lastMainWidth = mainRect.rect.width;
@@ -1478,6 +1711,8 @@ namespace TkfmPlayer
         {
             foreach (var t in texCache.Values) if (t != null) Destroy(t);
             texCache.Clear();
+            foreach (var t in thumbTex.Values) if (t != null) DestroyTex(t);
+            thumbTex.Clear(); thumbLru.Clear(); thumbQueued.Clear(); thumbQueue.Clear();
             foreach (var s in spriteCache.Values) if (s != null) Destroy(s);
             spriteCache.Clear();
             if (canvasGo != null) Destroy(canvasGo);
@@ -1486,6 +1721,12 @@ namespace TkfmPlayer
         static void DestroyNow(GameObject go)
         {
             if (Application.isPlaying) Destroy(go); else DestroyImmediate(go);
+        }
+
+        static void DestroyTex(Texture2D tex)
+        {
+            if (tex == null) return;
+            if (Application.isPlaying) Destroy(tex); else DestroyImmediate(tex);
         }
 
         // ================================================================ 测试/诊断接口
@@ -1503,13 +1744,47 @@ namespace TkfmPlayer
         public int PopupPropCount => dlgProp.Count;
         public int PopupRareCount => dlgRare.Count;
         public string PopupSearchText => popupSearch != null ? popupSearch.text : null;
-        public int LoadedTextureCount => texCache.Count(t => t.Value != null);
+        public int LoadedTextureCount => texCache.Count(t => t.Value != null) + ThumbTexCount;
+        public int ThumbTexCount => thumbTex.Count(t => t.Value != null);
+        public int ThumbPending => thumbQueue.Count;
+        public int StripCardsWithTexture => stripPics.Count(kv => kv.Value != null && kv.Value.texture != null);
         public int ActiveElement => activeElement;
         public int ActiveRarity => activeRarity;
         public int ActiveKind => activeKind;
         public string Query => query;
 
         public void SelectCharacter(int id) => Select(id);
+
+        /// <summary>冒烟专用：清空缩略图缓存（含“缺失”标记、队列与卡上引用），
+        /// 用于断言分批路径真的在解码。</summary>
+        public void ClearThumbCacheForTest()
+        {
+            foreach (var t in thumbTex.Values) if (t != null) DestroyTex(t);
+            thumbTex.Clear();
+            thumbLru.Clear();
+            thumbMissing.Clear();
+            thumbQueued.Clear();
+            thumbQueue.Clear();
+            thumbKeep.Clear();
+            stripQueueIdle = true;
+            stripLastFirst = -1;
+            stripScrollAnchor = -1;
+            foreach (var kv in stripPics)
+            {
+                if (kv.Value == null) continue;
+                kv.Value.texture = null;
+                kv.Value.color = StripPlaceholder;
+            }
+        }
+
+        /// <summary>冒烟专用：把队列泵到空（或解到 max 张为止），返回解码张数。
+        /// 运行时由 Update 按帧预算驱动，这里只给 edit-mode 的异步路径断言用。</summary>
+        public int PumpStripForTest(int max = 1000)
+        {
+            int n = 0;
+            while (thumbQueue.Count > 0 && n < max) n += PumpStripLoad(0f);   // 预算 0 = 每次只解 1 张
+            return n;
+        }
 
         public void ApplyFilter(int element, int rarity, int kind, string q)
         {

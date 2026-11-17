@@ -70,6 +70,31 @@ public static class CgGallerySmoke
             Check("textures-loaded", gallery.LoadedTextureCount >= 210, gallery.LoadedTextureCount);
             Check("grid-nonempty", gallery.GridCardCount == 3, gallery.GridCardCount);
 
+            /* 【2026-11-17 P1】缩略图分批装载：
+             * 上面这一轮是 edit-mode 同步直通（全量解码，兼容旧断言）；这里强制走异步窗口路径，
+             * 断言「只解窗口 25 张 → 手动泵完 → 命中缓存不再重解」，再切回同步恢复全量缓存。 */
+            Check("thumb-sync-all", gallery.ThumbTexCount >= 210, gallery.ThumbTexCount);
+            gallery.ForceStripAsync = true;
+            gallery.ClearThumbCacheForTest();
+            gallery.SelectCharacter(10088);
+            Check("thumb-window-queued", gallery.ThumbPending == 25, gallery.ThumbPending);
+            Check("thumb-not-all-loaded", gallery.ThumbTexCount == 0 && gallery.StripCardsWithTexture == 0,
+                $"tex={gallery.ThumbTexCount} cards={gallery.StripCardsWithTexture}");
+            gallery.PumpStripForTest();
+            Check("thumb-window-loaded",
+                gallery.ThumbPending == 0 && gallery.ThumbTexCount == 25 && gallery.StripCardsWithTexture == 25,
+                $"pending={gallery.ThumbPending} tex={gallery.ThumbTexCount} cards={gallery.StripCardsWithTexture}");
+            // 驻留上限 40：连跳到两个远端角色（各自 25 张窗口 + 15 张前向预取），
+            // 解码队列消化期间也必须 Trim（否则停下滚动时会冲到 ~80 张 / 40MB）。
+            gallery.SelectCharacter(10117);
+            gallery.PumpStripForTest();
+            gallery.SelectCharacter(10802);
+            gallery.PumpStripForTest();
+            Check("thumb-resident-cap", gallery.ThumbTexCount <= 40, gallery.ThumbTexCount);
+            gallery.ForceStripAsync = false;
+            gallery.ApplyFilter(0, 0, 0, "");        // Refresh(true) 重建条带 → 同步直通重新解满
+            Check("thumb-restore-sync", gallery.ThumbTexCount >= 210, gallery.ThumbTexCount);
+
             // 布局：标题在顶部；主区→筛选按钮带→角色条自上而下不重叠（搜索/筛选已并入弹窗）
             var rects = gallery.LayoutRects();
             foreach (var kv in rects)

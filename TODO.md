@@ -438,6 +438,95 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
 - 回归：`CgUpdateImportSmoke` **42/42 ALL PASS**（设置页入口未受影响）。
 - 遗留：APK 仍带 `Assets/StreamingAssets` 的 alpha_tex + cg10009.bundle 约 8.9 MB 测试资产（未清）。
 
+## 图鉴/加载性能优化（2026-11-17 登记，**未改代码**）
+
+来源：全量 `tkfm.zip`（1830 bundle / 7.5 GB）在 MuMu 上整包导入后的实机观察。
+
+### P1 图鉴角色条带分批异步加载（P1+P2 合并实现）
+
+- 状态：**已实现（2026-11-17），edit-mode 冒烟 50/50 全过；实机待复测**。
+- 实测现象：`[gallery] open` 16:23:08 → 16:23:13 截图仍是空卡（卡面区 mean 42.9 / σ22.8，
+  文案「没有匹配的角色」）→ 16:23:25 才出图（mean 97.5 / σ58.8）。**每次打开都约 17 s**，
+  不是首次特有。
+- 定位：`CgGallery.BuildStrip`（CgGallery.cs:853）一次为 212 个角色建卡并同步
+  `LoadTex(c.portrait)`（`File.ReadAllBytes` + `Texture2D.LoadImage`，256×512 PNG ≈170 KB/张）；
+  `Refresh(true)` 在 `Open` 协程里仍是一整段同步重活，`CgLoadingUi` 的 scope 能提示但减不了负；
+  `ReleaseForGallery` 每次清 PNG 缓存 → 每次打开重新解码。
+- 目标行为（用户 2026-11-17 口径）：
+  1. 默认只显示「选中角色对应的 CG 预览图 + 25 个角色缩略图 + 卡框/文字样式」；
+  2. 滑动时每滚过 15 个角色缩略图，预加载接下来的 15 个；
+  3. 同一时刻最多 40 个角色缩略图在解码/上传；
+  4. 打开瞬间保留上一帧画面 + 明确 loading，消除「空卡 17 秒」。
+- 实现（`CgGallery.cs`）：
+  - 卡壳（底板 / 属性竖线 / 职业图标 / 稀有度字样）仍一次建满 → 布局、滚动、点击选人、
+    `StripCardCount` 与旧行为完全一致；**只有立绘贴图**改按窗口解码；
+  - `stripVis` = 最近一次 `BuildStrip` 的顺序；`FirstVisibleStripIndex()` 用
+    `stripScroll.horizontalNormalizedPosition × (总数 - 一屏卡数)` 换算首可见卡（卡距 137）；
+  - `EnsureStripWindow(first)`：窗口 = 首可见卡 −1 起 25 张；`|first − anchor| ≥ 15` 时
+    再向前补 15 张；快速甩动跨度 > 25 张时丢弃旧队列，避免可见卡排在旧任务后面；
+  - `PumpStripLoad(4ms)`：`Update` 每帧按毫秒预算解码（一张一帧级别），滚动手感不受影响；
+  - `thumbTex` 跨次保留（关闭图鉴不清）+ LRU，驻留上限 40 张（≈20 MB RGBA），
+    超出只释放窗口外的旧贴图并把卡面退回占位色；
+  - `Open()` 在 loading 覆盖下最多等 1.2 s / 40 帧把首批解完（`StripOpenWaitMs`），
+    之后剩余窗口由 `Update` 续，不再出现整屏空卡；
+  - 同步直通：`SyncStripLoad = ForceStripSync || (!isPlaying && !ForceStripAsync)`，
+    edit-mode 冒烟/截图（`CgGalleryShot`）行为与旧实现一字不差。
+- 冒烟（`CgGallerySmoke` 45 → **50/50 ALL PASS**，新增 5 项）：
+  `thumb-sync-all 212` / `thumb-window-queued 25` / `thumb-not-all-loaded tex=0 cards=0` /
+  `thumb-window-loaded tex=25 cards=25` / `thumb-restore-sync 212`；`CgHomeSmoke` 也 ALL PASS。
+- 风险与后手：`LoadTex` 仍把 miss 缓存成 null（预览/UI 用），缩略图侧另用 `thumbMissing`
+  区分「未加载」与「确认缺失」；驻留上限 40 若在真机上仍嫌内存高，可下调到 30（窗口 25 + 预取 5）。
+- 验收（实机）：MuMu 打开图鉴 ≤1 s 出现前 25 张卡（loading 覆盖）、滚到第 200 张不卡；
+  `CgGallerySmoke`/`CgHomeSmoke` 不回归；真机复测。
+
+### P2 角色/CG 装载占位提示
+
+- 现状：角色鉴赏 `ShowChar` 装 cb bundle（全量 310 个包，单包 5 MB 级）期间左画布是空的；
+  CG 起播预载页面时同款。
+- 目标：装载期间显示「正在加载立绘 / 正在加载页面…」占位（复用 `CgLoadingUi` scope，
+  不新增 UI 类），**与「缺少页面 / cb 回退兜底」提示并存**，不互相覆盖。
+
+### P3 导入只导一种语言（默认 sc；换语言 = 重新导入）
+
+- 用户 2026-11-17 更正口径：**运行时本来就是单语言**（`CgData.LoadText(lang)` 只读
+  `text/<lang>.json`，切语言 `CgRunner.cs:569` 才换一份），所以缺的不是"加载"而是"生成"——
+  管线默认写 5 语言（748 440 条 / 61 MB / 设备约 20 s）。
+- 定稿做法：导入期**只生成/落盘一种语言**（大概率只用中文 `sc`）；别的语言不做增量补，
+  而要换语言就换整包重新导入。
+- 附带登记（**大概率不用做**）：设置页「语言」切换保留 UI 不动；真要支持也优先做
+  "提示需重新导入"，不做事后现场生成。
+- 注意：`text/charnames_<lang>` 与 gallery 标题（FemdomStr/sc 真值）不受影响。
+- 验收：全量导入缩短；`text/` 初装只有 sc；sc 下对白/角色名/标题正确。
+
+### P4 音频名表免整包装载（方案已定，2026-11-17）
+
+- 事实：sound 808 个（2.21 GiB）+ bgm 31 个（0.24 GiB）= **839 包 / 2.45 GiB**；
+  `StageAudio` 逐个 `OpenBundle`（`File.ReadAllBytes` 整文件读入 + 剥 1 字节前缀 +
+  `LoadFromMemory`）**只为 `GetAllAssetNames()`**，是全量导入 28 分钟里的大头。
+- 关键结论（不变）：索引期装载与播放路径**完全独立**——播放走
+  `CgAudioSys.LoadClipFromBundle`，按表里的 `<bundleFile>/<assetName>` 单独装载那一个包；
+  索引表只是 name→(bundle, asset) 映射。但**表不能省**：缺条目 = 查不到 rel = 真静音。
+- 定稿方案（按代价从低到高，逐级验收，后一级不满意再不启用前一级）：
+  1. **先量**：`StageAudio` 已有"16 包一行"进度；给每包加 Stopwatch 并把
+     `audio_ms` 写进 `pipeline_report.json`，先确认音频阶段在整段里的真实占比
+     （上一轮 28 分钟是整段，未拆分）。
+  2. **免"整文件读入"**（主改，零正确性风险）：`OpenBundle` 改 `FileStream` → `Seek(1)` →
+     `AssetBundle.LoadFromStream(stream)`（LZ4 按需解压，只碰目录块），名字仍走
+     `GetAllAssetNames()`、归一仍走 `Path.GetFileNameWithoutExtension` ⇒ 名表天然逐条不变；
+     装载失败逐包回退现有 `LoadFromMemory` 路径。
+     顺带：`Crc32File` 现在是 `fs.ReadByte()` 逐字节（2.45 GiB 又走一遍），改 64 KiB 缓冲读，
+     CRC 值不变。
+  3. **只解目录**（仅当 2 仍不达标，目标：音频阶段 < 2 min）：自写 UnityFS 头 + `BlockInfo`
+     + SerializedFile 目录读取，只取内建类 142（AssetBundle）的 `m_Container` 名字表——
+     **不需要 typetree**（142 是固定布局，与 `CgUiSpriteExporter` 头注里"不写 typetree
+     解析器不划算"的判断不冲突），LZ4 block 解压自实现（约 60 行）；解析失败逐包回退 2。
+     风险只在名字归一（大小写/扩展名），所以启用前必须先跑"新表 vs 现有 manifest.audio
+     37 796 条逐条相等"的对比。
+- 明确不做：**不猜名字**（按 bundle 名/剧本号推导）——错一条就是真静音，导入期也发现不了。
+- 验收：① 名表与现有 37 796 条逐条相等；② 音频阶段耗时改前/改后对比；
+  ③ 随机抽 20 条语音实播（台词 `se<id>_jp` + 音效 `se<id>` 各占一半）；
+  ④ 重导幂等（CRC 跳过仍生效）。
+
 ## 记录约定
 
 - 本文件只登记问题与需求，不写未经实测的根因结论。
