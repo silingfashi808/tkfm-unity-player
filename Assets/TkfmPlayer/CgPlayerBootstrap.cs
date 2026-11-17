@@ -288,10 +288,28 @@ namespace TkfmPlayer
 
             while (true)
             {
-                // 1) 应用内只放一个按钮，点击后拉起系统内置文件选择器。
+                // 1) 选择页：原始数据包 zip（app 自己解析生成数据）或已解压的 playerdata 文件夹
                 yield return AndroidImportUi.WaitForPick(Log);
+                if (AndroidImportUi.LastCancelled) continue;   // 没有数据就启动不了，回选择页
 
-                // 2) 系统选择器选目录 → Java 侧 ContentResolver 复制到内部私有目录。
+                if (AndroidImportUi.LastChoice == "primary")
+                {
+                    // 2a) 数据包 zip：复用设置页那条 import/update 流程。空数据根时它会走
+                    //     bootstrap 分支（新建目录 → L1 全落地 → 设备端管线生成 → 结果页），
+                    //     continueBoot 让结果页说"正在继续启动"，返回后本次启动直接往下走。
+                    yield return CgUpdateImportFlow.Run(Data, Log, null, skipIntro: true, continueBoot: true);
+                    if (DataRootReady())
+                    {
+                        AndroidDataImporter.SetError(null);
+                        AndroidImportUi.Hide();
+                        yield break;
+                    }
+                    AndroidDataImporter.SetError(null);
+                    // 失败原因已经在流程的结果页给过，这里只回到选择页让用户重选。
+                    continue;
+                }
+
+                // 2b) playerdata 文件夹：系统选择器选目录 → Java 侧 ContentResolver 复制到内部私有目录。
                 AndroidDataImporter.StartSystemPicker();
                 if (!string.IsNullOrEmpty(AndroidDataImporter.Error)) yield break;
                 yield return AndroidDataImporter.WaitForResult(Log, AndroidImportUi.SetStatus);
@@ -299,9 +317,16 @@ namespace TkfmPlayer
                 if (AndroidDataImporter.LastState == "done") { AndroidImportUi.Hide(); yield break; }
                 if (AndroidDataImporter.LastState == "error") yield break;
 
-                // 用户取消选择：回到按钮页重来，不锁死。
-                AndroidImportUi.SetStatus("未选择文件夹，可重新点击按钮选择。");
+                // 用户取消选择：回到选择页重来，不锁死。
+                AndroidImportUi.SetStatus("未选择文件夹，可重新选择。");
             }
+        }
+
+        /// <summary>设备上是否已有可读的数据根（内部 playerdata + manifest.json）。</summary>
+        static bool DataRootReady()
+        {
+            try { CgData.ResolveDataRoot(); return true; }
+            catch { return false; }
         }
 
         void ShowFatal(string msg)
