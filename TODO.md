@@ -527,7 +527,7 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
 ### 定位（代码层证据已核实；根因结论待实机 A/B 最终确认）
 
 - F5b（e3578dc）把句语音/op30 3D 化（spatialBlend=1、min 0.2/max 1.0、CustomRolloff），
-  且 listener 每帧被搬到 CG 相机位置（CgRunner.cs:160 → CgAudioSys.Tick :899，相机恒
+  且 listener 每帧被搬到 CG 相机位置（CgRunner.cs:160 → CgAudioSys.Tick :911，相机恒
   (mx,my,-100)）；全工程无 dopplerLevel/pitch 写入 → 多普勒默认 1.0（AudioManager
   Doppler Factor=1）全程生效。
 - 音源挂 Voice_XX（世界 z≈pushZ）而听者 z 恒 -100，连线几乎沿 z 轴：op21/26 的

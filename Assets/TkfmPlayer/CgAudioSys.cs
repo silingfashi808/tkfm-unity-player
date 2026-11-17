@@ -15,7 +15,7 @@
 // op31 真值恒 2D（AudioSys.mSoundBox 根 + is3D=0）不动。listener 每帧平移到 CG 相机
 // 位置（AudioSys.UpdatePos 真值行为）。曲线与参数真值见类头 F5b 注释与 dump_cg_voicepos.py。
 // 【F5c 2026-11-17】3D 源一律 dopplerLevel=0（NewSource）。实机（MuMu）在运镜中听到
-// "氦气音 / 音调扫变后语音提前消失"：listener 每帧被搬到相机 (mx,my,-100)（Tick :899），
+// "氦气音 / 音调扫变后语音提前消失"：listener 每帧被搬到相机 (mx,my,-100)（Tick :911），
 // 音源挂 Voice_XX（世界 z≈pushZ），听者↔音源连线几乎沿 z 轴——op21/26 的 push 补间速度
 // 几乎 1:1 落在径向（语料 9726 条复算 p90=152 u/s → pitch≈1.8，17.6% ≥100 u/s、3.2% 超音速
 // = pitch 钳 3 一句台词 0.33s 播完，听感"提前消失"；pan 补间 p99=273 u/s 按相机-音源 x/y 距
@@ -844,7 +844,7 @@ namespace TkfmPlayer
                 src.spatialBlend = 1f;
                 src.minDistance = 0.2f;
                 src.maxDistance = 1f;
-                src.dopplerLevel = 0f;   // 【F5c】实机氦气音/提前消失根因（见类头 F5c 注释）：2D 源不吃 doppler，3D 一律关
+                src.dopplerLevel = 0f;   // 【F5c】实机氦气音/提前消失的定位修复（根因结论待实机 A/B 终验，见类头 F5c 注释）：2D 源不吃 doppler，3D 一律关
                 if (rollOff)
                 {
                     src.rolloffMode = AudioRolloffMode.Custom;

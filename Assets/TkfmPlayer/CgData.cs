@@ -284,23 +284,25 @@ namespace TkfmPlayer
             return allScriptIds;
         }
 
-        public void LoadText(string lang)
+        public bool LoadText(string lang)
         {
             string p = Path.Combine(webPublic, "text", lang + ".json");
             // 【P3 2026-11-17】单语言数据包只随包落盘 sc 一种对白表（管线 CgPipelineOptions.TextLang），
             // 换语言 = 换整包重新导入。缺文件时保持当前语言不动（不现场生成、也不换 Lang——
             // 否则会"名字已换语言、对白还是旧语言"混排）；设置页/调试键 L 切换安全 no-op。
+            // 返回 false = 没切成（调用方要 fail-fast 的场景自己判断，如无头批跑 CgHeadlessSession）。
             if (!File.Exists(p))
             {
                 Debug.LogWarning($"[data] text/{lang}.json 不存在（单语言数据包，当前语言 {Lang} 保持不变）");
-                return;
+                return false;
             }
-            Lang = lang;
-            var d = JObject.Parse(File.ReadAllText(p));
+            var d = JObject.Parse(File.ReadAllText(p));   // 解析失败抛异常 → Lang/textData 都保持旧值（不混排）
             var map = new Dictionary<string, string>();
             foreach (var kv in d) map[kv.Key] = kv.Value?.ToString() ?? "";
             textData = map;
+            Lang = lang;   // 全部成功后才换语言（含名字表）
             LoadCharNames();   // 名字表按语言走，切语言时要跟着换
+            return true;
         }
 
         // manifest.audio 的键是"相对 audio/ 的路径"，查表用 basename 去扩展名（同 web 的 audioKeyOf）

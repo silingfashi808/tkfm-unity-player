@@ -742,7 +742,7 @@ namespace TkfmPlayer
             {
                 langIdx = (langIdx + 1) % Langs.Length;
                 Runner.SetLang(Langs[langIdx]);
-                Log($"[lang] {Langs[langIdx]}");
+                Log($"[lang] {Langs[langIdx]}（实际 {Data.Lang}）");   // P3 单语言包上切缺失语言会 no-op，日志别撒谎
             }
             if (Input.GetKeyDown(KeyCode.V)) CycleAspect();
             if (Input.GetKeyDown(KeyCode.S)) TakeShot(Path.GetTempPath(), "manual");

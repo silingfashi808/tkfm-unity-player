@@ -56,7 +56,16 @@ namespace TkfmPlayer
             Data = new CgData();
             try { Data.LoadManifest(); }
             catch (Exception e) { Fatal = "manifest 加载失败: " + e.Message; return; }
-            try { Data.LoadText(Lang); }
+            // 【P3】LoadText 缺语言文件现在是安全 no-op（返回 false）——无头批跑必须 fail-fast：
+            // 否则 --lang jp 在单语言数据根上会静默产出全"未收录文本"的垃圾校验物还 exit 0。
+            try
+            {
+                if (!Data.LoadText(Lang))
+                {
+                    Fatal = $"text 加载失败: text/{Lang}.json 不存在（P3 单语言数据包只带 {Data.Lang}）";
+                    return;
+                }
+            }
             catch (Exception e) { Fatal = "text 加载失败: " + e.Message; return; }
 
             var font = CgPlayerBootstrap.LoadUiFont();

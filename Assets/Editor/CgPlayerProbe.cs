@@ -1209,6 +1209,8 @@ public static class CgPlayerProbe
                   Mathf.Abs(src3d.minDistance - 0.2f) < 1e-5f, $"min={src3d.minDistance}");
             Check("F5b maxDistance=1.0（SoundBox.Awake @0x24fa5fc）",
                   Mathf.Abs(src3d.maxDistance - 1f) < 1e-5f, $"max={src3d.maxDistance}");
+            Check("F5c dopplerLevel=0（运镜多普勒→氦气音/提前消失的修复，见 CgAudioSys 类头 F5c）",
+                  Mathf.Abs(src3d.dopplerLevel - 0f) < 1e-5f, $"doppler={src3d.dopplerLevel}");
             Check("F5b rolloffMode=Custom（SetCustomRollOff @0x24fadf4 mov w1,#2）",
                   src3d.rolloffMode == AudioRolloffMode.Custom, $"mode={src3d.rolloffMode}");
             var curve = src3d.GetCustomCurve(AudioSourceCurveType.CustomRolloff);

@@ -63,8 +63,12 @@ public static class CgDevicePipelineSmoke
                 try { File.Delete(Path.Combine(DataRoot, stale)); } catch { }
             // 【P3】初装语义：清掉上轮遗留的 text/（旧跑残留的 jp/tc/en/kr.json 会掩盖
             // "初装只落盘 sc"断言；charnames 是否全语言由管线本轮产出判）
-            var textDir = Path.Combine(DataRoot, "text");
-            if (Directory.Exists(textDir)) Directory.Delete(textDir, true);
+            try
+            {
+                var textDir = Path.Combine(DataRoot, "text");
+                if (Directory.Exists(textDir)) Directory.Delete(textDir, true);
+            }
+            catch (Exception e) { Debug.LogWarning("[pipe-smoke] text/ 清理失败（state 也可能没删掉，幂等路径会接管）: " + e.Message); }
 
             // 跑管线（协程手动泵；batchmode 无帧循环，yield null 直接继续）
             var report = new CgPipelineReport();

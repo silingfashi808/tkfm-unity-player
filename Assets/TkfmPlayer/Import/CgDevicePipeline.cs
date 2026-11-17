@@ -608,6 +608,11 @@ namespace TkfmPlayer
         {
             var files = fams.TryGetValue("stringdata", out var l) ? l : new List<string>();
             if (files.Count == 0) { report.Warnings.Add("缺 stringdata：对白/名字/房间标题缺失"); yield break; }
+            // 【P3】TextLang 是导入期口径，运行时 CgData.Lang 恒 "sc"——两者错位 = 设备端空对白。
+            // 目前没有任何调用方改 TextLang；真要出非 sc 包，必须连 CgData.Lang 一起动。
+            if (opt.TextLang != "sc")
+                report.Warnings.Add($"TextLang={opt.TextLang} ≠ 运行时默认 sc（CgData.Lang 固定 sc）——" +
+                                    "该包导入后设备端对白为空，确认真的要出非 sc 整包并同步改运行时");
 
             var bin = new Dictionary<string, byte[]>();     // asset 名 → bytes
             foreach (var f in files)
