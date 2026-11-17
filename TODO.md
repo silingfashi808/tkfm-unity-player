@@ -412,6 +412,32 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
 ④ 并行写码期 A 违规跑过 Unity 冒烟、与 C 中间态撞过一次全工程编译失败，最终数字以
 主代理统一重跑为准。
 
+## 首次启动导入：zip / 文件夹两条路（2026-11-17）
+
+- 背景：设备端解析管线（11-15）已经能「只传原始 bundle → 自解析 → 播放」，但入口只在设置页；
+  而设置页要等 `manifest.json` 加载成功才会建（`CgPlayerBootstrap.cs:124` 失败即 `yield break`）。
+  实机清空数据后实测：首启页只有一个「选择文件夹」按钮，Java 侧硬校验 `manifest.json`
+  （`TkfmTreePicker.java.txt:239`），纯原始包（`files/data/*.bundle`，无 manifest）**根本进不来**。
+- 状态：**已实现并 MuMu 实测通过（2026-11-17）**。
+- 改动：
+  - `AndroidImportUi.WaitForPick` 改二选一页（`WaitForChoice` + 次按钮）：主「选择数据包 zip」/
+    次「选择 playerdata 文件夹」；单按钮页 `WaitForIntro` 会显式隐藏次按钮。
+  - `CgPlayerBootstrap.RunDeviceDataImport`：zip 分支直接复用 `CgUpdateImportFlow.Run`
+    （`skipIntro: true` 避免第二张引导页，`continueBoot: true` 让结果页说"正在继续启动…"）；
+    空数据根走它已有的 bootstrap 分支（L1 全落地 → 管线 → 结果页），返回后
+    `DataRootReady()` 为真就**继续本次启动**，不用重启。
+  - `CgUpdateRuntimeProbe` 在无数据根时直接跳过（以前冷启必记一条 FileNotFoundException）。
+- MuMu 实测（1080×1920 / GLES3 / 清空数据后）：
+  - 小包（avgdata+stringdata+maindata+cg10001+cgshare，39.7 MB）：复制→落地 5 包→管线
+    剧本 2274 / 文本 748440×5 / 图鉴 212 角色 621 CG / UI 种子 53 → 点完成→**直接进首页**。
+  - 原始包 `raw_assets_test.zip`（692 MB / 110 包）：家族 cg=2 cb=4 charpics=35 cgpack=17
+    avgbg=12 uis=1 sound=4 bgm=31 → 页索引 +4（cg10111/10112/10911/10912）、缩略图 486、
+    原生预览 626、avgbg 166、音频名 334，全段 2 分 49 秒（14:06:04→14:08:53）。
+  - 播放验证：图鉴点角色 10011 → `play savg10111` → `bundle cg10011…loaded` →
+    `[page]`/prefab `cg10112` 正常，CG 区白度 3.4%（无白屏）、材质走游戏原 shader。
+- 回归：`CgUpdateImportSmoke` **42/42 ALL PASS**（设置页入口未受影响）。
+- 遗留：APK 仍带 `Assets/StreamingAssets` 的 alpha_tex + cg10009.bundle 约 8.9 MB 测试资产（未清）。
+
 ## 记录约定
 
 - 本文件只登记问题与需求，不写未经实测的根因结论。
