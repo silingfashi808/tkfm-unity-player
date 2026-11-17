@@ -42,13 +42,17 @@ namespace TkfmPlayer
         static long progressDone, progressTotal, progressLanded;
         static volatile string lastLog = "";
         static Exception workerError;
+        static bool continueBootHint;   // 本次流程是"接着启动"（首次导入）而非"重启后生效"（设置页）
 
-        /// <summary>设置页入口。onDone 在所有终态（完成/失败/取消）后回调一次。</summary>
-        public static IEnumerator Run(CgData data, Action<string> log, Action onDone = null)
+        /// <summary>设置页入口。onDone 在所有终态（完成/失败/取消）后回调一次。
+        /// skipIntro：首次启动选择页已经说明过一轮，不再弹第二张引导页；
+        /// continueBoot：导入完要接着启动（不是设置页那种"重启后生效"），结果页文案随之改写。</summary>
+        public static IEnumerator Run(CgData data, Action<string> log, Action onDone = null,
+                                      bool skipIntro = false, bool continueBoot = false)
         {
             try
             {
-                yield return RunInner(data, log);
+                yield return RunInner(data, log, skipIntro, continueBoot);
             }
             finally
             {
@@ -56,13 +60,13 @@ namespace TkfmPlayer
             }
         }
 
-        static IEnumerator RunInner(CgData data, Action<string> log)
+        static IEnumerator RunInner(CgData data, Action<string> log, bool skipIntro, bool continueBoot)
         {
             // 安全网：意外异常/协程被外部停止时也要撤掉覆盖层（正常终态各分支已自行 Hide，
             // 这里重复 Hide 是幂等的）。迭代器只在 try-finally 里允许 yield，所以包一层。
             try
             {
-                yield return RunInnerBody(data, log);
+                yield return RunInnerBody(data, log, skipIntro, continueBoot);
             }
             finally
             {
@@ -70,16 +74,20 @@ namespace TkfmPlayer
             }
         }
 
-        static IEnumerator RunInnerBody(CgData data, Action<string> log)
+        static IEnumerator RunInnerBody(CgData data, Action<string> log, bool skipIntro, bool continueBoot)
         {
             bool isAndroid = Application.platform == RuntimePlatform.Android;
+            continueBootHint = continueBoot;   // 结果页文案（FinishPage）用
 
             // 1) 引导页（Esc = 取消整个流程）
-            yield return AndroidImportUi.WaitForIntro(IntroText, "选择数据包", log);
-            if (AndroidImportUi.LastCancelled)
+            if (!skipIntro)
             {
-                AndroidImportUi.Hide();
-                yield break;
+                yield return AndroidImportUi.WaitForIntro(IntroText, "选择数据包", log);
+                if (AndroidImportUi.LastCancelled)
+                {
+                    AndroidImportUi.Hide();
+                    yield break;
+                }
             }
 
             // 2) 选 zip。Android 走 SAF（Java 复制到内部暂存），编辑器走 OpenFilePanel（用原文件）
@@ -406,6 +414,9 @@ namespace TkfmPlayer
         /// <summary>终态页（结果/失败）：一个「完成」按钮收尾并清理暂存包。</summary>
         static IEnumerator FinishPage(string summary, Action<string> log, string stagedZip, bool deleteStaged)
         {
+            if (continueBootHint)
+                summary = summary.Replace("请重启播放器后生效", "正在继续启动…")
+                                 .Replace("如内容有变请重启播放器", "正在继续启动…");
             yield return AndroidImportUi.WaitForIntro(summary, "完成", log);
             AndroidImportUi.Hide();
             if (deleteStaged && !string.IsNullOrEmpty(stagedZip))
