@@ -262,19 +262,7 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
   [CgRunner.cs:466](file:///D:/Unity/exp/p3895/Assets/TkfmPlayer/CgRunner.cs#L466)（冻结/恢复）、
   [CgSettingsUi.cs:191](file:///D:/Unity/exp/p3895/Assets/TkfmPlayer/CgSettingsUi.cs#L191)（已删 BtnBack）。
 
-### F3 提供帧率选择（30 / 60 / 120）
-- 30、60、120 fps 三档可选。
-- 120 是游戏原本没有的档位，但理论上可通过 `Application.targetFrameRate` 实现（需确认设备屏幕刷新率与 Unity 在该机型上的实际上限）。
-- 状态：**已实现（2026-11-14，PC 侧验收）**。首页设置子页「帧率」三段按钮（默认 60），
-  `vSyncCount=0 + Application.targetFrameRate` 应用（vsync 开启时 targetFrameRate 不生效），
-  持久化 `tkfm.cg.player.v1.fps`；应用时日志打 `target / screenRefresh`，配合 HUD fps 读数
-  即真机验证 120 档的手段（真机实测待做）。
 
-### F4 新增配置：自动模式下开启/关闭「点击推进」
-- 自动播放（Auto）时，点击是否仍然推进剧本可配置。
-- 状态：**已实现（2026-11-14，PC 侧验收）**。首页设置子页「自动时点击推进」开关（默认 ON），
-  持久化 `tkfm.cg.player.v1.clickAdv`；门在 `CgRunner.Advance()`（打字补全保留、只拦"已打完→下一句"），
-  自动定时器走 `AdvanceByAutoTimer` 绕过点击门（否则 auto 会把自己拦死）。快进长按不受影响。
 
 ### F5 环绕音效对齐游戏真值
 - 反汇编定案（`work/tools/disasm_loop_voice.py` → `work/out/disasm_loop_voice/`，37 个 asm）：
@@ -364,21 +352,6 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
 - 推导非真值：显示尺寸（原版 360×108 放不进首页窄行，等比缩为 104×40.7 / 163.6×64）、
   multiplier 公式（uGUI 9-slice 反推，原版是 NGUI UISprite）、文案 30/60/120 沿用现有档位。
 
-### T3 首页系统返回 → 退出确认弹窗
-- 状态：**已实现（2026-11-15，PC 侧验收）**。
-- 实现：把 `CgDialogUi.BuildSkipConfirm` 的原版 `CanvasSkipMsg` 抽成独立 `CgConfirmPopup`
-  （几何/动画/素材/文案参数化，自带 unscaled `Update` 推进入场动画）；`CgDialogUi` 持有
-  `skipPopup` 并**一字不差保留 57 项 `SkipXxx` 转发接口**（SKIP 路径不变）；
-  `CgPlayerBootstrap` 另建首页 `exitConfirm`（「是否退出播放器」、sortingOrder=1300），
-  确定 → `QuitApp()`（真机 `Application.Quit()`，`#if UNITY_EDITOR` 只置
-  `QuitRequestedForTest` 不真退出），取消 → 隐藏。
-- `HandleInput` 前台分支抽成 `HandleForegroundInput(escDown, loadingVisible, mDown, gDown)`
-  （真机与 edit-mode 冒烟共用同一段，顺序不漂移）：退出弹窗分支排 ①，
-  **先于 `Loading.Visible`**（否则与 T4 scope loading 重叠时 Esc 关不掉）；纯首页 Esc 弹窗，
-  设置子页 Esc 仍 `CancelSettings`；Android 返回键仍每帧无条件先消费。
-- 验收：`CgDialogSmoke` **85 项 ALL PASS**（57 项 SKIP 基线 + 5 项抽离回归 + 其余）、
-  `CgHomeSmoke` **75 项**（13 项退出弹窗断言，含 `exit-esc-beats-loading` 优先级用例）。
-- 复用动机：`Runner.Dialog` 由 `EnsureDialog()` 懒建，首页阶段为 null，不能借用 SKIP 实例。
 
 ### T4 loading 扩展到任何 ≥0.3s 的加载
 - 状态：**已实现（2026-11-15，PC 侧验收；审查打回一次后二修）**。
@@ -487,6 +460,12 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
   不新增 UI 类），**与「缺少页面 / cb 回退兜底」提示并存**，不互相覆盖。
 
 ### P3 导入只导一种语言（默认 sc；换语言 = 重新导入）
+- 状态：**已实现（2026-11-18），CgDevicePipelineSmoke 全过；实机待复测**。
+  `CgPipelineOptions.TextLang="sc"`：TextData 只解析+落盘一种语言（149 688 条/1 语言，
+  sc.json 与 PC 全字典逐条相等；jp/tc/en/kr 不落盘）；charnames_<lang> 5 语言与
+  FemdomStr_sc 不受影响（冒烟断言钉死）。运行时 `CgData.LoadText` 缺语言文件 = 记
+  warning 保持当前语言（切语言安全 no-op，不现场生成）；设置页/调试键 L 的 UI 不动。
+  冒烟含"初装语义"清理（text/ 整目录删后重跑）。
 
 - 用户 2026-11-17 更正口径：**运行时本来就是单语言**（`CgData.LoadText(lang)` 只读
   `text/<lang>.json`，切语言 `CgRunner.cs:569` 才换一份），所以缺的不是"加载"而是"生成"——
@@ -499,6 +478,15 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
 - 验收：全量导入缩短；`text/` 初装只有 sc；sc 下对白/角色名/标题正确。
 
 ### P4 音频名表免整包装载（方案已定，2026-11-17）
+- 状态：**①先量 + ②免整文件读入已实现（2026-11-18），CgDevicePipelineSmoke 全过；实机待复测**。
+  实现：`OpenBundleAssetNames()` = FileStream→前缀判定（与 Stripped 同口径）→
+  `AssetBundle.LoadFromStream`（LZ4 只按需解目录块，流活到 Unload 后再 Dispose）→
+  `GetAllAssetNames()`；异常/null **逐包回退**旧 ReadAllBytes+LoadFromMemory 路径；
+  名字口径不变。`Crc32File` 改 64 KiB 缓冲读（CRC 值逐位一致）。
+  计时进 `pipeline_report.json`：`audio_ms`（整段墙钟）/`audio_crc_ms`/`audio_bundle_max_ms`
+  +`audio_slowest`。冒烟（127 包子集，1718 名）：整段 3 002 ms = CRC 2 141 + 枚举 821，
+  单包最慢 69 ms——设备端 839 包/2.45 GiB 的真实占比与收益明天实机测（audio_ms 直接可读）。
+  ③"只解目录"**未启用**（按定稿：仅当 ② 实机仍不达标再上）。
 
 - 事实：sound 808 个（2.21 GiB）+ bgm 31 个（0.24 GiB）= **839 包 / 2.45 GiB**；
   `StageAudio` 逐个 `OpenBundle`（`File.ReadAllBytes` 整文件读入 + 剥 1 字节前缀 +

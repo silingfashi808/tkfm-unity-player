@@ -35,6 +35,11 @@ namespace TkfmPlayer
         public bool SkipImages;                 // 跳过 P8/P9 图像导出（对账跑批：只验数据面）
         public bool SkipManifestPages;          // 跳过 P5 页索引补全（L2a 已跑过/对账跑批）
         public string[] Languages = { "jp", "tc", "sc", "en", "kr" };
+        /* P3（2026-11-17）：对白表（TextData，14.9 万条/语言）只解析+落盘这一种语言——
+         * 运行时本来就是单语言（CgData.LoadText 只读 text/<lang>.json），管线默认写 5 语言
+         * 是 61 MB / 设备约 20 s 的浪费；换语言 = 换整包重新导入，不做增量补。
+         * CharacterStr charnames_<lang>（几百行/语言）与 FemdomStr_sc（图鉴标题真值）不受影响。 */
+        public string TextLang = "sc";
         public int ImagesPerFrame = 6;          // GPU 导出每帧上限
         public Action<string> Log;
     }
@@ -48,6 +53,11 @@ namespace TkfmPlayer
         public int GalleryChars, GallerySlots, NativePreviews, Portraits;
         public int AudioEntries, BgmEntries, AvgbgEntries;
         public int AvgbgExported, PortraitExported, CgPreviewExported;
+        /* P4①（2026-11-17）：音频名表阶段耗时（先量后改的"量"——全量导入 28 min 里音频段
+         * 的真实占比）。AudioMs = StageAudio 整段墙钟（含 CRC + 枚举 + 写 manifest）；
+         * AudioCrcMs = 其中 839 包 × 2.45 GiB 的 CRC32 部分；AudioSlowest = 单包枚举最慢一笔。 */
+        public double AudioMs, AudioCrcMs, AudioBundleMaxMs;
+        public string AudioSlowest = "";
         public List<string> Warnings = new List<string>();
         public string Error;
         public double Seconds;
@@ -65,7 +75,9 @@ namespace TkfmPlayer
                 ["text"] = new JObject { ["entries"] = TextEntries, ["languages"] = LanguagesWritten },
                 ["gallery"] = new JObject { ["chars"] = GalleryChars, ["cgs"] = GallerySlots,
                                             ["native"] = NativePreviews, ["portraits"] = Portraits },
-                ["audio"] = new JObject { ["entries"] = AudioEntries, ["bgm"] = BgmEntries },
+                ["audio"] = new JObject { ["entries"] = AudioEntries, ["bgm"] = BgmEntries,
+                                          ["audio_ms"] = Math.Round(AudioMs), ["audio_crc_ms"] = Math.Round(AudioCrcMs),
+                                          ["audio_bundle_max_ms"] = Math.Round(AudioBundleMaxMs), ["audio_slowest"] = AudioSlowest },
                 ["avgbg"] = new JObject { ["names"] = AvgbgEntries, ["exported"] = AvgbgExported },
                 ["images"] = new JObject { ["avgbg"] = AvgbgExported, ["portraits"] = PortraitExported, ["cgpreviews"] = CgPreviewExported },
                 ["warnings"] = new JArray(Warnings),
@@ -340,6 +352,57 @@ namespace TkfmPlayer
             return ab;
         }
 
+        /* 【P4② 2026-11-17】音频名表专用：免"整文件读入"。sound+bgm 839 包 2.45 GiB，旧路径
+         * File.ReadAllBytes + LoadFromMemory 只为 GetAllAssetNames()，是全量导入 28 min 的大头。
+         * LoadFromStream 对 LZ4 包只按需解压目录块；前缀判定与 Stripped 同口径（UnityFS@1 →
+         * 偏移 1，否则偏移 0），不拷贝不读正文。名字仍走 GetAllAssetNames（小写路径）→
+         * 归一口径不变，表内容与旧路径逐条一致（冒烟 B/E 对账保证）。
+         * 注意：流必须活到 Unload 之后（Unity 对 LZ4 包保持流引用惰性读），所以 finally 里
+         * 先 Unload 再 Dispose。任何异常/返回 null → 逐包回退旧 LoadFromMemory 路径（零正确性风险）。 */
+        static List<string> OpenBundleAssetNames(string path, CgPipelineReport report)
+        {
+            string fn = Path.GetFileName(path);
+            FileStream fs = null;
+            AssetBundle ab = null;
+            try
+            {
+                fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                var head = new byte[8];
+                int got = fs.Read(head, 0, 8);
+                bool prefixed = got >= 8 && head[1] == 'U' &&
+                                Encoding.ASCII.GetString(head, 1, 7) == "UnityFS";
+                fs.Seek(prefixed ? 1 : 0, SeekOrigin.Begin);
+                ab = AssetBundle.LoadFromStream(fs);
+                if (ab != null)
+                {
+                    var names = new List<string>();
+                    foreach (var n in ab.GetAllAssetNames()) names.Add(n);
+                    return names;
+                }
+                report?.Warnings.Add("LoadFromStream 返回 null，回退 LoadFromMemory: " + fn);
+            }
+            catch (Exception e)
+            {
+                report?.Warnings.Add("LoadFromStream 异常，回退 LoadFromMemory: " + fn + " " + e.Message);
+            }
+            finally
+            {
+                if (ab != null) { try { ab.Unload(true); } catch { /* 回退路径重试 */ } }
+                if (fs != null) fs.Dispose();
+            }
+            // 回退：旧路径（整文件读入；OpenBundle 同款，warning 口径一致）
+            byte[] raw = File.ReadAllBytes(path);
+            var ab2 = AssetBundle.LoadFromMemory(CgUpdateUnpacker.Stripped(raw));
+            if (ab2 == null) { report?.Warnings.Add("LoadFromMemory 失败: " + fn); return null; }
+            try
+            {
+                var names = new List<string>();
+                foreach (var n in ab2.GetAllAssetNames()) names.Add(n);
+                return names;
+            }
+            finally { ab2.Unload(true); }
+        }
+
         /// <summary>读 bundle 内全部 TextAsset 字节（主线程；用完立刻 Unload(true)）。</summary>
         static IEnumerator PumpTextAssets(string path, Dictionary<string, byte[]> into,
                                           CgPipelineReport report, Action<string> log)
@@ -399,7 +462,7 @@ namespace TkfmPlayer
                     ["pages"] = new JObject(),
                     ["page_scripts"] = new JObject(),
                     ["audio"] = new JObject(),
-                    ["text"] = new JArray(opt.Languages),
+                    ["text"] = new JArray(opt.TextLang),   // P3：对白表只落盘一种语言
                 }.ToString(Formatting.Indented), new UTF8Encoding(false));
                 log($"{TAG} 原始数据首次导入：创建 manifest.json 骨架");
             }
@@ -567,21 +630,29 @@ namespace TkfmPlayer
                     foreach (var lang in opt.Languages)
                     {
                         // TextData_<lang>：u32 count + {u32 id, u16 len, utf8}*
-                        if (bin.TryGetValue("TextData_" + lang, out var td))
+                        // 【P3 2026-11-17】对白 JSON 只解析+落盘 opt.TextLang 一种（默认 sc；
+                        // 14.9 万条/语言是文本段的大头，5 语言 748 440 条 / 61 MB / 设备约 20 s）。
+                        // 其它语言的 TextData_<lang> 资产不解析不写盘——换语言 = 换整包重新导入。
+                        // sc 的 map 恒解析（tables.TextSc → 图鉴台词数真值，:228 消费，与落盘语言无关）。
+                        bool textLang = lang == opt.TextLang;
+                        if ((textLang || lang == "sc") && bin.TryGetValue("TextData_" + lang, out var td))
                         {
                             if (CgPacketTables.TryReadTextData(td, out var map, out var e))
                             {
-                                textEntries += map.Count;
                                 if (lang == "sc") textScLocal = map;
-                                if (!opt.ForceRedo && File.Exists(Path.Combine(textDir, lang + ".json")))
-                                    langs++;
-                                else
+                                if (textLang)
                                 {
-                                    var jo = new JObject();
-                                    foreach (var kv in map) jo[kv.Key] = kv.Value;
-                                    File.WriteAllText(Path.Combine(textDir, lang + ".json"),
-                                        jo.ToString(Formatting.None) + "\n", new UTF8Encoding(false));
-                                    langs++;
+                                    textEntries += map.Count;   // 报告口径 = 实际落盘的对白条数
+                                    if (!opt.ForceRedo && File.Exists(Path.Combine(textDir, lang + ".json")))
+                                        langs++;
+                                    else
+                                    {
+                                        var jo = new JObject();
+                                        foreach (var kv in map) jo[kv.Key] = kv.Value;
+                                        File.WriteAllText(Path.Combine(textDir, lang + ".json"),
+                                            jo.ToString(Formatting.None) + "\n", new UTF8Encoding(false));
+                                        langs++;
+                                    }
                                 }
                             }
                             else report.Warnings.Add($"TextData_{lang} 解析失败: {e}");
@@ -623,7 +694,9 @@ namespace TkfmPlayer
             tables.FemdomStr = femdomStrLocal;
             report.TextEntries = textEntries;
             report.LanguagesWritten = langs;
-            log($"{TAG} 文本表 {textEntries} 条 / {langs} 语言 · 名字表 sc={(namesScLocal?.Count ?? 0)} jp={(namesJpLocal?.Count ?? 0)} · 房间名 {(femdomStrLocal?.Count ?? 0)}");
+            var skipped = opt.Languages.Where(l => l != opt.TextLang && bin.ContainsKey("TextData_" + l)).ToList();
+            log($"{TAG} 文本表 {textEntries} 条 / {langs} 语言（P3 只落盘 {opt.TextLang}，跳过 {string.Join("/", skipped)}）" +
+                $" · 名字表 sc={(namesScLocal?.Count ?? 0)} jp={(namesJpLocal?.Count ?? 0)} · 房间名 {(femdomStrLocal?.Count ?? 0)}");
         }
 
         // ============================================================ S4 maindata
@@ -772,8 +845,15 @@ namespace TkfmPlayer
                 report.Warnings.Add("缺 sound/bgm：静音（音频名表未生成）");
                 yield break;
             }
+            // 【P4①】整段墙钟（含 CRC + 枚举 + 写 manifest）→ report.audio_ms；
+            // CRC 单独计时（839 包 2.45 GiB 的哈希本身也是成本）。先量后改：先看音频段在全量
+            // 导入里的真实占比，再决定是否上 P4③"只解目录"。
+            var stageSw = System.Diagnostics.Stopwatch.StartNew();
+            var crcSw = System.Diagnostics.Stopwatch.StartNew();
             string crcAll = HashOf(sound.Concat(bgm)
                 .Select(f => f + ":" + Crc32File(Path.Combine(bundlesDir, f)).ToString("x8")));
+            crcSw.Stop();
+            report.AudioCrcMs = crcSw.Elapsed.TotalMilliseconds;
             if (!opt.ForceRedo && crcAll == state.AudioCrcs)
             {
                 // 幂等跳过：报告口径仍按现有 manifest 名表填（结果页要显示音频名数）
@@ -782,7 +862,8 @@ namespace TkfmPlayer
                     report.AudioEntries = ex.Properties().Count(p2 => !CgData.AudioKeyOf(p2.Name).StartsWith("bgm", StringComparison.Ordinal));
                     report.BgmEntries = ex.Properties().Count() - report.AudioEntries;
                 }
-                log($"{TAG} 音频名表无变化（{report.AudioEntries + report.BgmEntries} 条），跳过");
+                report.AudioMs = stageSw.Elapsed.TotalMilliseconds;
+                log($"{TAG} 音频名表无变化（{report.AudioEntries + report.BgmEntries} 条），跳过（CRC {crcSw.Elapsed.TotalMilliseconds:F0}ms）");
                 yield break;
             }
 
@@ -794,20 +875,26 @@ namespace TkfmPlayer
 
             var entries = new List<(string bundle, string asset)>();
             var bundles = sound.Concat(bgm).ToList();
+            double bundleMs = 0, bundleMaxMs = 0; string slowest = "";
             for (int i = 0; i < bundles.Count; i++)
             {
-                var ab = OpenBundle(Path.Combine(bundlesDir, bundles[i]), report);
-                if (ab == null) continue;
-                try
+                // 【P4②】LoadFromStream 免整文件读入（失败逐包回退 LoadFromMemory），见方法注释
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var names = OpenBundleAssetNames(Path.Combine(bundlesDir, bundles[i]), report);
+                sw.Stop();
+                if (names == null) continue;
+                bundleMs += sw.Elapsed.TotalMilliseconds;
+                if (sw.Elapsed.TotalMilliseconds > bundleMaxMs)
                 {
-                    foreach (var n in ab.GetAllAssetNames())
-                    {
-                        string asset = Path.GetFileNameWithoutExtension(n);
-                        if (asset.Length == 0 || existingKeys.Contains(asset)) continue;
-                        entries.Add((bundles[i], asset));
-                    }
+                    bundleMaxMs = sw.Elapsed.TotalMilliseconds;
+                    slowest = bundles[i];
                 }
-                finally { ab.Unload(true); }
+                foreach (var n in names)
+                {
+                    string asset = Path.GetFileNameWithoutExtension(n);
+                    if (asset.Length == 0 || existingKeys.Contains(asset)) continue;
+                    entries.Add((bundles[i], asset));
+                }
                 if ((i & 15) == 15) { log($"{TAG} 音频名表 {i + 1}/{bundles.Count}"); yield return null; }
             }
 
@@ -819,7 +906,10 @@ namespace TkfmPlayer
             report.AudioEntries = entries.Count(e => !e.asset.StartsWith("bgm", StringComparison.Ordinal));
             report.BgmEntries = entries.Count - report.AudioEntries;
             state.AudioCrcs = crcAll;
-            log($"{TAG} 音频名表 +{entries.Count}（bundle 名表，时长装载后取）");
+            report.AudioBundleMaxMs = bundleMaxMs;
+            report.AudioSlowest = slowest.Length > 0 ? $"{slowest} {bundleMaxMs:F0}ms" : "";
+            report.AudioMs = stageSw.Elapsed.TotalMilliseconds;
+            log($"{TAG} 音频名表 +{entries.Count}（bundle 名表，时长装载后取；整段 {stageSw.Elapsed.TotalMilliseconds:F0}ms = CRC {crcSw.Elapsed.TotalMilliseconds:F0} + 枚举 {bundleMs:F0}）");
             File.WriteAllText(manPath, man.ToString(Formatting.Indented), new UTF8Encoding(false));
         }
 
@@ -1118,13 +1208,17 @@ namespace TkfmPlayer
 
         static uint Crc32File(string path)
         {
+            // 【P4②】64 KiB 缓冲读——原 fs.ReadByte() 逐字节对 2.45 GiB 语料慢一个数量级；
+            // 表/顺序不变，CRC 值逐位一致。
             try
             {
                 using (var fs = File.OpenRead(path))
                 {
                     uint c = 0xFFFFFFFFu;
-                    int b;
-                    while ((b = fs.ReadByte()) >= 0) c = CrcTable[(c ^ (byte)b) & 0xFF] ^ (c >> 8);
+                    var buf = new byte[65536];
+                    int n;
+                    while ((n = fs.Read(buf, 0, buf.Length)) > 0)
+                        for (int i = 0; i < n; i++) c = CrcTable[(c ^ buf[i]) & 0xFF] ^ (c >> 8);
                     return c ^ 0xFFFFFFFFu;
                 }
             }

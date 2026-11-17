@@ -286,8 +286,16 @@ namespace TkfmPlayer
 
         public void LoadText(string lang)
         {
-            Lang = lang;
             string p = Path.Combine(webPublic, "text", lang + ".json");
+            // 【P3 2026-11-17】单语言数据包只随包落盘 sc 一种对白表（管线 CgPipelineOptions.TextLang），
+            // 换语言 = 换整包重新导入。缺文件时保持当前语言不动（不现场生成、也不换 Lang——
+            // 否则会"名字已换语言、对白还是旧语言"混排）；设置页/调试键 L 切换安全 no-op。
+            if (!File.Exists(p))
+            {
+                Debug.LogWarning($"[data] text/{lang}.json 不存在（单语言数据包，当前语言 {Lang} 保持不变）");
+                return;
+            }
+            Lang = lang;
             var d = JObject.Parse(File.ReadAllText(p));
             var map = new Dictionary<string, string>();
             foreach (var kv in d) map[kv.Key] = kv.Value?.ToString() ?? "";

@@ -61,6 +61,10 @@ public static class CgDevicePipelineSmoke
             // 每次冒烟都全量重跑（bundle 抽取有缓存，其余段秒级~分钟级）
             foreach (var stale in new[] { "pipeline_state.json", "pipeline_report.json" })
                 try { File.Delete(Path.Combine(DataRoot, stale)); } catch { }
+            // 【P3】初装语义：清掉上轮遗留的 text/（旧跑残留的 jp/tc/en/kr.json 会掩盖
+            // "初装只落盘 sc"断言；charnames 是否全语言由管线本轮产出判）
+            var textDir = Path.Combine(DataRoot, "text");
+            if (Directory.Exists(textDir)) Directory.Delete(textDir, true);
 
             // 跑管线（协程手动泵；batchmode 无帧循环，yield null 直接继续）
             var report = new CgPipelineReport();
@@ -77,8 +81,11 @@ public static class CgDevicePipelineSmoke
             Check("pipeline.scripts", report.ScriptsParsed >= 2270, report.ScriptsParsed);
             Check("pipeline.gallery", report.GalleryChars >= 210 && report.GallerySlots >= 615,
                   $"{report.GalleryChars}chars/{report.GallerySlots}cgs");
-            Check("pipeline.text", report.TextEntries >= 700000, report.TextEntries);
+            Check("pipeline.text", report.TextEntries >= 140000 && report.LanguagesWritten == 1,
+                  $"{report.TextEntries}条/{report.LanguagesWritten}语言（P3 只落盘 sc）");
             Check("pipeline.audio", report.AudioEntries + report.BgmEntries > 300, report.AudioEntries + report.BgmEntries);
+            Check("pipeline.audio-ms", report.AudioMs > 0,
+                  $"audio={report.AudioMs:F0}ms crc={report.AudioCrcMs:F0}ms slowest={report.AudioSlowest}");
 
             ReconcileScripts(Check);
             ReconcileText(Check);
@@ -187,15 +194,22 @@ public static class CgDevicePipelineSmoke
     // ---------------------------------------------------------- B) 文本
     static void ReconcileText(Action<string, bool, object> check)
     {
-        foreach (var lang in new[] { "sc", "jp", "tc" })
+        // 【P3】对白表只落盘 sc（sc.json 与 PC 全字典逐条相等）；其它语言不得出现；
+        // charnames_<lang> 全语言保留不受影响（几百行/语言）。
+        var dev = JObject.Parse(File.ReadAllText(Path.Combine(DataRoot, "text", "sc.json")));
+        var pc = JObject.Parse(File.ReadAllText(Path.Combine(PC_PUBLIC, "text", "sc.json")));
+        check("text.sc", JToken.DeepEquals(dev, pc), $"{dev.Count} vs {pc.Count}");
+        foreach (var lang in new[] { "jp", "tc", "en", "kr" })
         {
-            var dev = JObject.Parse(File.ReadAllText(Path.Combine(DataRoot, "text", lang + ".json")));
-            var pc = JObject.Parse(File.ReadAllText(Path.Combine(PC_PUBLIC, "text", lang + ".json")));
-            check($"text.{lang}", JToken.DeepEquals(dev, pc), $"{dev.Count} vs {pc.Count}");
+            bool present = File.Exists(Path.Combine(DataRoot, "text", lang + ".json"));
+            check($"text.{lang}-absent", !present, present ? "存在（P3 应只落盘 sc）" : "absent");
         }
         var devN = JObject.Parse(File.ReadAllText(Path.Combine(DataRoot, "text", "charnames_sc.json")));
         var pcN = JObject.Parse(File.ReadAllText(Path.Combine(PC_PUBLIC, "text", "charnames_sc.json")));
         check("charnames.sc", JToken.DeepEquals(devN, pcN), $"{devN.Count} vs {pcN.Count}");
+        check("charnames.all-langs",
+              new[] { "jp", "tc", "en", "kr" }.All(l => File.Exists(Path.Combine(DataRoot, "text", "charnames_" + l + ".json"))),
+              "charnames_<lang> 5 语言都在（不受 P3 影响）");
     }
 
     // ---------------------------------------------------------- C) avgdata
