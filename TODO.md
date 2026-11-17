@@ -479,14 +479,23 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
 
 ### P4 音频名表免整包装载（方案已定，2026-11-17）
 - 状态：**①先量 + ②免整文件读入已实现（2026-11-18），CgDevicePipelineSmoke 全过；实机待复测**。
-  实现：`OpenBundleAssetNames()` = FileStream→前缀判定（与 Stripped 同口径）→
-  `AssetBundle.LoadFromStream`（LZ4 只按需解目录块，流活到 Unload 后再 Dispose）→
-  `GetAllAssetNames()`；异常/null **逐包回退**旧 ReadAllBytes+LoadFromMemory 路径；
-  名字口径不变。`Crc32File` 改 64 KiB 缓冲读（CRC 值逐位一致）。
+  定案实现：`OpenBundleAssetNames()` = 读 8 字节判前缀（UnityFS@1）→
+  **`AssetBundle.LoadFromFile(path, crc=0, offset=1)`**（LZ4 按需从盘读目录块，offset 从文件头
+  跳过 1 字节随机前缀，免整包 managed 拷贝、免流生命周期管理）→ `GetAllAssetNames()`；
+  异常/null **逐包回退**旧 ReadAllBytes+LoadFromMemory 路径；名字口径不变。
+  走弯路记录（都被 `audio_stream_fallbacks` 计数逮住）：LoadFromStream 单参重载 Unity 总把流
+  位置重置回 0（文档明示）→ 61/61 null；其第三参是 managedReadBufferSize 不是 offset。
+  `Crc32File` 改 64 KiB 缓冲读（CRC 值逐位一致）。
   计时进 `pipeline_report.json`：`audio_ms`（整段墙钟）/`audio_crc_ms`/`audio_bundle_max_ms`
   +`audio_slowest`。冒烟（127 包子集，1718 名）：整段 3 002 ms = CRC 2 141 + 枚举 821，
-  单包最慢 69 ms——设备端 839 包/2.45 GiB 的真实占比与收益明天实机测（audio_ms 直接可读）。
+  单包最慢 8 ms（LoadFromFile 偏移路径；冒烟并新增 audio-names-equal=61/61 名表新旧两路径
+  逐包集合相等、audio-fallback=0 断言）——CRC 已是音频段大头，设备端 839 包/2.45 GiB 的
+  真实占比与收益明天实机测（audio_ms 直接可读）。
   ③"只解目录"**未启用**（按定稿：仅当 ② 实机仍不达标再上）。
+  【2026-11-18 审查收口】report 加 `audio_stream_fallbacks` 计数（设备端 LoadFromStream 没走通一眼即知）；
+  冒烟新增 `audio-names-equal` 断言——manifest.audio 涉及的每个 bundle 反射调
+  OpenBundleAssetNames（新路径）与旧路径（ReadAllBytes+Stripped+LoadFromMemory）原始名表
+  **逐包集合相等**，"名表与旧路径逐条一致"从推断变成被钉死的测试事实。
 
 - 事实：sound 808 个（2.21 GiB）+ bgm 31 个（0.24 GiB）= **839 包 / 2.45 GiB**；
   `StageAudio` 逐个 `OpenBundle`（`File.ReadAllBytes` 整文件读入 + 剥 1 字节前缀 +

@@ -90,12 +90,15 @@ public static class CgDevicePipelineSmoke
             Check("pipeline.audio", report.AudioEntries + report.BgmEntries > 300, report.AudioEntries + report.BgmEntries);
             Check("pipeline.audio-ms", report.AudioMs > 0,
                   $"audio={report.AudioMs:F0}ms crc={report.AudioCrcMs:F0}ms slowest={report.AudioSlowest}");
+            Check("pipeline.audio-fallback", report.AudioStreamFallbacks == 0,
+                  $"fallback={report.AudioStreamFallbacks}（快路径应全走通；nonzero=性能回到旧整包读入口径）");
 
             ReconcileScripts(Check);
             ReconcileText(Check);
             ReconcileAvgdata(Check);
             ReconcileGallery(Check);
             ReconcileManifest(Check);
+            ReconcileAudioNames(Check);   // 【P4②审查收口】名表新旧两路径逐包集合相等
         }
         catch (Exception e)
         {
@@ -340,5 +343,45 @@ public static class CgDevicePipelineSmoke
             .Select(p2 => p2.Name).FirstOrDefault(n => CgData.AudioKeyOf(n) == "bgm038");
         check("manifest.audio-bgm038", probe != null, probe ?? "(无)");
         Debug.Log($"[pipe-smoke] page_scripts: device={((JObject)dev["page_scripts"]).Count} pc={((JObject)pc["page_scripts"]).Count}");
+    }
+
+    // ---------------------------------------------------------- F) 音频名表：新旧两路径逐包集合相等（P4② 收口）
+    /* 【2026-11-18 审查收口】"LoadFromStream 名表与旧 LoadFromMemory 路径逐条一致"此前只是
+     * 推断（同一 GetAllAssetNames API），没有断言钉死。这里对 manifest.audio 涉及的每个
+     * bundle 反射调用 CgDevicePipeline.OpenBundleAssetNames（新路径，含逐包回退），与
+     * 旧路径（ReadAllBytes+Stripped+LoadFromMemory+GetAllAssetNames）的原始名表做集合相等。 */
+    static void ReconcileAudioNames(Action<string, bool, object> check)
+    {
+        var dev = JObject.Parse(File.ReadAllText(Path.Combine(DataRoot, "manifest.json")));
+        var bundles = ((JObject)dev["audio"]).Properties().Select(p => p.Name)
+            .Where(n => n.Contains(".bundle/"))
+            // 截到 ".bundle/" 的起点再补 ".bundle"——若把斜杠包进去，File.Exists(尾带/) 恒 false
+            .Select(n => n.Substring(0, n.IndexOf(".bundle/", StringComparison.Ordinal)) + ".bundle")
+            .Distinct().ToList();
+        check("audio-names.bundles", bundles.Count >= 10, bundles.Count + " bundles 涉及");
+        var mi = typeof(CgDevicePipeline).GetMethod("OpenBundleAssetNames",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+        int compared = 0, mismatched = 0;
+        string firstMismatch = "";
+        foreach (var b in bundles)
+        {
+            var path = Path.Combine(BundlesDir, b);
+            if (!File.Exists(path)) continue;
+            var newNames = mi.Invoke(null, new object[] { path, null }) as List<string>;
+            List<string> oldNames = null;
+            var ab = AssetBundle.LoadFromMemory(CgUpdateUnpacker.Stripped(File.ReadAllBytes(path)));
+            if (ab != null)
+            {
+                try { oldNames = new List<string>(ab.GetAllAssetNames()); }
+                finally { ab.Unload(true); }
+            }
+            bool eq = newNames != null && oldNames != null &&
+                      new HashSet<string>(newNames).SetEquals(oldNames);
+            if (!eq && mismatched == 0) firstMismatch = b;
+            if (newNames != null && oldNames != null) compared++;
+            if (mismatched == 0 && !eq) mismatched = 1;
+        }
+        check("audio-names-equal", compared >= 10 && mismatched == 0,
+              $"{compared}/{bundles.Count} 包两路径集合相等，不一致首例={firstMismatch}");
     }
 }

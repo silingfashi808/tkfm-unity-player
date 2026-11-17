@@ -57,6 +57,7 @@ namespace TkfmPlayer
          * 的真实占比）。AudioMs = StageAudio 整段墙钟（含 CRC + 枚举 + 写 manifest）；
          * AudioCrcMs = 其中 839 包 × 2.45 GiB 的 CRC32 部分；AudioSlowest = 单包枚举最慢一笔。 */
         public double AudioMs, AudioCrcMs, AudioBundleMaxMs;
+        public int AudioStreamFallbacks;   // P4②：快路径（LoadFromFile 偏移）失败→回退旧路径的包数（性能劣化一望即知）
         public string AudioSlowest = "";
         public List<string> Warnings = new List<string>();
         public string Error;
@@ -77,7 +78,8 @@ namespace TkfmPlayer
                                             ["native"] = NativePreviews, ["portraits"] = Portraits },
                 ["audio"] = new JObject { ["entries"] = AudioEntries, ["bgm"] = BgmEntries,
                                           ["audio_ms"] = Math.Round(AudioMs), ["audio_crc_ms"] = Math.Round(AudioCrcMs),
-                                          ["audio_bundle_max_ms"] = Math.Round(AudioBundleMaxMs), ["audio_slowest"] = AudioSlowest },
+                                          ["audio_bundle_max_ms"] = Math.Round(AudioBundleMaxMs), ["audio_slowest"] = AudioSlowest,
+                                          ["audio_stream_fallbacks"] = AudioStreamFallbacks },
                 ["avgbg"] = new JObject { ["names"] = AvgbgEntries, ["exported"] = AvgbgExported },
                 ["images"] = new JObject { ["avgbg"] = AvgbgExported, ["portraits"] = PortraitExported, ["cgpreviews"] = CgPreviewExported },
                 ["warnings"] = new JArray(Warnings),
@@ -352,45 +354,53 @@ namespace TkfmPlayer
             return ab;
         }
 
-        /* 【P4② 2026-11-17】音频名表专用：免"整文件读入"。sound+bgm 839 包 2.45 GiB，旧路径
+        /* 【P4② 2026-11-18 定案】音频名表专用：免"整文件读入"。sound+bgm 839 包 2.45 GiB，旧路径
          * File.ReadAllBytes + LoadFromMemory 只为 GetAllAssetNames()，是全量导入 28 min 的大头。
-         * LoadFromStream 对 LZ4 包只按需解压目录块；前缀判定与 Stripped 同口径（UnityFS@1 →
-         * 偏移 1，否则偏移 0），不拷贝不读正文。名字仍走 GetAllAssetNames（小写路径）→
-         * 归一口径不变，表内容与旧路径逐条一致（冒烟 B/E 对账保证）。
-         * 注意：流必须活到 Unload 之后（Unity 对 LZ4 包保持流引用惰性读），所以 finally 里
-         * 先 Unload 再 Dispose。任何异常/返回 null → 逐包回退旧 LoadFromMemory 路径（零正确性风险）。 */
+         * 定案 = AssetBundle.LoadFromFile(path, crc=0, offset=1)：LZ4 包按需从盘读目录块（OS 分页，
+         * 无 managed 整包拷贝），offset 从文件头跳过 1 字节随机前缀，crc=0 不校验（同旧路径口径）。
+         * 走弯路的记录（都由冒烟 audio_stream_fallbacks 计数逮住）：①LoadFromStream 单参重载 +
+         * Seek(1) → Unity 总把流位置重置回 0（文档明示），61/61 返回 null；②以为 LoadFromStream
+         * 第三参是 offset，实为 managedReadBufferSize（传 1 仍 61/61 null）。LoadFromFile 的
+         * offset 语义才是"从文件头起读"，且免去流生命周期管理（LZ4 惰性读由 Unload 收口）。
+         * 名字仍走 GetAllAssetNames（小写路径）→ 归一口径不变；**与旧路径的集合相等由冒烟
+         * "audio-names-equal" 断言钉死**（61 包子集逐包两路径比对，CgDevicePipelineSmoke.ReconcileAudioNames）。
+         * 异常/null → 逐包回退旧 LoadFromMemory 路径（回退=旧路径同实现；回退自身失败与
+         * 旧 OpenBundle 同结局：异常上抛中止导入）。 */
         static List<string> OpenBundleAssetNames(string path, CgPipelineReport report)
         {
             string fn = Path.GetFileName(path);
-            FileStream fs = null;
             AssetBundle ab = null;
             try
             {
-                fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                var head = new byte[8];
-                int got = fs.Read(head, 0, 8);
-                bool prefixed = got >= 8 && head[1] == 'U' &&
-                                Encoding.ASCII.GetString(head, 1, 7) == "UnityFS";
-                fs.Seek(prefixed ? 1 : 0, SeekOrigin.Begin);
-                ab = AssetBundle.LoadFromStream(fs);
+                bool prefixed;
+                using (var fs = File.OpenRead(path))
+                {
+                    var head = new byte[8];
+                    int got = fs.Read(head, 0, 8);
+                    // 前缀判定：缓冲读满(got==8)且 UnityFS@1 ⇒ 有 1 字节前缀（got 是缓冲读取数不是文件长度）。
+                    prefixed = got >= 8 && head[1] == 'U' &&
+                               Encoding.ASCII.GetString(head, 1, 7) == "UnityFS";
+                }
+                ab = prefixed ? AssetBundle.LoadFromFile(path, 0, 1) : AssetBundle.LoadFromFile(path);
                 if (ab != null)
                 {
                     var names = new List<string>();
                     foreach (var n in ab.GetAllAssetNames()) names.Add(n);
                     return names;
                 }
-                report?.Warnings.Add("LoadFromStream 返回 null，回退 LoadFromMemory: " + fn);
+                report?.Warnings.Add("LoadFromFile 返回 null，回退 LoadFromMemory: " + fn);
             }
             catch (Exception e)
             {
-                report?.Warnings.Add("LoadFromStream 异常，回退 LoadFromMemory: " + fn + " " + e.Message);
+                report?.Warnings.Add("LoadFromFile 异常，回退 LoadFromMemory: " + fn + " " + e.Message);
             }
             finally
             {
                 if (ab != null) { try { ab.Unload(true); } catch { /* 回退路径重试 */ } }
-                if (fs != null) fs.Dispose();
             }
-            // 回退：旧路径（整文件读入；OpenBundle 同款，warning 口径一致）
+            // 回退：旧路径（整文件读入；OpenBundle 同款，warning 口径一致）。计一次回退——
+            // 全量导入里 nonzero 就意味着快路径（LoadFromFile 偏移）没走通（性能回到旧口径）。
+            if (report != null) report.AudioStreamFallbacks++;
             byte[] raw = File.ReadAllBytes(path);
             var ab2 = AssetBundle.LoadFromMemory(CgUpdateUnpacker.Stripped(raw));
             if (ab2 == null) { report?.Warnings.Add("LoadFromMemory 失败: " + fn); return null; }
@@ -914,7 +924,7 @@ namespace TkfmPlayer
             report.AudioBundleMaxMs = bundleMaxMs;
             report.AudioSlowest = slowest.Length > 0 ? $"{slowest} {bundleMaxMs:F0}ms" : "";
             report.AudioMs = stageSw.Elapsed.TotalMilliseconds;
-            log($"{TAG} 音频名表 +{entries.Count}（bundle 名表，时长装载后取；整段 {stageSw.Elapsed.TotalMilliseconds:F0}ms = CRC {crcSw.Elapsed.TotalMilliseconds:F0} + 枚举 {bundleMs:F0}）");
+            log($"{TAG} 音频名表 +{entries.Count}（bundle 名表，时长装载后取；整段 {stageSw.Elapsed.TotalMilliseconds:F0}ms，其中 CRC {crcSw.Elapsed.TotalMilliseconds:F0}、逐包枚举 {bundleMs:F0}，其余为让帧/写盘；回退 {report.AudioStreamFallbacks} 包）");
             File.WriteAllText(manPath, man.ToString(Formatting.Indented), new UTF8Encoding(false));
         }
 
