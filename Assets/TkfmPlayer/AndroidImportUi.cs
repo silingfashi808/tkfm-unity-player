@@ -14,13 +14,17 @@ namespace TkfmPlayer
     public static class AndroidImportUi
     {
         static GameObject root;
-        static Text message, status, primaryLabel;
-        static Button primary;
+        static Text message, status, primaryLabel, secondaryLabel;
+        static Button primary, secondary;
         static Font font;
         static bool confirmed;
+        static int choice;   // 0=未选 1=主按钮 2=次按钮（仅 WaitForChoice 使用）
 
-        /// <summary>WaitForIntro 因 Esc 退出时为 true（点击按钮/Esc 之外不会置位）。</summary>
+        /// <summary>WaitForIntro/WaitForChoice 因 Esc 退出时为 true（点击按钮/Esc 之外不会置位）。</summary>
         public static bool LastCancelled { get; private set; }
+
+        /// <summary>WaitForChoice 的选择结果："primary" / "secondary"；Esc 取消时为 null。</summary>
+        public static string LastChoice { get; private set; }
 
         static void EnsureUi()
         {
@@ -42,6 +46,11 @@ namespace TkfmPlayer
                 new Vector2(0.08f, 0.34f), new Vector2(0.92f, 0.54f));
             primary = NewButton("Primary", root.transform,
                 new Vector2(0.12f, 0.18f), new Vector2(0.88f, 0.30f), out primaryLabel);
+            // 次按钮（仅首次导入的二选一页用）：默认隐藏，WaitForChoice 打开、WaitForIntro 关掉。
+            secondary = NewButton("Secondary", root.transform,
+                new Vector2(0.12f, 0.05f), new Vector2(0.88f, 0.17f), out secondaryLabel);
+            secondary.GetComponent<Image>().color = new Color(0.28f, 0.28f, 0.32f, 1f);
+            secondary.gameObject.SetActive(false);
         }
 
         static GameObject NewPanel(string name, Transform parent, Color color, Vector2 amin, Vector2 amax)
@@ -83,15 +92,54 @@ namespace TkfmPlayer
             return btn;
         }
 
-        /// <summary>等用户点「选择文件夹」（系统选择器由此拉起）。取消后可再次点击。</summary>
+        /// <summary>
+        /// 首次启动：两条路——原始数据包 zip（app 自己解析生成播放数据）/ 已解压的 playerdata 文件夹。
+        /// 结果在 LastChoice（"primary"=zip，"secondary"=文件夹）；Esc 取消时 LastCancelled=true。
+        /// </summary>
         public static IEnumerator WaitForPick(Action<string> log)
         {
-            yield return WaitForIntro(
-                "首次启动需要导入数据\n\n"
-                + "点击下面按钮，在系统文件选择器里选中解压出来的 playerdata 文件夹，"
-                + "然后点「使用此文件夹」。\n\n"
+            yield return WaitForChoice(
+                "首次启动需要导入游戏数据\n\n"
+                + "· 数据包 zip：游戏原始数据（files/data 里的 *.bundle）打成的 zip，"
+                + "app 自己解析生成剧本/图鉴/文本。推荐。\n"
+                + "· playerdata 文件夹：已经解压好、含 manifest.json 的完整数据目录。\n\n"
                 + "不需要输入路径，也不需要额外权限。",
-                "选择文件夹", log);
+                "选择数据包 zip", "选择 playerdata 文件夹", log);
+        }
+
+        /// <summary>二选一引导页：主按钮 + 次按钮，等点击或 Esc（结果写 LastChoice / LastCancelled）。</summary>
+        public static IEnumerator WaitForChoice(string message, string primaryText, string secondaryText,
+                                                Action<string> log)
+        {
+            EnsureUi();
+            root.SetActive(true);
+            SetMessage(message);
+            ClearStatus();
+            primaryLabel.text = primaryText;
+            secondaryLabel.text = secondaryText;
+            secondary.gameObject.SetActive(true);
+            primary.onClick.RemoveAllListeners();
+            secondary.onClick.RemoveAllListeners();
+            confirmed = false;
+            choice = 0;
+            LastCancelled = false;
+            LastChoice = null;
+            primary.onClick.AddListener(() => { choice = 1; confirmed = true; });
+            secondary.onClick.AddListener(() => { choice = 2; confirmed = true; });
+            while (!confirmed)
+            {
+                if (Input.GetKeyDown(KeyCode.Escape))
+                {
+                    LastCancelled = true;
+                    log(AndroidDataImporter.TAG + " Esc 取消（首次导入选择页）");
+                    secondary.gameObject.SetActive(false);
+                    yield break;
+                }
+                yield return null;
+            }
+            LastChoice = choice == 2 ? "secondary" : "primary";
+            secondary.gameObject.SetActive(false);
+            log(AndroidDataImporter.TAG + " 用户点击「" + (choice == 2 ? secondaryText : primaryText) + "」");
         }
 
         /// <summary>
@@ -106,6 +154,7 @@ namespace TkfmPlayer
             SetMessage(message);
             ClearStatus();   // SetStatus("") 是 no-op，必须显式清（结果页不能残留上一步的进度文字）
             primaryLabel.text = buttonText;
+            secondary.gameObject.SetActive(false);   // 单按钮页绝不能留着上一次的二选一次按钮
             primary.onClick.RemoveAllListeners();
             confirmed = false;
             LastCancelled = false;
