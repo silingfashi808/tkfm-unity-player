@@ -14,6 +14,17 @@
 // CG 事件音效 3D 挂 soundPositionList[posID]（SE_XX 节点，越界静默），基数 1 不设 RollOff；
 // op31 真值恒 2D（AudioSys.mSoundBox 根 + is3D=0）不动。listener 每帧平移到 CG 相机
 // 位置（AudioSys.UpdatePos 真值行为）。曲线与参数真值见类头 F5b 注释与 dump_cg_voicepos.py。
+// 【F5c 2026-11-17】3D 源一律 dopplerLevel=0（NewSource）。实机（MuMu）在运镜中听到
+// "氦气音 / 音调扫变后语音提前消失"：listener 每帧被搬到相机 (mx,my,-100)（Tick :899），
+// 音源挂 Voice_XX（世界 z≈pushZ），听者↔音源连线几乎沿 z 轴——op21/26 的 push 补间速度
+// 几乎 1:1 落在径向（语料 9726 条复算 p90=152 u/s → pitch≈1.8，17.6% ≥100 u/s、3.2% 超音速
+// = pitch 钳 3 一句台词 0.33s 播完，听感"提前消失"；pan 补间 p99=273 u/s 按相机-音源 x/y 距
+// 投影后 p99 pitch≈1.2~1.6），op26 的 Yoyo/Restart 往复使 pitch 在一句内反复扫变。
+// dopplerLevel 是真值反汇编里不存在的属性（SoundBox 也不写），游戏没有任何速度感意图 → 全关。
+// 根因复算脚本：D:/手游文件夹/tkfm/work/tools/verify_doppler_speed_20261117.py；
+// 文件侧排除：31007 个 mp3 帧级全量校验 0 损坏（verify_mp3_integrity_20261117.py）。
+// 残差（未修，TODO 登记）：listener z=-100 而 maxDistance=1 → CustomRolloff 全程出界
+// （clamp 语义 = 恒 0.5 增益），真值曲线（m_Pre/PostInfinity=2 Loop）近场设计未生效。
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -833,6 +844,7 @@ namespace TkfmPlayer
                 src.spatialBlend = 1f;
                 src.minDistance = 0.2f;
                 src.maxDistance = 1f;
+                src.dopplerLevel = 0f;   // 【F5c】实机氦气音/提前消失根因（见类头 F5c 注释）：2D 源不吃 doppler，3D 一律关
                 if (rollOff)
                 {
                     src.rolloffMode = AudioRolloffMode.Custom;

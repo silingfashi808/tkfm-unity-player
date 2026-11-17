@@ -527,6 +527,44 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
   ③ 随机抽 20 条语音实播（台词 `se<id>_jp` + 音效 `se<id>` 各占一半）；
   ④ 重导幂等（CRC 跳过仍生效）。
 
+## CG 音频"氦气音 / 语音提前消失"（2026-11-17 实机反馈，已修代码，待实机 A/B）
+
+来源：F5b 空间化 APK 在 MuMu 实机播放 CG 时的音频反馈；两现象同源定位。
+
+### 现象
+
+- ① 运镜中句语音 / op30 循环人声变"氦气音"（音调整体升高、语速变快）；
+- ② 音调扫变后语音提前消失 / 变无声。2D 语音、op31、静止页面不受影响。
+
+### 定位（代码层证据已核实；根因结论待实机 A/B 最终确认）
+
+- F5b（e3578dc）把句语音/op30 3D 化（spatialBlend=1、min 0.2/max 1.0、CustomRolloff），
+  且 listener 每帧被搬到 CG 相机位置（CgRunner.cs:160 → CgAudioSys.Tick :899，相机恒
+  (mx,my,-100)）；全工程无 dopplerLevel/pitch 写入 → 多普勒默认 1.0（AudioManager
+  Doppler Factor=1）全程生效。
+- 音源挂 Voice_XX（世界 z≈pushZ）而听者 z 恒 -100，连线几乎沿 z 轴：op21/26 的
+  push（z）补间速度几乎 1:1 落在径向——语料复算（D:/手游文件夹/tkfm/work/tools/
+  verify_doppler_speed_20261117.py）：9726 条 push 补间 p90=152 u/s（pitch≈1.8）、
+  17.6% ≥100 u/s、3.2% 超音速（pitch 钳 3 → 一句台词 0.33 s 播完 = "提前消失"）；
+  pan 补间（10992 条，p99=273 u/s）按相机-音源 x/y 距投影后 pitch p99≈1.2~1.6。
+  op26 的 Yoyo/Restart 往复使 pitch 在一句内反复扫变（"音调变化"）。
+- 文件侧排除：31007 个 mp3 帧级全量校验 0 损坏（verify_mp3_integrity_20261117.py，
+  结果 work/out/verify_mp3_integrity_20261117.json）。
+
+### 修复（F5c，本轮）
+
+- NewSource 3D 分支统一 `dopplerLevel = 0`（真值反汇编不写 dopplerLevel、SoundBox
+  也不写，游戏无速度感意图；2D 源不吃 doppler，无需处理）。改动仅此一处属性。
+
+### 验收（实机 A/B，待做）
+
+- 同一剧本、同样运镜，F5b 旧包 vs F5c 新包对比：①② 应完全消失；
+  音量/左右声像如有可感变化单独记录（见残差——listener z=-100 下 3D 源
+  CustomRolloff 全程出界，Unity clamp 语义 = 恒 0.5 增益）。
+- 残差（不属本轮，F5d 候选）：maxDistance=1 的近场衰减设计未生效、真值曲线
+  m_Pre/PostInfinity=2（Loop）未复刻；要修需先定"真值 AudioListener 挂点"
+  （反汇编未找到组件——相机 / CG 页面 / 不动三假设，A/B 实测定案）。
+
 ## 记录约定
 
 - 本文件只登记问题与需求，不写未经实测的根因结论。
