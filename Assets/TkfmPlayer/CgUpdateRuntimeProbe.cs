@@ -29,7 +29,11 @@ namespace TkfmPlayer
         {
             try
             {
-                var dataRoot = CgData.ResolveDataRoot();
+                // 首次安装还没有数据根：探针没有可用的落点，直接跳过（以前这里会抛 FileNotFoundException
+                // 并在冷启日志里留一条 Error，看着像启动失败）。
+                string dataRoot;
+                try { dataRoot = CgData.ResolveDataRoot(); }
+                catch (FileNotFoundException) { return; }
                 var probeDir = Path.Combine(dataRoot, "update_probe");
                 if (!Directory.Exists(probeDir)) return;
                 var zip = Directory.GetFiles(probeDir, "*.zip").OrderBy(x => x).FirstOrDefault();
