@@ -258,6 +258,11 @@ namespace TkfmPlayer
 
         // bundle 名表装载：LoadAsset 后 Unload(false)（保留已加载 clip 的数据本体）。
         // 时长回填（推进门在装载后取，P6 契约）；miss 不入缓存。
+        // 【Bug2 2026-11-18 定案】LoadAsset<AudioClip>(短名) 对这批 mp3 bundle 系统性 NULL：
+        // GetAllAssetNames 返回**小写归一路径**（assets/resourcesbuild/music/bgm1/bgm002.mp3），
+        // 但 LoadAsset 匹配需要**真实大小写全路径**（Assets/ResourcesBuild/...，Editor 探针实测：
+        // 短名/带扩展名/小写全路径全 NULL，只有真实大小写全路径命中）。跨版本最稳口径 =
+        // LoadAllAssets<AudioClip>() 按 name 过滤（bgm 包 ≤3 clip、sound 包更小，代价可接受）。
         IEnumerator LoadClipFromBundle(string rel, int g, Action<AudioClip> done)
         {
             int slash = rel.IndexOf('/');
@@ -281,10 +286,10 @@ namespace TkfmPlayer
             AudioClip clip = null;
             try
             {
-                clip = ab.LoadAsset<AudioClip>(asset)
-                      ?? ab.LoadAsset<AudioClip>(asset + ".mp3")
-                      ?? ab.LoadAsset<AudioClip>(asset + ".wav")
-                      ?? ab.LoadAsset<AudioClip>(asset + ".ogg");
+                foreach (var c in ab.LoadAllAssets<AudioClip>())
+                {
+                    if (c != null && c.name == asset) { clip = c; break; }
+                }
             }
             catch (Exception e)
             {

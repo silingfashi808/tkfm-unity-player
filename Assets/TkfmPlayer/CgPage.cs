@@ -136,13 +136,18 @@ namespace TkfmPlayer
                         try
                         {
                             var ab = Stage.LoadBundle(Meta.bundleFile);
-                            tex = ab != null
-                                ? (ab.LoadAsset<Texture2D>(texName)
-                                   ?? ab.LoadAsset<Texture2D>(texName + "_rgb")
-                                   ?? ab.LoadAsset<Texture2D>(texName.Replace("_rgb", "")))
-                                : null;
+                            // 【Bug2 同款陷阱】LoadAsset(短名) 对 bundle 内资产可能 NULL（大小写
+                            // 归一问题，见 CgAudioSys.LoadClipFromBundle 注释）→ LoadAllAssets 过滤
+                            if (ab != null)
+                            {
+                                foreach (var t2 in ab.LoadAllAssets<Texture2D>())
+                                    if (t2 != null && (t2.name == texName
+                                        || t2.name == texName.Replace("_rgb", "")
+                                        || texName.StartsWith(t2.name, StringComparison.Ordinal)))
+                                    { tex = t2; break; }
+                            }
                             if (tex != null)
-                                LogFn($"[bg] 节点 {n} 贴图取自 bundle（alpha_png miss）：{texName}");
+                                LogFn($"[bg] 节点 {n} 贴图取自 bundle（alpha_png miss）：{texName} <- {tex.name}");
                         }
                         catch (Exception e)
                         {
