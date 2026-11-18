@@ -582,8 +582,15 @@ bundle、不再依赖 PC 导出数据）"相关。
      "bundle 里没有 bgmXXX"；
   C) AudioListener/AudioSource 层面（图鉴 UI 静音、AudioListener.pause 残留）→ 特征：
      [audio] 有正常起播日志但听不见。
-- 修复：待定案。若 A：查 StageAudio 在全量换入分支的 fams 扫描（可能是 bundles 目录
-  1630+ 文件时 GetFiles/超时/worker 异常被吞）。
+- 【2026-11-18 定案（铁证）】假设 B 变体成立：**LoadAsset 短名对本批 mp3 bundle 系统性 NULL**。
+  Editor 探针（bgm1.bundle）：GetAllAssetNames=小写路径、LoadAllAssets 3 个 clip 完好、
+  LoadAsset("bgm002"/"bgm002.mp3"/小写全路径) 全 NULL、**真实大小写全路径命中**——
+  LoadAsset 匹配用 bundle 内真实大小写路径，GetAllAssetNames 的小写只是展示归一。
+  110 包时的"bundle 里没有 bgm002"是同根因（当时误判为包资产不齐）。
+- 修复（1eaad33）：LoadClipFromBundle 改 LoadAllAssets<AudioClip>() 按 name 过滤；
+  CgPage 背景 bundle 回退同口径。CgActors.LoadPrefab（GameObject 小写路径实测可用）留证不动。
+- 全量导入报告（实机）：整段 59.3s vs 28min 基线；audio 37 462 条、fallbacks=0、
+  CRC 18 417ms 占 94%；P3 text 149 688/1 语言；L2a manifest 与 PC 真值同形态。
 
 ### Bug1 早期角色 CG 背景图消失（已定位，待修）
 - 规律确认：只有早期角色 CG（背景=页外 Background 四边形）丢背景；后期 CG 背景
