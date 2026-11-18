@@ -121,11 +121,39 @@ namespace TkfmPlayer
                 var r = t.GetComponent<Renderer>() ?? t.GetComponentInChildren<Renderer>(true);
                 var texName = r != null && r.sharedMaterial != null && r.sharedMaterial.mainTexture != null
                     ? r.sharedMaterial.mainTexture.name : null;
-                var tex = texName == null ? null : Stage.LoadPng(Stage.Data.AlphaPngPath(texName));
+                /* 【Bug1 2026-11-18】背景贴图取用优先级：
+                 * ① alpha_png/<tex>.png（PC 导出直通 PNG，旧数据形态）；
+                 * ② 页 bundle 内 LoadAsset<Texture2D>(texName)——cgbg 贴图与 prefab 同包
+                 *    （设备端自解析管线没有 alpha_png 目录，全量导入后早期 CG 背景全消失
+                 *    的根因；bundle 走 SharedBundles 常驻缓存，Unload(false) 语义不毁贴图）；
+                 * ③ 都没有 → 保持禁用（沿用"不渲染"口径）。 */
+                Texture2D tex = null;
+                if (texName != null)
+                {
+                    tex = Stage.LoadPng(Stage.Data.AlphaPngPath(texName));
+                    if (tex == null && !string.IsNullOrEmpty(Meta.bundleFile))
+                    {
+                        try
+                        {
+                            var ab = Stage.LoadBundle(Meta.bundleFile);
+                            tex = ab != null
+                                ? (ab.LoadAsset<Texture2D>(texName)
+                                   ?? ab.LoadAsset<Texture2D>(texName + "_rgb")
+                                   ?? ab.LoadAsset<Texture2D>(texName.Replace("_rgb", "")))
+                                : null;
+                            if (tex != null)
+                                LogFn($"[bg] 节点 {n} 贴图取自 bundle（alpha_png miss）：{texName}");
+                        }
+                        catch (Exception e)
+                        {
+                            LogFn($"[bg] 节点 {n} bundle 贴图回退失败 {texName}: {e.Message}");
+                        }
+                    }
+                }
                 if (r == null || tex == null)
                 {
-                    t.gameObject.SetActive(false);      // 无材质/无直通 PNG：沿用"不渲染"口径
-                    LogFn($"[bg] 节点 {n} 无直通 PNG（{(texName ?? "无材质")}），保持禁用");
+                    t.gameObject.SetActive(false);      // 无材质/无直通 PNG/bundle 也没有：沿用"不渲染"口径
+                    LogFn($"[bg] 节点 {n} 无贴图可用（{(texName ?? "无材质")}），保持禁用");
                     continue;
                 }
                 r.gameObject.SetActive(true);

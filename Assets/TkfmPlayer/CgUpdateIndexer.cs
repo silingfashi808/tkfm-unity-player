@@ -152,6 +152,26 @@ namespace TkfmPlayer
                 var skins = new JArray();
                 foreach (var s in data.Skins) skins.Add(s.Name);
 
+                /* 【Bug5 2026-11-18】initial_animation 口径修复（实机"性诞驯鹿 希依 h1/h3 首个动作
+                 * 静止"）：此前写 sanim.AnimationName —— 该属性在 valid 后返回 track0 **当前**动画名，
+                 * 索引期实例刚 Instantiate，track0 状态取决于 prefab 自带初始化时序，写下的值随机
+                 * （null/setup/错动作），播放时 SetAnimation(0, 错名) 即整段静止。
+                 * 改为与 PC 同口径：读 prefab 序列化的 _animationName（SkeletonRenderer backer 字段，
+                 * 反射取），SkeletonData.FindAnimation 命中才写，否则写 ""（CgPage 回退 animations[0]，
+                 * 与 PC manifest 152 页空值同语义）。 */
+                string initialAnim = "";
+                try
+                {
+                    var f = typeof(Spine.Unity.SkeletonRenderer).GetField("_animationName",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                        ?? typeof(Spine.Unity.SkeletonAnimation).GetField("_animationName",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                    var serialized = f?.GetValue(sanim) as string;
+                    if (!string.IsNullOrEmpty(serialized) && data.FindAnimation(serialized) != null)
+                        initialAnim = serialized;
+                }
+                catch { /* 反射失败 → 空，走回退 */ }
+
                 float nodeScale = sanim.transform.localScale.x;
                 if (nodeScale <= 0f) nodeScale = 1f;          // 理论不会发生，防御
 
@@ -203,7 +223,7 @@ namespace TkfmPlayer
                     ["background"] = null,
                     ["node_scale"] = nodeScale,
                     ["skeleton_scale"] = 0.01f,
-                    ["initial_animation"] = sanim.AnimationName ?? "",
+                    ["initial_animation"] = initialAnim,   // Bug5 修复：序列化口径（PC 同款），不再读实例 track0
                     ["initial_skin"] = sanim.initialSkinName ?? "",
                     ["animations"] = anims,
                     ["skins"] = skins,

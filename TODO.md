@@ -562,6 +562,57 @@ global mat=CensorMaterial shader=FX/Censor (Masked Smooth) supported=True censor
   m_Pre/PostInfinity=2（Loop）未复刻；要修需先定"真值 AudioListener 挂点"
   （反汇编未找到组件——相机 / CG 页面 / 不动三假设，A/B 实测定案）。
 
+## 全量导入实机测试 5 bug（2026-11-18，MuMu+真机稳定复现）
+
+背景：tkfm.zip 全量（1830 bundle）走自解析管线导入后出现；与"上次大改（设备端管线直接读
+bundle、不再依赖 PC 导出数据）"相关。
+
+### Bug2 音频完全无声（最重，定位未闭环——需实机日志）
+- 现象：开播放器到 CG 播完全程无声（bgm/语音/音效全哑）。
+- 代码面已排除：名表键格式（bundle/asset，AudioKeyOf 取 basename）✔；解析链
+  ResolveAudio/ResolveVoice（name→_jp→_zh）✔；装载链 LoadClip→Contains(".bundle/")→
+  LoadClipFromBundle（LoadAsset<AudioClip> 带 mp3/wav/ogg 三连兜底）✔；音量链
+  （LoadPrefs 默认全 1，LoadState 只在有持久化时覆盖）✔。
+- 110 包会话的旁证：`[audio] bundle 里没有 bgm002（bgm1_…bundle）`——说明"ab 装载成功、
+  LoadAsset miss"是**个别包资产不齐**的正常 miss，不是全哑的机制。
+- 三个候选假设（设备回来跑 diagnose_full_import.sh 分辨）：
+  A) manifest.audio 没生成/为空（全量换入分支的 StageAudio 出问题）→ 日志特征：无任何
+     [audio] 行（rel==null 走"缺少 X"分支）；
+  B) LoadAsset<AudioClip> 在真机对 mp3 bundle 批量 null（编解码/裁剪问题）→ 特征：刷屏
+     "bundle 里没有 bgmXXX"；
+  C) AudioListener/AudioSource 层面（图鉴 UI 静音、AudioListener.pause 残留）→ 特征：
+     [audio] 有正常起播日志但听不见。
+- 修复：待定案。若 A：查 StageAudio 在全量换入分支的 fams 扫描（可能是 bundles 目录
+  1630+ 文件时 GetFiles/超时/worker 异常被吞）。
+
+### Bug1 早期角色 CG 背景图消失（已定位，待修）
+- 规律确认：只有早期角色 CG（背景=页外 Background 四边形）丢背景；后期 CG 背景
+  在 spine 图层内不受影响。用户观察与代码一致。
+- 根因：SetupPageBackgrounds()（CgPage.cs:106）依赖 alpha_png/<贴图名>.png
+  （PC 导出直通 PNG）——设备端自解析管线产物**没有 alpha_png 目录**，PNG 全 miss
+  → Background 节点全部禁用。manifest.pages[].background 字段（PC 有 cgbg*.webp
+  约 100 页）在 L2a 里写死 null，但运行时消费方是 CgPage 的 _MainTex 名而非该字段。
+- 修法 B（定案）：SetupPageBackgrounds 的 PNG miss 时回退**直接从页 bundle
+  LoadAsset<Texture2D>(texName)**（cgbg 贴图与 prefab 同包），零导入成本、免导出。
+  修法 A（备选）：管线加 cgbg 贴图导出清单进 alpha_png。
+
+### Bug5 CG 首个动作静止（已修，待实机验证）
+- 根因：L2a 索引器写 `sanim.AnimationName`——该属性 valid 后返回 track0 **当前**动画，
+  索引期实例刚 Instantiate，值随机（null/setup/错动作）→ 播放时
+  SetAnimation(0, 错名) 整段静止（"性诞驯鹿 希依 h1/h3"）。
+- 修复（CgUpdateIndexer.cs）：改读 prefab 序列化的 _animationName backer 字段（反射），
+  SkeletonData.FindAnimation 命中才写、否则写 ""（CgPage 回退 animations[0]，与 PC
+  manifest 152 页空值同语义）。
+
+### Bug4 少数 CG spine 只有方形显示区（疑似与 Bug5 同源，先验证后修）
+- 推测链：initial_animation 错 → 骨架停在 setup pose → Renderer bounds 塌成局部
+  → contain 取景按塌掉的 bounds 算 → 显示区方形。Bug5 修复后大概率随之消失；
+  若仍在，查 L2a bounds（按 initialSkin 的 GetBounds）与 CgPage.ComputeWorldBounds
+  的 Renderer bounds 路径。
+
+### Bug3 甜蜜女仆 星空奈奈美 h2 全白（已知，登记不动）
+- 与本轮改动无关的既有项，维持已知口径。
+
 ## 记录约定
 
 - 本文件只登记问题与需求，不写未经实测的根因结论。
