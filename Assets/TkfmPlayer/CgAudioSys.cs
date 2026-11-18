@@ -262,12 +262,34 @@ namespace TkfmPlayer
         // GetAllAssetNames 返回**小写归一路径**（assets/resourcesbuild/music/bgm1/bgm002.mp3），
         // 但 LoadAsset 匹配需要**真实大小写全路径**（Assets/ResourcesBuild/...，Editor 探针实测：
         // 短名/带扩展名/小写全路径全 NULL，只有真实大小写全路径命中）。跨版本最稳口径 =
-        // LoadAllAssets<AudioClip>() 按 name 过滤（bgm 包 ≤3 clip、sound 包更小，代价可接受）。
+        // LoadAllAssets<AudioClip>() 按 name 过滤。
+        // 【2026-11-18 卡顿修复】sound 包平均 46 clip/包，每次 miss 都整包解码只为拿 1 个
+        // → 实机人声起播前卡 0-4s。bundleClipCache = bundleFile → 全部 clip 按 name 收纳：
+        // 同包第一句付一次整包解码，其后包内任意 clip 直接命中（与 PC 版散文件 clipCache
+        // 全量驻留同内存口径；剧本边界 ClearAudioCache 一并清）。
+        readonly Dictionary<string, Dictionary<string, AudioClip>> bundleClipCache =
+            new Dictionary<string, Dictionary<string, AudioClip>>();
+
         IEnumerator LoadClipFromBundle(string rel, int g, Action<AudioClip> done)
         {
             int slash = rel.IndexOf('/');
             string bundleFile = slash > 0 ? rel.Substring(0, slash) : rel;
             string asset = slash > 0 ? rel.Substring(slash + 1) : rel;
+            // 包级缓存命中：零 IO 零解码
+            if (bundleClipCache.TryGetValue(bundleFile, out var pack))
+            {
+                var hit = pack.TryGetValue(asset, out var c0) ? c0 : null;
+                if (hit != null)
+                {
+                    data.CacheDuration(rel, hit.length);
+                    if (g == gen) clipCache[rel] = hit;
+                    done(hit);
+                    yield break;
+                }
+                LogFn($"[audio] bundle 里没有 {asset}（{bundleFile}，已装载过整包）");
+                done(null);
+                yield break;
+            }
             string path = data.BundlePath(bundleFile);
             if (!File.Exists(path))
             {
@@ -284,11 +306,14 @@ namespace TkfmPlayer
                 yield break;
             }
             AudioClip clip = null;
+            var pack2 = new Dictionary<string, AudioClip>();
             try
             {
                 foreach (var c in ab.LoadAllAssets<AudioClip>())
                 {
-                    if (c != null && c.name == asset) { clip = c; break; }
+                    if (c == null) continue;
+                    pack2[c.name] = c;
+                    if (c.name == asset) clip = c;
                 }
             }
             catch (Exception e)
@@ -296,9 +321,9 @@ namespace TkfmPlayer
                 LogFn($"[audio] bundle 资产异常 {rel}: {e.Message}");
             }
             ab.Unload(false);
+            if (g == gen) bundleClipCache[bundleFile] = pack2;
             if (clip != null)
             {
-                clip.name = rel;
                 data.CacheDuration(rel, clip.length);
                 if (g == gen) clipCache[rel] = clip;
             }
@@ -821,6 +846,11 @@ namespace TkfmPlayer
                 n++;
             }
             clipCache.Clear();
+            // 【2026-11-18】bundle 级 clip 缓存一并清（同批 clip 会被上面销毁，留残引用会空放）
+            foreach (var kv in bundleClipCache)
+                foreach (var c in kv.Value.Values)
+                    if (c != null) UnityEngine.Object.Destroy(c);
+            bundleClipCache.Clear();
             if (n > 0) LogFn($"[audio] 批量清缓存 {n} clips ({why})");
             return n;
         }
