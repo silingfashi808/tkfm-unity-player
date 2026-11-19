@@ -56,6 +56,7 @@ namespace TkfmPlayer
         AudioSource bgmSource;
         int bgmId;
         readonly Dictionary<string, AudioClip> clipCache = new Dictionary<string, AudioClip>();
+        readonly Dictionary<string, AssetBundle> bundleAudioBundles = new Dictionary<string, AssetBundle>();
         readonly List<AudioSource> oneShots = new List<AudioSource>();
         readonly Dictionary<string, AudioSource> loopSources = new Dictionary<string, AudioSource>();   // 'se'(op31)。
         // 【F5b】op30 循环人声不再进这个单槽字典——真值是逐角色字典
@@ -267,6 +268,8 @@ namespace TkfmPlayer
         // → 实机人声起播前卡 0-4s。bundleClipCache = bundleFile → 全部 clip 按 name 收纳：
         // 同包第一句付一次整包解码，其后包内任意 clip 直接命中（与 PC 版散文件 clipCache
         // 全量驻留同内存口径；剧本边界 ClearAudioCache 一并清）。
+        // 【2026-11-19 BGM 无声修复】Streaming clip 需要 bundle 数据源活着；改为保存
+        // bundleAudioBundles[bundleFile] = ab，不再 Unload，等待 ClearAudioCache 统一卸载。
         readonly Dictionary<string, Dictionary<string, AudioClip>> bundleClipCache =
             new Dictionary<string, Dictionary<string, AudioClip>>();
 
@@ -320,8 +323,13 @@ namespace TkfmPlayer
             {
                 LogFn($"[audio] bundle 资产异常 {rel}: {e.Message}");
             }
-            ab.Unload(false);
-            if (g == gen) bundleClipCache[bundleFile] = pack2;
+            // 【2026-11-19】不 Unload：Streaming clip 依赖 bundle 数据源。
+            // 保存 bundle 与 clip 包，待 ClearAudioCache 统一卸载。
+            if (g == gen)
+            {
+                bundleClipCache[bundleFile] = pack2;
+                bundleAudioBundles[bundleFile] = ab;
+            }
             if (clip != null)
             {
                 data.CacheDuration(rel, clip.length);
@@ -851,6 +859,13 @@ namespace TkfmPlayer
                 foreach (var c in kv.Value.Values)
                     if (c != null) UnityEngine.Object.Destroy(c);
             bundleClipCache.Clear();
+            // 【2026-11-19】卸载音频 bundle——保护 Streaming clip 数据源的生命周期。
+            foreach (var kv in bundleAudioBundles)
+            {
+                if (kv.Value != null)
+                    kv.Value.Unload(false);
+            }
+            bundleAudioBundles.Clear();
             if (n > 0) LogFn($"[audio] 批量清缓存 {n} clips ({why})");
             return n;
         }
