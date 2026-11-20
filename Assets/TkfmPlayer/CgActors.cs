@@ -761,22 +761,46 @@ namespace TkfmPlayer
         }
 
         /* op18 DoActorPlayAni @0x2167424 → DoActorPlayAni(actorIdx, aniID, idleID)：
-         * 播 Act_<aniID>，idleID>0 时排队循环待机（GSpineCharObj.PlayIdle）。块尾 ++ 后 return。 */
+         * 【2026-11-20 idleID=0 修复】反汇编 0x21674b0-b4/e0-e4 真值：
+         *   bool playMain = (aniID > 0) || (idleID < 1);
+         *   playMain → PlayAni(aniID, loop=false) **再无条件** PlayIdle(idleID, isAdd=true)；
+         *   否则     → 跳过 PlayAni，只 PlayIdle(idleID, isAdd=false)。
+         * 两条路径**都会补循环 idle**（GSpineCharObj.PlayIdle：idleID<=9 恒用 CHAR_IDLE_NAME
+         * ="AVG_Idle"、loop=true；isAdd=true 走 AddAnimation 排队、false 走 SetAnimation 直切）。
+         * 旧实现用 `idleID > 0 ? ... : null` 把 idleID=0 判成"不补" → 主动画播完停末帧
+         * （雪姬初华 h2 savg10742 的 [7] op18=[10,1,0] 就是这条；全量 474 条 idleID=0 受影响）。
+         * FindAni(a, 0, false) 首候选 AVG_Idle 与真值固定名一致。块尾 ++ 后 return。 */
         public double PlayAni(int actorIdx, int aniID, int idleID)
         {
             var a = InRange(actorIdx);
             if (a?.SAnim?.state == null) return -1;
-            string name = FindAni(a, aniID, false);
-            if (name == null) { LogFn($"[op18] {a.assetName} 缺动画 Act_{aniID:D2}，忽略"); return 0; }
-            var e = a.SAnim.state.SetAnimation(0, name, false);
-            if (e != null) e.TimeScale = 1f;
-            string iname = idleID > 0 ? FindAni(a, idleID, false) : null;
+            bool playMain = aniID > 0 || idleID < 1;
+            if (playMain)
+            {
+                string name = FindAni(a, aniID, false);
+                if (name == null) LogFn($"[op18] {a.assetName} 缺动画 Act_{aniID:D2}，忽略");
+                else
+                {
+                    var e = a.SAnim.state.SetAnimation(0, name, false);
+                    if (e != null) e.TimeScale = 1f;
+                }
+            }
+            // 无条件补 idle：idleID=0 → AVG_Idle；playMain 排队、否则直切（loop 恒 true）。
+            string iname = FindAni(a, idleID, false);
             if (iname != null)
             {
-                var ie = a.SAnim.state.AddAnimation(0, iname, true, 0);
-                if (ie != null) ie.MixDuration = 0f;
+                if (playMain)
+                {
+                    var ie = a.SAnim.state.AddAnimation(0, iname, true, 0);
+                    if (ie != null) ie.MixDuration = 0f;
+                }
+                else
+                {
+                    var ie = a.SAnim.state.SetAnimation(0, iname, true);
+                    if (ie != null) ie.MixDuration = 0f;
+                }
             }
-            LogFn($"[op18] {a.assetName} ani={name} idle={(iname ?? "-")}");
+            LogFn($"[op18] {a.assetName} main={(playMain ? aniID.ToString() : "-")} idle={(iname ?? "-")} queue={playMain}");
             return 0;   // ++ 后 return
         }
 

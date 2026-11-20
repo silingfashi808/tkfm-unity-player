@@ -46,13 +46,22 @@ namespace TkfmPlayer
         public bool AnyTween => twPan != null || twPush != null || twRot != null || twFov != null;
         public void KillTweens() { twPan = twPush = twRot = twFov = null; }
 
-        static float ClampZ(float z) => Math.Max(1f, z);
+        /* 【2026-11-20 负 z 修复】游戏真值：DoCgSetScale @0x216b1cc-0x216b1ec 把
+         * scaleVal 原值直接写 transCG.localPosition.z（ldp s1,s2 / ldr s0 → set_localPosition），
+         * **没有任何正值钳制**——负 z 是合法指令（推近/放大），全量 39 个剧本 486 条，
+         * 香草奈若 savg11241/11242/11243 整段 op26 z=-6600..-8400 即靠它把 CG 推到满屏。
+         * 旧实现 Math.Max(1f, z) 把这些负值全钳成 1 → 推近失效 → spine 停在原点附近的
+         * 小方块（用户报的"正方形 spine"）。这里改为原值透传；fresh 装载仍由 rawZ
+         * 分支显式写 0（CreateSpineCG initPos=(0,0,0)，不受钳）。
+         * ApplyTransform 的 dist2=Math.Max(1,pushZ)+ZOffset 只喂 lastFit 诊断/web 对账，
+         * 不影响实际渲染（worldRoot 直接用 pushZ），本轮不动以免扰动对账基线。 */
+        static float GamePushZ(float z) => z;
         static float ClampFov(float v) => Math.Min(FovMax, Math.Max(FovMin, v));
 
         // ------------------------------------------------------------ 立即落地
 
         public void CamSetPan(float x, float y) { st.x = x; st.y = y; twPan = null; active = true; ApplyTransform(); }
-        public void CamSetPush(float z) { st.z = ClampZ(z); twPush = null; active = true; ApplyTransform(); }        public void CamSetRot(float rot) { st.rot = rot; twRot = null; ApplyTransform(); }
+        public void CamSetPush(float z) { st.z = GamePushZ(z); twPush = null; active = true; ApplyTransform(); }        public void CamSetRot(float rot) { st.rot = rot; twRot = null; ApplyTransform(); }
         public void CamSetFov(float fov) { st.fov = ClampFov(fov); twFov = null; ApplyTransform(); }
 
         public void CamApplyNow(float x, float y, float z, float rot, float fov = float.NaN, bool rawZ = false)
@@ -60,8 +69,9 @@ namespace TkfmPlayer
             st.x = x; st.y = y;
             /* 【真值 2026-11-20】fresh 装载 transCG.z=0（CreateSpineCG initPos=(0,0,0)，
              * CreateCgItem.asm 0x21705c4 读 UI_Avg statics+0xBC=POS_CG_INIT）。
-             * 旧 ClampZ(0)=1 造成 1/100 距离偏差（≈1%），对齐为免钳。in-dict push 照旧钳。 */
-            st.z = rawZ ? z : ClampZ(z);
+             * 原 ClampZ(0)=1 造成 1/100 距离偏差（≈1%）；负 z 修复后 GamePushZ 恒等，
+             * rawZ 仅为保留装载语义（fresh 直接写 0，in-dict 写 args[5]/100），值不再被钳。 */
+            st.z = rawZ ? z : GamePushZ(z);
             st.rot = rot;
             if (!float.IsNaN(fov)) st.fov = ClampFov(fov);
             active = true;
@@ -89,7 +99,7 @@ namespace TkfmPlayer
         public void OpCamera(int[] a, Action<string> log)
         {
             float rx = Arg(a, 0), ry = Arg(a, 1), rz = Arg(a, 2);
-            float x = rx / DivXY, y = ry / DivXY, z = ClampZ(rz / DivZ);
+            float x = rx / DivXY, y = ry / DivXY, z = GamePushZ(rz / DivZ);
             int mode = a.Length > 3 ? a[3] : 0;
             int ease = a.Length > 4 ? a[4] : 0;
             int ms = a.Length > 5 ? a[5] : 0;
@@ -171,7 +181,7 @@ namespace TkfmPlayer
             }
             if (hasZ)
             {
-                float z = ClampZ(pz.Value);
+                float z = GamePushZ(pz.Value);
                 if (instant) CamSetPush(z);
                 else StartTween(ref twPush, ref twPushTo, Vec.Of(z: st.z), Vec.Of(z: z), ms, ease, loop);
             }
@@ -216,7 +226,7 @@ namespace TkfmPlayer
             if (twPush != null)
             {
                 var s = twPush.At(now);
-                st.z = ClampZ(twPush.from.z + (twPushTo.z - twPush.from.z) * s.k);
+                st.z = GamePushZ(twPush.from.z + (twPushTo.z - twPush.from.z) * s.k);
                 if (s.done) twPush = null;
                 dirty = true;
             }

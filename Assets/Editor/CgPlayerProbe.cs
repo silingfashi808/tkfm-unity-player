@@ -94,6 +94,22 @@ public static class CgPlayerProbe
             $"x={c2.x:F1} y={c2.y:F1} z={c2.z:F1} zoom={c2.zoom:F4}");
         Check("op21 z 变小 → 放大（zoom 变大）", c2.zoom > c0.zoom, $"zoom {c0.zoom:F4} -> {c2.zoom:F4}");
 
+        // ---------------- 负 z 推近（2026-11-20 香草奈若方形 spine 回归）
+        // 真值 DoCgSetScale @0x216b1cc 把 scaleVal 原值写 transCG.z，无正值钳制；
+        // savg11241/11242/11243 整段 op26 z=-6600..-8400 靠负 z 把 CG 推满屏。
+        // 旧 ClampZ=Math.Max(1,z) 把负 z 全钳成 1 → 推近失效、spine 缩成方块。
+        ex(26, new[] { -169, -227, -8100, 0, 0, 0 });      // savg11241 #113 原值，立即落地
+        var cn = cam();
+        Check("负 z op26 不再被钳成 1（st.z=-81）", MathF.Abs(cn.z + 81f) < 0.01f,
+            $"z={cn.z:F2}（旧实现会是 1）");
+        Check("负 z 推近 → zoom 大于正 z 基准", cn.zoom > c0.zoom,
+            $"zoom {c0.zoom:F4} -> {cn.zoom:F4}");
+        ex(21, new[] { -7200, 0, 0, 0 });                   // op21 负 z 同路
+        Check("负 z op21 不被钳（st.z=-72）", MathF.Abs(cam().z + 72f) < 0.01f,
+            $"z={cam().z:F2}");
+        ex(26, new[] { 3000, 2000, 6000, 0, 0, 0 });        // 还原 op21 之后的 x=30/y=20/z=60，别污染后续断言
+        s.Pump(20);
+
         // ---------------- op27 fov
         ex(27, new[] { 90, 0, 0, 0 });
         var c3 = cam();
@@ -871,6 +887,26 @@ public static class CgPlayerProbe
         Check("actor 缺失走真值回退 cb00000_0（IsAssetExists 兜底）", aFb.Root != null && aFb.assetName == "cb00000_0",
             $"name={aFb.assetName}");
         Check("actor 创建后隐藏（CreateActor 只创建不 Show）", !a0.visible && !a0.Root.activeSelf);
+
+        // ---------------- op18 idleID=0 补循环 idle（2026-11-20 雪姬初华 h2 静止回归）
+        // 真值 DoActorPlayAni @0x21674b0：两条路径都无条件 PlayIdle；idleID<=9 恒用
+        // CHAR_IDLE_NAME="AVG_Idle"、loop=true。savg10742 [7] op18=[10,1,0] 即 idleID=0。
+        // 旧实现 `idleID > 0 ? ... : null` → 主动画播完停末帧。全量 474 条 idleID=0 受影响。
+        ex(18, new[] { 10, 1, 0 });
+        var a0State = a0.SAnim.state;
+        var a0Cur = a0State.GetCurrent(0);
+        string a0CurName = a0Cur?.Animation?.Name;
+        var a0Next = a0Cur?.Next;
+        Check("op18 idleID=0 → 主动画后仍排 AVG_Idle 循环",
+            a0CurName != null && a0Next != null && a0Next.Animation?.Name == "AVG_Idle" && a0Next.Loop,
+            $"cur={a0CurName} next={a0Next?.Animation?.Name} loop={a0Next?.Loop}");
+        // idleID>0 仍排队（原行为保留，确认没被回归掉）；cb10009 只有 AVG_Idle 系列，
+        // idleID=1 与 0 同走 CHAR_IDLE_NAME 分支，验证"非 0 值也补"这条不变。
+        ex(18, new[] { 10, 1, 1 });
+        var a0Next2 = a0State.GetCurrent(0)?.Next;
+        Check("op18 idleID=1 → 仍排队循环 idle（原行为保留）",
+            a0Next2 != null && a0Next2.Animation?.Name == "AVG_Idle" && a0Next2.Loop,
+            $"next={a0Next2?.Animation?.Name} loop={a0Next2?.Loop}");
 
         // ---------------- DoTalk SetTalkState 说话者变暗（2026-11-07 取证补齐）
         // SetTalkState @0x2860200 = isNowTalker 置位 + SetColor_2（oriColor × (talker?1:0.5)，alpha 不动）；
