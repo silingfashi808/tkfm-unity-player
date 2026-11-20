@@ -165,6 +165,7 @@ public static class CgPlayerProbe
         var slot1 = runner.stage.Page.Skeleton.Slots.Items[i1];
         ex(25, new[] { 2, 0, 1 });                       // 先硬关
         ex(25, new[] { 2, 1, 0 });                       // 再软开
+        s.Pump(400);                                     // 【2026-11-20】软切=真值 0.3s FadeAlpha，泵过补间窗再断言
         slot1 = runner.stage.Page.Skeleton.Slots.Items[i1];
         Check("op25 软开(close=0) 也恢复附件",
             slot1.Attachment != null && MathF.Abs(slot1.A - 1) < 1e-6,
@@ -175,10 +176,12 @@ public static class CgPlayerProbe
         ex(25, new[] { 3, 1, 1 });                       // 先硬开（保证有附件可摘）
         var d8a = runner.stage.Page.Skeleton.Slots.Items[slotMap[2]];
         ex(25, new[] { 3, 0, 103816 });                  // hide + close≠1 → 只 alpha=0，附件必须留着
+        s.Pump(400);                                     // 【2026-11-20】软切 0.3s 补间
         Check("D8 op25 close=103816(≠1) 是软关（附件保留）",
             d8a.Attachment != null && MathF.Abs(d8a.A) < 1e-6,
             $"att={d8a.Attachment?.Name} a={d8a.A}");
         ex(25, new[] { 3, 1, 103816 });                  // show + close≠1 → 软开
+        s.Pump(400);                                     // 【2026-11-20】软切 0.3s 补间
         Check("D8 op25 close=103816(≠1) 软开恢复",
             d8a.Attachment != null && MathF.Abs(d8a.A - 1) < 1e-6,
             $"att={d8a.Attachment?.Name} a={d8a.A}");

@@ -546,6 +546,7 @@ namespace TkfmPlayer
                 destroyed++;
             }
             pngCache.Clear();
+            ClearComposedTextures();      // _AlphaTex 合成贴图同样由 Stage 持有
             /* 清场后 bound 已为 null 的条目不会再被重绑（同一页下次装载会重新登记并绑定），
              * 直接移除，避免长会话里字典按"见过的 (材质,页) 组合数"无界增长。
              * pngOriginals（bundle 原贴图，常驻 SharedBundles）保留，供下次 unbind 还原。 */
@@ -706,6 +707,172 @@ namespace TkfmPlayer
             tex.wrapMode = TextureWrapMode.Clamp;
             pngCache[path] = tex;
             return tex;
+        }
+
+        // ------------------------------------------------------------ _AlphaTex 运行时合成
+        /* 【Bug2 / Bug6 2026-11-19】游戏 CG 页与粒子材质都是**双贴图**：
+         *   _MainTex  = RGB（含 alpha=1 或 ETC1 无 alpha）
+         *   _AlphaTex = 灰度形状掩码（真正的 alpha）
+         * 游戏的 shader 自己把两者乘起来；PC 导出端把这个乘积预合成到 alpha_png/*.png
+         * （export_unity.py: Image.merge('RGBA', (rgb, alpha_L))）。
+         * 设备端自解析管线**不产出 alpha_png**，而真机 GLES3 上游戏原 shader 被判
+         * supported=True → 不走材质回退 → 直接用单张 _MainTex 渲染，_AlphaTex 从来没被
+         * 绑定过（工程里没有任何 shader 实现 SPINE_ALPHA_TEXTURE 路径）。
+         * 后果：alpha 全 1 → 整片不透明。cg11542 实测 96.6% 纯白（Bug2）、
+         * 粒子则因 Legacy Additive × 不透明 ETC1 = 整矩形白块（Bug6）。
+         *
+         * 修法：运行时用 Tkfm/AlphaComposite 现场合成一张 RGBA32，与导出端逐像素同口径
+         * （亮度系数 0.299/0.587/0.114 = Pillow 的 convert('L')）。
+         * - 结果进 alphaComposed 缓存（按 mainTex 实例键），重复使用不重复合成；
+         * - 合成贴图由 Stage 持有引用，ClearPngCache 时一并销毁；
+         * - 自引用（M_CG_Mosaic：_MainTex == _AlphaTex）与缺 AlphaTex 的材质直接跳过。 */
+        readonly Dictionary<Texture, Texture2D> alphaComposed = new Dictionary<Texture, Texture2D>();
+        static Shader alphaCompositeShader;
+
+        static Shader AlphaCompositeShader()
+        {
+            if (alphaCompositeShader != null && alphaCompositeShader.isSupported) return alphaCompositeShader;
+            alphaCompositeShader = Shader.Find("Tkfm/AlphaComposite");
+            if (alphaCompositeShader == null)
+            {
+                /* Shader.Find 在打包里只命中 Always Included 表；该 shader 放在 Resources/ 下，
+                 * Resources.Load 一定能拿到（TkfmPlayerApkBuild.RuntimeShaders 也列了一份）。 */
+                var sh = Resources.Load<Shader>("TkfmAlphaComposite");
+                if (sh != null) alphaCompositeShader = sh;
+            }
+            return alphaCompositeShader != null && alphaCompositeShader.isSupported ? alphaCompositeShader : null;
+        }
+
+        /// <summary>贴图是否带可用 alpha（当前未参与判定；保留给探针/审计查"为什么这页不透明"）。</summary>
+        static bool HasUsableAlpha(Texture2D t)
+        {
+            if (t == null) return false;
+            switch (t.format)
+            {
+                case TextureFormat.RGBA32:
+                case TextureFormat.ARGB32:
+                case TextureFormat.BGRA32:
+                case TextureFormat.RGBA4444:
+                case TextureFormat.ETC2_RGBA8:
+                case TextureFormat.ETC2_RGBA8Crunched:
+                case TextureFormat.ASTC_4x4:
+                case TextureFormat.ASTC_5x5:
+                case TextureFormat.ASTC_6x6:
+                case TextureFormat.ASTC_8x8:
+                case TextureFormat.ASTC_10x10:
+                case TextureFormat.ASTC_12x12:
+                    return true;
+                default:
+                    return false;   // ETC_RGB4 / RGB24 / RGB565 等无 alpha 通道
+            }
+        }
+
+        /// <summary>
+        /// 把材质的 _MainTex × _AlphaTex 合成成一张 straight RGBA 贴图并绑定回 _MainTex。
+        /// 返回合成后的贴图；不需要/做不到合成时返回 null（调用方沿用原贴图）。
+        /// </summary>
+        public Texture2D CompositeAlphaTex(Material m, string tag = null)
+        {
+            if (m == null) return null;
+            /* 【只在"没有 alpha_png 合成图"时才动手】PC 导出端已经把 _MainTex × _AlphaTex
+             * 预合成到 alpha_png/<tex>.png，那条路径是既有验收基线（探测器/对账都按它）。
+             * 设备端自解析管线不产出 alpha_png —— 那才是本函数要救的场景。
+             * 判据用 _MainTex 贴图名去查，与 ApplyFallbackInPlace 的取图顺序一致。 */
+            Texture2D main0 = null;
+            try { main0 = m.GetTexture("_MainTex") as Texture2D; } catch { }
+            if (main0 != null && Data != null)
+            {
+                string texName = main0.name;
+                if (texName.EndsWith("_rgba", StringComparison.OrdinalIgnoreCase))
+                    return main0;                                    // 已合成过，直接复用
+                if (File.Exists(Data.AlphaPngPathIn(tag, texName)) || File.Exists(Data.AlphaPngPath(texName)))
+                    return null;                                     // 有导出端合成图 → 走既有路径
+            }
+            /* 注意：**不能**用 HasProperty 做门槛。游戏材质用的是 bundle 内 blob shader，
+             * 编辑器里 isSupported=false 时 Unity 拿不到属性表 → HasProperty 恒 false，
+             * 但 m_SavedProperties 里的贴图槽仍然是序列化的、GetTexture 照样能读到
+             * （实测 main=CG10124_022 能读、hasProp=False）。所以无条件读两个槽。 */
+            Texture2D main = null, alpha = null;
+            try
+            {
+                main = m.GetTexture("_MainTex") as Texture2D;
+                alpha = m.GetTexture("_AlphaTex") as Texture2D;
+            }
+            catch { return null; }
+            if (alpha == null)
+            {
+                if (tag != null && main != null)
+                    LogFn($"[composite] skip {tag}/{m.name}: 无 _AlphaTex 槽（main={main.name} shader={m.shader?.name}）");
+                return null;
+            }
+            /* 诊断（Bug2/Bug6 取证）：为什么没合成。真机上这条会指出是
+             * "材质没带 _AlphaTex 槽"（spine 运行时新建材质只拷 mainTexture）
+             * 还是"槽在但贴图为空"。 */
+            if (alpha == null)
+            {
+                /* 常见且预期的情形（无 alpha 掩码的材质：UI 字体、Mosaic 自引用之外的
+                 * 普通单图材质、已回退的 Spine/Skeleton 材质）不刷屏，只在探针显式要
+                 * 诊断时输出。tag 非空=调用方点名，才打一行。 */
+                return null;
+            }
+            if (main == null) { LogFn($"[composite] skip {tag ?? m.name}: main=null alpha={alpha.name}"); return null; }
+            if (ReferenceEquals(main, alpha)) return null;         // 自引用（Mosaic）：游戏也不乘
+            if (alphaComposed.TryGetValue(main, out var cached) && cached != null) return cached;
+
+            var sh = AlphaCompositeShader();
+            if (sh == null)
+            {
+                LogFn($"[composite] 缺 Tkfm/AlphaComposite shader，跳过 {m.name}");
+                return null;
+            }
+
+            int w = main.width, h = main.height;
+            // alpha 掩码分辨率与主图不一致时直接按 UV 采样即可（shader 走 tex2D，自动拉伸）
+            var rt = RenderTexture.GetTemporary(w, h, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
+            var prev = RenderTexture.active;
+            Texture2D composed = null;
+            var blitMat = new Material(sh);
+            try
+            {
+                blitMat.SetTexture("_MainTex", main);
+                blitMat.SetTexture("_AlphaTex", alpha);
+                Graphics.Blit(main, rt, blitMat);
+                RenderTexture.active = rt;
+                composed = new Texture2D(w, h, TextureFormat.RGBA32, false, true);
+                composed.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+                composed.Apply(false, false);
+                composed.wrapMode = main.wrapMode;
+                composed.filterMode = main.filterMode;
+                composed.name = main.name + "_rgba";
+            }
+            catch (Exception e)
+            {
+                LogFn($"[composite] {m.name} 合成失败 {e.GetType().Name}: {e.Message}");
+                if (composed != null) { DestroyNow(composed); composed = null; }
+            }
+            finally
+            {
+                RenderTexture.active = prev;
+                RenderTexture.ReleaseTemporary(rt);
+                DestroyNow(blitMat);
+            }
+            if (composed == null) return null;
+
+            alphaComposed[main] = composed;
+            m.SetTexture("_AlphaTex", null);
+            m.SetTexture("_MainTex", composed);
+            m.EnableKeyword("_STRAIGHT_ALPHA_INPUT");
+            LogFn($"[composite] {tag ?? m.name}: {main.name} × {alpha.name} → {w}x{h} RGBA");
+            return composed;
+        }
+
+        public int CompositeCount => alphaComposed.Count;
+
+        public void ClearComposedTextures()
+        {
+            foreach (var kv in alphaComposed)
+                if (kv.Value != null) DestroyNow(kv.Value);
+            alphaComposed.Clear();
         }
 
         // ------------------------------------------------------------ 页面装载/卸载（渲染侧）

@@ -1512,7 +1512,7 @@ namespace TkfmPlayer
             // transCG 的 x/y（in-dict 分支写 (0, praAy[2]/100, z)，x 恒 0）——与相机 y 同值，
             // 所以重显示时 y 向净平移 = 相机 y - transCG y = 0（真值如此）
             camFx.SetCgOff(0, inDict ? y : 0);
-            camFx.CamApplyNow(x, y, push, roll);
+            camFx.CamApplyNow(x, y, push, roll, rawZ: !inDict);   // fresh：transCG.z 真值=0 免钳
             LogFn($"[cg] 装载机位 x={x:F2} y={y:F2} z={camFx.st.z:F2} rot={camFx.st.rot}°"
                 + $" transOff=({camFx.cgOffX:F2},{camFx.cgOffY:F2}){(inDict ? "" : "（fresh：push 不写）")}");
         }
@@ -1537,11 +1537,17 @@ namespace TkfmPlayer
             }
             if (page.Root != null) page.Root.SetActive(true);
             page.LogFn = LogFn;   // SpineCgEvent 在 CreatePageIntoCache 里已挂一次，避免重复 +=
+            /* AttachPage 自己会算 pageBounds（= page.ComputeWorldBounds()）并立刻 ApplyTransform()。
+             * 【2026-11-19 回归撤销】这里曾有一行 `stage.pageBounds = null;`，把刚算好的包围盒立刻清空 →
+             * ApplyTransform 的 contain 分支 `if (bb == null) return` 直接返回，相机停在上一页/默认位置，
+             * spine 按 fov60 + node_scale 裸投 → 用户看到的"只有正方形显示区域"（Bug3）。
+             * pageBounds 只该在"画幅切换"时清（CgStage.SetAspect），换页必须留着本页的值。 */
             stage.AttachPage(page);
             if (page.SAnim != null) page.SAnim.timeScale = 1;   // 速度走 animDt（dt×Speed），见 SetSpeedK 注释
             /* 【B2】从 pageCache 取页后 SetActive(true) 会让 SkeletonRendererCustomMaterials.OnEnable
              * 重新灌回马赛克覆盖，Separator 部件也可能重建 —— 页面真正激活后统一重跑清理。 */
             CgPage.ReapplyCensorStrip(page.SAnim, stage, LogFn, meta.prefab);
+            page.RefreshPageBackgrounds();      // Bug1：复用页补齐当时缺贴图被禁用的背景四边形
             var b = stage.pageBounds;
             LogFn(b != null
                 ? $"[bounds] {key} {b.Value.size.x:F0}x{b.Value.size.y:F0} unit={0.01f * meta.nodeScale:F3}"

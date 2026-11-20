@@ -2,6 +2,7 @@
 // 全部语义与 web 播放器 main.js / docs/cg-playback-logic.md 一一对应。
 using System;
 using System.Collections.Generic;
+using System.IO;
 using UnityEngine;
 using Spine.Unity;
 
@@ -44,6 +45,11 @@ namespace TkfmPlayer
 
             var page = new CgPage { Meta = meta, Root = go, Stage = stage, LogFn = stage.LogFn };
             page.DisableNonContentNodes();
+            /* 背景节点的材质名必须在材质回退之前抓下来：FixAllMaterialsInPlace 会把共享材质
+             * 就地换成 Spine/Skeleton，Unity 换 shader 时丢弃旧属性表，之后既读不到 mainTexture
+             * 也看不出原材质叫什么（实测 shader=Hidden/InternalErrorShader + mainTexture=null，
+             * 但材质名 cgbg10111 仍可读）。SetupPageBackgrounds 依赖这个名单。 */
+            page.CaptureBackgroundTexNames();
             page.InitSkeleton();
             /* 非 censor 的 shader 回退仍走 FixAllMaterialsInPlace；censor/mosaic 的统一清理
              * 统一走 ReapplyCensorStrip（CustomSlotMaterials + Mosaic 附件 + 实际子 Renderer
@@ -54,6 +60,36 @@ namespace TkfmPlayer
             page.DisableTexturelessRenderers();
             return page;
         }
+
+        /* 背景节点 → (贴图名, 贴图对象) 快照（见 Create 里的注释）。
+         * 【关键】必须同时缓存 Texture 对象本身：cgbg 背景贴图在 bundle 里是 **hidden asset**
+         * （不在 m_Container 里，GetAllAssetNames()/LoadAllAssets() 都拿不到），
+         * 唯一可用的句柄就是 Background 材质的 _MainTex PPtr —— 而材质回退会把它换掉。
+         * 另外 mainTexture 属性对 Hidden/InternalErrorShader 材质返回 null，
+         * 但 GetTexture("_MainTex") 走序列化的 m_TexEnvs，仍能读到（实测）。 */
+        readonly Dictionary<Transform, (string name, Texture2D tex)> bgTexNames
+            = new Dictionary<Transform, (string, Texture2D)>();
+
+        void CaptureBackgroundTexNames()
+        {
+            bgTexNames.Clear();
+            foreach (var t in Root.GetComponentsInChildren<Transform>(true))
+            {
+                if (t == null || !IsBackgroundNode(t.gameObject.name)) continue;
+                var r = t.GetComponent<Renderer>() ?? t.GetComponentInChildren<Renderer>(true);
+                if (r == null || r.sharedMaterial == null) continue;
+                var m = r.sharedMaterial;
+                Texture2D got = null;
+                try { got = m.GetTexture("_MainTex") as Texture2D; } catch { }
+                if (got == null) { try { got = m.mainTexture as Texture2D; } catch { } }
+                string n = got != null ? got.name : m.name;
+                if (!string.IsNullOrEmpty(n)) bgTexNames[t] = (n, got);
+            }
+        }
+
+        static bool IsBackgroundNode(string n) =>
+            n == "Background"
+            || (n.StartsWith("Background (", StringComparison.Ordinal) && n.EndsWith(")", StringComparison.Ordinal));
 
         // Censors（马赛克遮罩）：贴图由游戏运行时按 CgMosaicFlag 指派、包内没有，
         // 游戏默认关马赛克 → 与游戏语义一致地禁用（开着会渲染成品红块）。
@@ -109,52 +145,61 @@ namespace TkfmPlayer
             {
                 if (t == null) continue;
                 var n = t.gameObject.name;
-                bool isBg = n == "Background"
-                    || (n.StartsWith("Background (", StringComparison.Ordinal)
-                        && n.EndsWith(")", StringComparison.Ordinal));
-                if (!isBg) continue;
+                if (!IsBackgroundNode(n)) continue;
                 if (!t.gameObject.activeSelf)
                 {
                     LogFn($"[bg] 节点 {n} prefab 原始即禁用（游戏侧不渲染），保持不动");
                     continue;
                 }
                 var r = t.GetComponent<Renderer>() ?? t.GetComponentInChildren<Renderer>(true);
-                var texName = r != null && r.sharedMaterial != null && r.sharedMaterial.mainTexture != null
-                    ? r.sharedMaterial.mainTexture.name : null;
-                /* 【Bug1 2026-11-18】背景贴图取用优先级：
-                 * ① alpha_png/<tex>.png（PC 导出直通 PNG，旧数据形态）；
-                 * ② 页 bundle 内 LoadAsset<Texture2D>(texName)——cgbg 贴图与 prefab 同包
-                 *    （设备端自解析管线没有 alpha_png 目录，全量导入后早期 CG 背景全消失
-                 *    的根因；bundle 走 SharedBundles 常驻缓存，Unload(false) 语义不毁贴图）；
-                 * ③ 都没有 → 保持禁用（沿用"不渲染"口径）。 */
-                Texture2D tex = null;
-                if (texName != null)
+                /* 贴图来源（顺序重要）：
+                 * ① 建页时抓下的对象快照（CaptureBackgroundTexNames，材质回退**之前**）。
+                 *    这是设备端唯一可靠的路径：cgbg 贴图在 bundle 里是 hidden asset，
+                 *    LoadAllAssets / GetAllAssetNames 都拿不到，只有材质 PPtr 能引用到它。
+                 * ② 材质对象现成的 mainTexture（材质未被回退时）。 */
+                string texName = null;
+                Texture2D texCaptured = null;
+                if (bgTexNames.TryGetValue(t, out var captured))
                 {
-                    tex = Stage.LoadPng(Stage.Data.AlphaPngPath(texName));
-                    if (tex == null && !string.IsNullOrEmpty(Meta.bundleFile))
+                    texName = captured.name;
+                    texCaptured = captured.tex;
+                }
+                if (string.IsNullOrEmpty(texName) && r != null && r.sharedMaterial != null)
+                {
+                    if (r.sharedMaterial.mainTexture != null) texName = r.sharedMaterial.mainTexture.name;
+                    else if (!string.IsNullOrEmpty(r.sharedMaterial.name)) texName = r.sharedMaterial.name;
+                }
+                /* 【Bug1 2026-11-19】背景贴图取用优先级：
+                 * ① 建页时从原材质抓到的 Texture 对象（设备端主路径，hidden asset）；
+                 * ② alpha_png/<tex>.png（PC 导出直通 PNG，旧数据形态）；
+                 * ③ 页 bundle 内按名找（只对 container 里公开的贴图有效）。
+                 * 都没有 → 保持禁用（沿用"不渲染"口径）。 */
+                Texture2D tex = texCaptured;
+                if (tex == null && texName != null) tex = Stage.LoadPng(Stage.Data.AlphaPngPath(texName));
+                if (tex == null && texName != null && !string.IsNullOrEmpty(Meta.bundleFile))
+                {
+                    try
                     {
-                        try
+                        var ab = Stage.LoadBundle(Meta.bundleFile);
+                        if (ab != null)
                         {
-                            var ab = Stage.LoadBundle(Meta.bundleFile);
-                            // 【Bug2 同款陷阱】LoadAsset(短名) 对 bundle 内资产可能 NULL（大小写
-                            // 归一问题，见 CgAudioSys.LoadClipFromBundle 注释）→ LoadAllAssets 过滤
-                            if (ab != null)
+                            string want = NormTexName(texName);
+                            foreach (var an in ab.GetAllAssetNames())
                             {
-                                foreach (var t2 in ab.LoadAllAssets<Texture2D>())
-                                    if (t2 != null && (t2.name == texName
-                                        || t2.name == texName.Replace("_rgb", "")
-                                        || texName.StartsWith(t2.name, StringComparison.Ordinal)))
-                                    { tex = t2; break; }
+                                if (NormTexName(Path.GetFileNameWithoutExtension(an)) == want)
+                                { tex = ab.LoadAsset<Texture2D>(an); break; }
                             }
-                            if (tex != null)
-                                LogFn($"[bg] 节点 {n} 贴图取自 bundle（alpha_png miss）：{texName} <- {tex.name}");
                         }
-                        catch (Exception e)
-                        {
-                            LogFn($"[bg] 节点 {n} bundle 贴图回退失败 {texName}: {e.Message}");
-                        }
+                        if (tex != null)
+                            LogFn($"[bg] 节点 {n} 贴图取自 bundle：{texName} <- {tex.name}");
+                    }
+                    catch (Exception e)
+                    {
+                        LogFn($"[bg] 节点 {n} bundle 贴图回退失败 {texName}: {e.Message}");
                     }
                 }
+                if (tex == texCaptured && tex != null && texName != null)
+                    LogFn($"[bg] 节点 {n} 贴图取自 prefab 材质（hidden asset）：{texName}");
                 if (r == null || tex == null)
                 {
                     t.gameObject.SetActive(false);      // 无材质/无直通 PNG/bundle 也没有：沿用"不渲染"口径
@@ -178,6 +223,30 @@ namespace TkfmPlayer
         public void SetPageBackgroundsVisible(bool v)
         {
             foreach (var r in PageBgRenderers) if (r != null) r.enabled = v;
+        }
+
+        /// <summary>贴图名归一化：去 _rgb/_RGB 后缀、小写。用于背景贴图的"相等"匹配
+        /// （manifest/材质里的名字带 _rgb，bundle 内 Texture2D 名可能不带，反之亦然）。</summary>
+        static string NormTexName(string n)
+        {
+            if (string.IsNullOrEmpty(n)) return "";
+            if (n.EndsWith("_rgb", StringComparison.OrdinalIgnoreCase)) n = n.Substring(0, n.Length - 4);
+            return n.ToLowerInvariant();
+        }
+
+        /* 【Bug1 2026-11-19】页面复用时刷新背景。
+         * SetupPageBackgrounds 只在 Create 跑一次，PageBgRenderers 里的 Renderer 挂在
+         * 本页 Root 下，Root 显隐时跟着开关——贴图永远是本页的，不会串页。
+         * 真正会"留在屏幕上"的是 op9 的 avgBg（BgCamera 正交精灵，CgStage.SetAvgBg 管），
+         * 它跟页无关。这里做成幂等入口，供 ShowPage 在页面重新激活后调用，
+         * 保证"prefab 里原本禁用 / 贴图后来才可用"的节点状态与当前环境一致。 */
+        public void RefreshPageBackgrounds()
+        {
+            if (Root == null) return;
+            // 已启用的四边形保持不动（贴图与材质都是本页创建、本页持有）。
+            // 只补一遍"当时因缺贴图被禁用"的节点：设备端导入完成前 alpha_png 可能还没落盘。
+            if (PageBgRenderers.Exists(r => r != null && r.enabled)) return;
+            SetupPageBackgrounds();
         }
 
         /* 【D24】prefab 的 SkeletonRendererCustomMaterials 会把 censor/mosaic 材质
@@ -313,12 +382,21 @@ namespace TkfmPlayer
                 // 【F1 重绑】已登记且属于当前 pageDir 的材质即使 shader 已回退（isSupported）
                 // 也要重新走一次：清场把 Stage PNG 销毁并还原了原贴图，这里负责 LoadPng 重绑。
                 bool needsRebind = stage != null && stage.NeedsPngRebind(m, pageDir);
-                /* 【跨页污染修复 2026-11-13】这里原有一个 boundElsewhere 早退：
-                 *   "已登记但属于别的 pageDir 且已解绑 → 本轮不要 LoadPng，避免把页 A 的贴图
-                 *    全量解码回来"。它是错的 —— 同一 bundle 的多个 prefab 共用同一 Material，
-                 * 单键登记时 pageDir 被先装的那页钉死，后来的页被这条早退永久拦下，
-                 * 主贴图停在无 alpha 的 ETC_RGB4 → 透明区黑/白/红/黄。
-                 * 现在登记键改成 (Material, pageDir)，每页各记各的绑定，跨页不再串。 */
+                /* 【Bug2 2026-11-19】设备端自解析管线不产出 alpha_png，而真机 GLES3 上游戏原
+                 * shader（Spine/RGBA/Skeleton RGBA）被判 supported=True → 下面那条门槛会直接
+                 * 跳过回退，材质原样上屏。但游戏的 alpha 在 _AlphaTex 双贴图里，spine 运行时
+                 * 不读它 → alpha 全 1 → 整片不透明（cg11542 96.6% 纯白）。
+                 * 所以**在门槛之前**先就地合成 _MainTex × _AlphaTex：
+                 *   - 真机：合成后游戏 shader 自己 rgb*=a，语义与游戏完全一致；
+                 *   - 编辑器：合成后仍走回退，ApplyFallbackInPlace 会识别 straight alpha。
+                 * 合成是幂等的（_AlphaTex 置空后不会再进），自引用 Mosaic 跳过。 */
+                /* 【2026-11-20 收窄】路线 A（spine shader 加 _AlphaTex + BlendMode 克隆补拷）生效后，
+                 * 真机 supported 材质走 shader 原生双贴图路径，不再需要合成
+                 * （合成每页多付一张 2048² RGBA ≈16MB + ReadPixels 停顿）。
+                 * 仅 isSupported=false（编辑器 DX11 / 缺 blob）时合成兜底——此时 clone/原材质
+                 * 的 _AlphaTex 槽仍可经 GetTexture 读到（不走 HasProperty 门槛，见 CgStage）。 */
+                if (!censor && !CgParticles.IsOriginalParticleMaterial(m) && !m.shader.isSupported)
+                    stage?.CompositeAlphaTex(m, pageDir);
                 if (m.shader.isSupported && !censor && !needsRebind) { skippedSupported++; continue; }
                 if (censor) log($"[mat] 强制回退 censor 材质 {m.name} shader={m.shader.name}");
                 // 【缓存污染防护 2026-11-07】粒子 bundle 走进程级缓存，其原始材质归
@@ -358,6 +436,11 @@ namespace TkfmPlayer
                     seen++;
                     bool censor = IsCensorMaterial(m);
                     bool needsRebind = stage != null && stage.NeedsPngRebind(m, pageDir);
+                    /* 【Bug2 同款】角色 cb 骨架同样是 _MainTex × _AlphaTex 双贴图。
+                     * 【2026-11-20 收窄】同上：仅 isSupported=false 时合成兜底，
+                     * 真机走 shader 原生双贴图路径（路线 A）。 */
+                    if (!censor && !CgParticles.IsOriginalParticleMaterial(m) && !m.shader.isSupported)
+                        stage?.CompositeAlphaTex(m, pageDir);
                     if (m.shader.isSupported && !censor && !needsRebind) continue;
                     if (CgParticles.IsOriginalParticleMaterial(m)) continue;
                     if (ApplyFallbackInPlace(stage, log, pageDir, m, fallback, ref blendCount)) fixedCount++;
@@ -412,11 +495,14 @@ namespace TkfmPlayer
             if (!shaderChanged && !texChanged) return false;
 
             m.shader = target;
-            /* 绑的是 alpha_png 直通（straight RGBA）时**必须**开 _STRAIGHT_ALPHA_INPUT：
+            /* 绑的是 straight RGBA 数据时**必须**开 _STRAIGHT_ALPHA_INPUT：
              * Spine/Skeleton 的片元是 PMA 语义（rgb *= a），straight 图不预乘会出现白边/整体偏亮。
-             * 旧实现只在 isBlend（Screen/Multiply/Additive 变体）时开，其余回退材质漏了这个关键字
-             * （cg10002 的 CG10002_01_CG10002_013_Censor 就是实例）。判据应是"有没有绑 straight PNG"。 */
-            if (bind != null) m.EnableKeyword("_STRAIGHT_ALPHA_INPUT");
+             * 判据两种来源：① 绑了 alpha_png 直通 PNG（bind != null）；
+             * ② 主贴图是运行时合成的 _rgba 贴图（CompositeAlphaTex，主贴图名带 _rgba 后缀，
+             *    此时 bind 恒 null——合成贴图本身已是 straight RGBA，不能再按"PMA 原图"处理）。 */
+            bool straightData = bind != null
+                || (mt != null && mt.name.EndsWith("_rgba", StringComparison.Ordinal));
+            if (straightData) m.EnableKeyword("_STRAIGHT_ALPHA_INPUT");
             else m.DisableKeyword("_STRAIGHT_ALPHA_INPUT");
             if (isBlend) blendCount++;
             if (bind != null)
@@ -626,19 +712,30 @@ namespace TkfmPlayer
                 State.End += OnSpineStateEvent;
             }
 
-            // 初始皮肤 → setup pose → 初始动画（与 web showPage 一致）
+            // 初始皮肤 → setup pose → 初始动画
             var skin = Meta.initialSkin;
             if (!string.IsNullOrEmpty(skin) && Skeleton.Data.FindSkin(skin) != null)
                 Skeleton.SetSkin(skin);
             Skeleton.SetSlotsToSetupPose();
             Skeleton.UpdateWorldTransform();
 
-            var anim = Meta.initialAnimation;
-            if (string.IsNullOrEmpty(anim) && Meta.animations.Count > 0)
-                anim = Meta.animations[0];   // web showPage 同款回退（main.js:788）；152 页 initial_animation=""（如 cg10401）
-            if (!string.IsNullOrEmpty(anim) && Skeleton.Data.FindAnimation(anim) != null)
-                State.SetAnimation(0, anim, true);
-            LogFn($"[anim] init={anim ?? "(none)"} initialAnimation=\"{Meta.initialAnimation}\" track0={(State.GetCurrent(0) != null ? State.GetCurrent(0).Animation.Name : "-")}");
+            /* 【游戏真值 2026-11-20，Bug4 修复】初始动画恒为 Act_01：
+             * CreateSpineCG.asm 0x02866680-0x02866690 结尾无条件 bl GSpineCGObj__PlayIdle(1)，
+             * PlayIdle.asm 0x02864350 → Format("Act_{0:D2}",1) → SetAnimation(0,"Act_01",true)。
+             * prefab 的 _animationName（160 页为 ""）与 manifest 的 initial_animation 都不参与
+             * —— 旧实现取 initial_animation/animations[0] 是错的：
+             *   cg11291 的 animations[0]=A_01 是纯飘雪特效动画（34 条时间轴全是 Snow、Flake、Drop 系骨骼，
+             *   身体骨骼/附件零条），游戏永不播它 → 主体停在 setup pose 目视"首个动作静止"；
+             *   30 页的 animations[0] 是 =TEST/Work/52625 等美术残留名。
+             * FindAnimation 未命中时不打动画（真值 spine SetAnimation 对缺失名会抛异常；
+             * 播放器降级为静置 setup pose，不让整条剧本中断）。 */
+            const string InitAnim = "Act_01";
+            if (Skeleton.Data.FindAnimation(InitAnim) != null)
+                State.SetAnimation(0, InitAnim, true);
+            else
+                LogFn($"[anim] 本页无 {InitAnim}（真值 PlayIdle(1) 找不到动画），骨架停在 setup pose");
+            LogFn($"[anim] init={InitAnim}（真值 PlayIdle(1)；prefab initialAnimation=\"{Meta.initialAnimation}\" 不参与）"
+                + $" track0={(State.GetCurrent(0) != null ? State.GetCurrent(0).Animation.Name : "-")}");
 
             BuildSlotIdxList();
             CountSoundPositions();
@@ -726,6 +823,7 @@ namespace TkfmPlayer
             // 【DestroyImmediate】无头泵帧不走 PlayerLoop，Destroy 永不落盘 → 换页后旧页面继续渲染
             if (Root != null) UnityEngine.Object.DestroyImmediate(Root);
             Root = null; SAnim = null; customSkin = null;
+            slotAlphaTweens.Clear();   // 补间持有的 Slot 引用随骨架销毁，一并清掉防悬挂
         }
 
         // ------------------------------------------------------------ 取景辅助
@@ -934,22 +1032,73 @@ namespace TkfmPlayer
             int idx = slotIdxList[k];
             var s = Skeleton.Slots.Items[idx];
             if (s == null) return;
+            /* 【游戏真值 2026-11-20，Bug5 修复】GSpineCGObj.SetSlot @0x2864c70 四分支：
+             *   show,close=1 → 附件 null 才 SetToSetupAttachment；slot.a=1 硬切（0x2864e18）
+             *   show,close=0 → 同上装附件；FadeAlpha(a→1.0, 0.3s)（0x2864fec-0x2865018）
+             *   hide,close=1 → slot.a=0 + Attachment=null + slotStateAy 置 1（0x2864fd4-0x2864fe8）
+             *   hide,close=0 → 只 FadeAlpha(a→0.0, 0.3s)，不动附件；slotStateAy 清 0（0x2864ffc）
+             * closeAttachment 语义 = "要不要摘附件"，不是时间；第三参严格 ==1 归一
+             * （0x02164770 cmp w9,#1 / cset eq，savg11683 的 44700 → false）。
+             * 0.3f 常量在 0xbe1aec。软切是 0.3s 交叉淡化——旧实现瞬切，op25 组团换装
+             * （savg11683 pc100-108 胸衣 L2/R2/Cloth2 淡出 + R1/Nipple 淡入）在播放器里
+             * 变成"半个胸突然消失、下一帧突然恢复"。 */
             if (visible)
             {
                 // 真值：if (slot.Attachment == null) slot.SetToSetupAttachment(); —— 与 close 无关
                 if (s.Attachment == null) SetSetupAttachment(idx);
-                s.A = 1;
-                hardHidden.Remove(slotArg);
+                if (close) { s.A = 1; KillSlotAlpha(s); }   // 硬切（0x2864e14 str 1.0f）+ 掐同槽旧补间
+                else StartSlotAlpha(s, 1f);                 // FadeAlpha(→1, 0.3s)
+                hardHidden.Remove(slotArg);                 // 显示/软隐藏都清位（0x286501c）
             }
             else
             {
-                s.A = 0;
-                if (close) { s.Attachment = null; hardHidden.Add(slotArg); }
-                else hardHidden.Remove(slotArg);
+                if (close)
+                {
+                    s.A = 0;
+                    s.Attachment = null;                    // 0x2864fd8 set_Attachment(null)
+                    KillSlotAlpha(s);                       // 掐同槽旧补间（否则下帧把 a 拉回去）
+                    hardHidden.Add(slotArg);                // 0x2864fe4 SetBit0_n(...,1)
+                }
+                else
+                {
+                    StartSlotAlpha(s, 0f);                  // FadeAlpha(→0, 0.3s)，不动附件
+                    hardHidden.Remove(slotArg);             // 软隐藏同样清位
+                }
             }
             if (!quiet)
-                LogFn($"[op25] Slot_{slotArg:D2} -> #{idx + 1} {s.Data.Name} {(visible ? "show" : "hide")}{(close ? "（硬切）" : "（软切）")}");
+                LogFn($"[op25] Slot_{slotArg:D2} -> #{idx + 1} {s.Data.Name} {(visible ? "show" : "hide")}"
+                    + $"{(close ? "（硬切）" : "（软切 0.3s 淡化）")}");
         }
+
+        /* op25 软切（close=false）的 0.3s alpha 补间（真值 DOTweentUtil.FadeAlpha(Slot,...,0.3f,...)，
+         * setter 只写 Slot.a @0x025909ac str s0,[x8,#0x2c]。由 Runner 的帧循环驱动
+         * UpdateSlotAlphas（Play 模式 CgPlayerBootstrap.Update / 无头 CgHeadlessSession.Frame）。 */
+        sealed class SlotAlphaTween { public Spine.Slot slot; public float from, to; public double t0; }
+        const double SlotFadeMs = 300;                            // 0xbe1aec = 0.3f
+        readonly List<SlotAlphaTween> slotAlphaTweens = new List<SlotAlphaTween>();
+
+        void StartSlotAlpha(Spine.Slot s, float to)
+        {
+            // 同槽旧补间直接覆盖（真值 DOTween 同目标会新建 tween；显示语义取最新指令）
+            KillSlotAlpha(s);
+            if (Math.Abs(s.A - to) < 0.001f) { s.A = to; return; }
+            slotAlphaTweens.Add(new SlotAlphaTween { slot = s, from = s.A, to = to, t0 = CgCameraFx.ClockMs });
+        }
+
+        void KillSlotAlpha(Spine.Slot s) => slotAlphaTweens.RemoveAll(t => ReferenceEquals(t.slot, s));
+
+        public void UpdateSlotAlphas(double now)
+        {
+            for (int i = slotAlphaTweens.Count - 1; i >= 0; i--)
+            {
+                var t = slotAlphaTweens[i];
+                float k = Mathf.Clamp01((float)((now - t.t0) / SlotFadeMs));
+                t.slot.A = t.from + (t.to - t.from) * k;
+                if (k >= 1f) slotAlphaTweens.RemoveAt(i);
+            }
+        }
+
+        public int SlotAlphaTweenCount => slotAlphaTweens.Count;
 
         public List<(int idx, string name, float a, string att)> VisibleInfo()
         {

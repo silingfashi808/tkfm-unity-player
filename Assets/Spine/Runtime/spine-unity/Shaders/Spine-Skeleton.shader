@@ -2,6 +2,11 @@ Shader "Spine/Skeleton" {
 	Properties {
 		_Cutoff ("Shadow alpha cutoff", Range(0,1)) = 0.1
 		[NoScaleOffset] _MainTex ("Main Texture", 2D) = "black" {}
+		/* 【Bug2 2026-11-20，游戏复刻】天下布魔的 CG 材质是双贴图：_MainTex(RGB) +
+		 * _AlphaTex(灰度掩码)，游戏 shader（Spine/RGBA/Skeleton RGBA）无条件
+		 * tex2D(_AlphaTex,uv).x 乘进 alpha（GLES3 片元实测）。_AlphaTex 默认白=不改变 alpha，
+		 * 向后兼容无掩码的普通素材。 */
+		[NoScaleOffset] _AlphaTex ("Alpha (A)", 2D) = "white" {}
 		[Toggle(_STRAIGHT_ALPHA_INPUT)] _StraightAlphaInput("Straight Alpha Texture", Int) = 0
 		[HideInInspector] _StencilRef("Stencil Reference", Float) = 1.0
 		[HideInInspector][Enum(UnityEngine.Rendering.CompareFunction)] _StencilComp("Stencil Comparison", Float) = 8 // Set to Always as default
@@ -40,6 +45,7 @@ Shader "Spine/Skeleton" {
 			#pragma fragment frag
 			#include "UnityCG.cginc"
 			sampler2D _MainTex;
+			sampler2D _AlphaTex;
 
 			struct VertexInput {
 				float4 vertex : POSITION;
@@ -63,6 +69,9 @@ Shader "Spine/Skeleton" {
 
 			float4 frag (VertexOutput i) : SV_Target {
 				float4 texColor = tex2D(_MainTex, i.uv);
+				/* 游戏真值：alpha 乘 _AlphaTex 掩码（GLES3 片元 u_xlat16_0.w = tex2D(_AlphaTex).x）。
+				 * 直乘 rgb*=a 之前完成合并，straight 预乘用合并后的 a。 */
+				texColor.a *= tex2D(_AlphaTex, i.uv).x;
 
 				#if defined(_STRAIGHT_ALPHA_INPUT)
 				texColor.rgb *= texColor.a;

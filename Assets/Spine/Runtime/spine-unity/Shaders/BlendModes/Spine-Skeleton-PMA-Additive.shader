@@ -1,4 +1,4 @@
-﻿// Spine/Skeleton PMA Screen
+// Spine/Skeleton PMA Screen
 // - single color multiply tint
 // - unlit
 // - Premultiplied alpha Multiply blending
@@ -9,6 +9,7 @@ Shader "Spine/Blend Modes/Skeleton PMA Additive" {
 	Properties {
 		_Color ("Tint Color", Color) = (1,1,1,1)
 		[NoScaleOffset] _MainTex ("MainTex", 2D) = "black" {}
+		[NoScaleOffset] _AlphaTex ("Alpha (A)", 2D) = "white" {}   // Bug2 游戏复刻：双贴图 alpha 掩码，默认白=向后兼容
 		[Toggle(_STRAIGHT_ALPHA_INPUT)] _StraightAlphaInput("Straight Alpha Texture", Int) = 0
 		_Cutoff ("Shadow alpha cutoff", Range(0,1)) = 0.1
 		[HideInInspector] _StencilRef("Stencil Reference", Float) = 1.0
@@ -49,6 +50,7 @@ Shader "Spine/Blend Modes/Skeleton PMA Additive" {
 			#pragma fragment frag
 			#include "UnityCG.cginc"
 			uniform sampler2D _MainTex;
+			uniform sampler2D _AlphaTex;
 			uniform float4 _Color;
 
 			struct VertexInput {
@@ -73,6 +75,7 @@ Shader "Spine/Blend Modes/Skeleton PMA Additive" {
 
 			float4 frag (VertexOutput i) : SV_Target {
 				float4 texColor = tex2D(_MainTex, i.uv);
+				texColor.a *= tex2D(_AlphaTex, i.uv).x;   // 游戏真值：alpha 乘掩码（0x4414be4 补丁语义）
 
 				#if defined(_STRAIGHT_ALPHA_INPUT)
 				texColor.rgb *= texColor.a;

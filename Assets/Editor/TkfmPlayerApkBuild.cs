@@ -48,6 +48,12 @@ public static class TkfmPlayerApkBuild
         "Legacy Shaders/Particles/Additive",
         "Particles/Standard Unlit",
         "UI/Default",
+        /* 运行时 _MainTex × _AlphaTex 合成（CgStage.CompositeAlphaTex）。
+         * 设备端自解析管线不产出 alpha_png，真机 GLES3 又保留游戏原 shader
+         * （Spine/RGBA/Skeleton RGBA supported=True），双贴图的 alpha 掩码永远不生效
+         * → 整片不透明（Bug2 全白 / Bug6 粒子白方块）。靠这条在运行时现合成，零导入成本。
+         * 该 shader 在 Resources/ 下用 Resources.Load 取，本清单只做打包期显式检查。 */
+        "Tkfm/AlphaComposite",
     };
 
     // sdkmanager.bat 的 java 行展开 %SDKMANAGER_OPTS%，子进程继承本进程环境变量。

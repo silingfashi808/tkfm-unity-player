@@ -27,7 +27,10 @@ namespace TkfmPlayer
         public const float FovDefault = 60f, FovMin = 1f, FovMax = 179f;
 
         // ---- 状态
-        public Vec st;                  // x,y（世界单位，/100）、z（push，/100，>=1）、rot（度，/100）、fov（度）
+        /* 真值初始机位 = UI_Avg 序列化 CgCamera (0,0,-100) fov60（uis_cameras.json 实测）。
+         * st 只存 push（相机 z 恒 -ZOffset=-100），fov 必须初始 60 —— contain 删除后
+         * !active 分支也走公式，fov=0 会 tan(0)=0 → dist 除零 NaN。 */
+        public Vec st = Vec.Of(fov: FovDefault);   // x,y（世界单位，/100）、z（push，/100）、rot（度，/100）、fov（度）
         public bool active;              // false = contain 取景（还没收到带 z 的镜头指令）
         public bool enabled = true;      // 镜头开关（调试）
         public bool cgCutOn;             // op70 状态（日志用）
@@ -52,9 +55,14 @@ namespace TkfmPlayer
         public void CamSetPush(float z) { st.z = ClampZ(z); twPush = null; active = true; ApplyTransform(); }        public void CamSetRot(float rot) { st.rot = rot; twRot = null; ApplyTransform(); }
         public void CamSetFov(float fov) { st.fov = ClampFov(fov); twFov = null; ApplyTransform(); }
 
-        public void CamApplyNow(float x, float y, float z, float rot, float fov = float.NaN)
+        public void CamApplyNow(float x, float y, float z, float rot, float fov = float.NaN, bool rawZ = false)
         {
-            st.x = x; st.y = y; st.z = ClampZ(z); st.rot = rot;
+            st.x = x; st.y = y;
+            /* 【真值 2026-11-20】fresh 装载 transCG.z=0（CreateSpineCG initPos=(0,0,0)，
+             * CreateCgItem.asm 0x21705c4 读 UI_Avg statics+0xBC=POS_CG_INIT）。
+             * 旧 ClampZ(0)=1 造成 1/100 距离偏差（≈1%），对齐为免钳。in-dict push 照旧钳。 */
+            st.z = rawZ ? z : ClampZ(z);
+            st.rot = rot;
             if (!float.IsNaN(fov)) st.fov = ClampFov(fov);
             active = true;
             KillTweens();
@@ -237,27 +245,17 @@ namespace TkfmPlayer
         public void ApplyTransform()
         {
             if (cam == null || worldRoot == null) return;
-            if (!enabled || !active)
-            {
-                // 未收到 op26 之前：整页适配（contain，0.98 边距）—— 对应 web 的 contain 分支
-                Bounds? bb = boundsProvider?.Invoke();
-                if (bb == null) return;
-                var b = bb.Value;
-                float tanHalf = MathF.Tan((st.fov / 2f) * MathF.PI / 180f);
-                if (tanHalf <= 0.0001f) return;
-                float aspect = viewAspect;                       // 半宽 = 半高 × 画幅比
-                float halfHNeed = b.extents.y / 0.98f;
-                float halfWNeed = b.extents.x / 0.98f;
-                float dist = Math.Max(halfHNeed / tanHalf, halfWNeed / (tanHalf * aspect));
-                // 注意：contain 模式不停止 motion/vibrate —— 它们的值照常推进，只是不被应用（与 web 一致）
-                camT.SetPositionAndRotation(new Vector3(b.center.x, b.center.y, -dist), Quaternion.identity);
-                worldRoot.localPosition = new Vector3(0, 0, 0);
-                cam.fieldOfView = st.fov;
-                screenShake?.Invoke(0, 0);
-                float zoomC = 1f / (2f * tanHalf * dist);   // 世界单位→屏幕的相对缩放（越大越放大）
-                lastFit = ("contain", dist, b.extents.y / 0.98f, b.center.x, b.center.y, 0, zoomC);
-                return;
-            }
+            if (!enabled) return;
+            /* 【游戏真值 2026-11-20，Bug3 修复】删除 contain 整页适配分支。
+             * disasm 全量核对（ShowCGPic / CreateSpineCG / CreateCgItem / DoCgSetPos /
+             * DoCgSetScale / DoCgSetFOV）证明游戏没有任何"按 bounds 拉相机"的逻辑：
+             * UI_Avg 的 CgCamera 序列化即 (0,0,-100) fov60，op16 装载瞬间 ApplyCgLoadCamera
+             * 直接写 (args[3]/100, args[4]/100, -100)，之后 op20/21/26/27 在此之上补间；
+             * 装载瞬间装不下就是装不下（老页靠大 z 推拉取景，savg10091 #47 z=324）。
+             * 旧 contain 分支是播放器（与 web）的发明——web 侧有意保留差异（docs 已记）。
+             * !active（有页未收到机位）时按 st 初始值落地 = 真值装载前状态 (0,0,fov60)；
+             * 无页（对白段/图鉴预览）保持"不动"旧行为（return，相机停在上一次机位）。 */
+            if (!active && boundsProvider != null && !boundsProvider().HasValue) return;
             float mx = st.x + motionPos.a + vib.a;
             float my = st.y + motionPos.b + vib.b;              // Unity y-up，与游戏一致，不取反
             float rotDeg = st.rot + motionAng.a;

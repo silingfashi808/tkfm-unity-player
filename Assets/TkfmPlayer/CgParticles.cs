@@ -194,11 +194,22 @@ namespace TkfmPlayer
          * alpha 形状掩码存 `_AlphaTex`/`_AlphaTexture`（粉爱心/「啾」字的形状在掩码里）。
          * 单拷 _MainTex 会把全帧 RGB 当形状 → 白色光晕（首版验收暴露）。
          * export_unity.py 已把双贴图预合成为 RGBA PNG（alpha_png/particles/<材质名>.png），
-         * 取图顺序：合成图 → 原材质 mainTexture/_Texture → BlobTex。 */
+         * 取图顺序：合成图 → **运行时合成** → 原材质 mainTexture/_Texture → BlobTex。
+         *
+         * 【Bug6 2026-11-19】设备端自解析管线不产出 alpha_png/particles/，真机 GLES3 上
+         * 粒子 shader 也不 supported（走 FallbackShader = Legacy Additive），于是单拷
+         * _MainTex（ETC1 RGB，alpha 恒 1）× Additive = **整矩形不透明**：
+         * 用户看到的"粉色颜文字播放时约 0.2s 的白色正方形边框"。0.2s 是
+         * colorOverLifetime 的 alpha 爬升 + op54/op55 的 Stop 时间窗。
+         * 根因不是"贴图晚到"（前一版加的 Simulate 预热无效：Play 会重置；且真机不走 ManualSim），
+         * 而是 **alpha 掩码从来没被乘进来**。这里在无合成图时现场合成。 */
         Texture2D FallbackTexFor(Material m)
         {
             var comp = stage.LoadPng(stage.Data.AlphaPngPath("particles/" + m.name));
             if (comp != null) return comp;
+            // 运行时合成 _MainTex × _AlphaTex（与导出端逐像素同口径）
+            var live = stage.CompositeAlphaTex(m, "particles/" + m.name);
+            if (live != null) return live;
             if (m.HasProperty("_MainTex") && m.mainTexture is Texture2D t2) return t2;
             if (m.HasProperty("_Texture") && m.GetTexture("_Texture") is Texture2D t3) return t3;
             return BlobTex();
@@ -255,11 +266,22 @@ namespace TkfmPlayer
                     var m = mats[i];
                     if (m == null || m.shader == null) continue;
                     if (m.name.EndsWith("(fallback)", StringComparison.Ordinal)) continue;
-                    // 登记原始材质（fallback 材质不登记）；无论 shader 当前是否"受支持"
-                    //（可能已被 spine 侧全局扫描就地污染）都强制重建 fallback —— 自愈路径。
-                    // 粒子 prefab 的原始材质本来就是 Android blob（isSupported=false），
-                    // 正常路径行为与旧版一致。
+                    // 登记原始材质（fallback 材质不登记）——防 spine 侧全局扫描就地污染（2026-11-07）。
                     originalParticleMaterials.Add(m);
+                    /* 【Bug6 2026-11-20，游戏真值】加 isSupported 门槛：
+                     * 游戏粒子 shader（Custom/Particles/Alpha Blended EX / AdditiveEX 等）在真机
+                     * GLES3 有 blob（platforms [5,9] 实测），且是无条件 tex2D(_AlphaTex) 的双贴图
+                     * 语义 —— supported 时应原样上屏，让 _AlphaTex 掩码生效（RGB 贴图自带的
+                     * 出血白边被掩码裁掉）；旧实现无条件换 Legacy Additive + 单张 _MainTex，
+                     * 白边×Additive=整矩形白块（0.2s 白框的形状成因）。
+                     * 只有 isSupported=false（编辑器 DX11 / 老 GPU）才落到 fallback + 合成图。 */
+                    if (m.shader.isSupported && !m.shader.name.StartsWith("Spine/", StringComparison.Ordinal))
+                    {
+                        LogFn($"[particle] shader 保留（supported，游戏真值双贴图路径）{m.shader.name}（{m.name}）");
+                        continue;
+                    }
+                    /* shader 名是 Spine/* 的"supported"材质 = 被 spine 侧全局扫描污染过的粒子材质
+                     * （2026-11-07 事故形态）—— 仍走重建 fallback 自愈。 */
                     var fb = FallbackShader != null && FallbackShader.isSupported
                         ? FallbackShader
                         : Shader.Find("Particles/Additive");

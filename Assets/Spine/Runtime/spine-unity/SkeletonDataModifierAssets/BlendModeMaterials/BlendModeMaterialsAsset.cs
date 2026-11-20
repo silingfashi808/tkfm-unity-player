@@ -109,10 +109,27 @@ namespace Spine.Unity {
 				if (newPage == null) {
 					newPage = originalPage.Clone();
 					var originalMaterial = originalPage.rendererObject as Material;
-					newPage.rendererObject = new Material(materialTemplate) {
+					var newMaterial = new Material(materialTemplate) {
 						name = originalMaterial.name + " " + materialTemplate.name,
 						mainTexture = originalMaterial.mainTexture
 					};
+					/* 【Bug2 2026-11-20，游戏补丁复刻】天下布魔给 spine-unity 打了官方没有的补丁：
+					 * BlendMode 克隆时把原材质的 _AlphaTex 一并拷进克隆材质
+					 * （disasm 0x4414bd0-0x4414c1c：get_mainTexture→set_mainTexture→
+					 * HasProperty("_AlphaTex")→GetTexture→SetTexture）。
+					 * stock 3.8 只拷 mainTexture —— 游戏的 CG 材质是双贴图
+					 * （_MainTex=RGB + _AlphaTex=灰度掩码，shader 无条件 tex2D(_AlphaTex) 采样），
+					 * 克隆丢掩码后 alpha 回落 shader 默认白=1：
+					 * cg11542 的 Light2（5002² 全屏 Additive、RGB 纯白、掩码均值 0.03）以
+					 * Blend One One 每像素 +1 → 整屏饱和纯白（软件渲染对账 6.28%→100% 白）。
+					 * 前提：本工程 4 个 spine shader 已加 _AlphaTex 属性（见同批 shader 修改）。
+					 * 【编辑器注意】门槛用 GetTexture 判空而不是 HasProperty：bundle 的 blob shader
+					 * 在编辑器上没有属性表（HasProperty 恒 false），但 m_TexEnvs 序列化数据
+					 * 仍可经 GetTexture 读到（CgPage 侧同款实证）。 */
+					var clonedAlpha = originalMaterial.GetTexture("_AlphaTex");
+					if (clonedAlpha != null)
+						newMaterial.SetTexture("_AlphaTex", clonedAlpha);
+					newPage.rendererObject = newMaterial;
 					cache.Add(key, newPage);
 				}
 

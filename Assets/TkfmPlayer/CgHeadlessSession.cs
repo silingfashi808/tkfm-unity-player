@@ -184,6 +184,7 @@ namespace TkfmPlayer
                 page.SAnim.Update(animDt);
                 page.SAnim.LateUpdate();
                 page.UpdateTsTween(now);
+                page.UpdateSlotAlphas(now);   // op25 软切 0.3s alpha 补间（游戏真值 FadeAlpha 0.3f）
             }
             // 逐 pc 快照在 Tick 之前取（2026-11-04，D22）：上一帧 Tick 里产生的状态变化
             // （建页 / op23 换动画 / op24 换肤）已经过本帧 SAnim.Update 一次真实推进，
