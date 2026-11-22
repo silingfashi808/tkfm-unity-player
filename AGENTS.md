@@ -52,7 +52,7 @@ Python：`D:\py-uv`（所有第三方库，勿再建 venv）；ffmpeg：`C:\User
 `CgPlayerCli`（跑剧本/抓帧/showcase 视频）、`CgPlayerProbe`（265 项 per-op）、`CgGallerySmoke`（角色/槽/筛选/布局/点击 + 选人不重定位）、
 `CgUpdateUnpackerSmoke`（30）、`CgUpdateIndexerSmoke`（47，含 cg11061 重建回归）、`CgUpdateImportSmoke`（53，自造数据 + 2026-11-22 更新后对白表刷新回归 11 项）、
 `CgDevicePipelineSmoke`（全管线对账 PC 产物，77s，ALL PASS + P7 pill 补齐 10 项）、`CgSettingsSmoke`、`CgDialogSmoke`（57）、`CgHomeSmoke`（含 F3/F4/F5）、
-`CgCharaViewerSmoke`（82 = 旧 58 换网格口径 + 网格/分批/弹窗 24；2026-11-22 网格重构起）、`CgScreenFitSmoke`（20）、`CgLoadingSmoke`、`CgFfCameraAudit`（8 剧本×8 项 = 64，改快进/相机后必跑）、
+`CgCharaViewerSmoke`（83 = 旧 58 换网格口径 + 网格/分批/弹窗/真实按钮路径 25；2026-11-22 网格重构起）、`CgScreenFitSmoke`（20）、`CgLoadingSmoke`、`CgFfCameraAudit`（8 剧本×8 项 = 64，改快进/相机后必跑）、
 `CgCharaShot`（三相机合成出图 + 像素断言）、`BundleAB`/`TkfmApkBuild`/`SetAndroidPaths`/`DiagNdk*`（探针构建链，已结案）、
 `TkfmPlayerApkBuild`（播放器 APK 构建，IL2CPP/ARM64/GLES3，默认 Development 便于 run-as）。
 
@@ -82,7 +82,7 @@ Python：`D:\py-uv`（所有第三方库，勿再建 venv）；ffmpeg：`C:\User
 | 设置页 on/off 胶囊白板 | `CgUiSpriteExporter` + `Resources/UiSeed` | 双因：种子缺 `ui_btn_pill_on/off.png` + skin.json 旧版；P7"锚 JSON 在→整目录跳过"老数据根永远补不进。种子已对齐 PC（32 文件），P7 改逐文件幂等；实机无需重装，下次导入/更新管线自动补齐 |
 | 图鉴选人自动重定位 | `CgGallery.Select` | 删 ScrollToSelected（BuildStrip 打开/切筛选路径保留）；预取窗口按当前视口 + 选中卡索引直接入队；冒烟 `select-no-reposition`，窗口断言 25→26 |
 | 角色鉴赏触摸系统 | `CgCharaViewerUi` | 仿原作看板娘：Touch_00/01/02 prefab 真值多边形分区（PNPOLY，面积升序小分区优先）、反应动画分区优先 Act_11/12/13 → 随机 Act_NN → AVG_Hit 兜底、播完回 AVG_Idle、语音池 `(charID-9001)*1000`、连点 3s/5 次特殊反应（UI_Home 真值常量）；Interactive 服务器表缺失 → 分区→Act 映射等 7 项推断，见 task4 报告 |
-| 角色鉴赏网格选人（2026-11-22 晚） | `CgCharaGridUi.cs`（新）+ `CgCharaViewerUi` 重构 | 右侧文字列表退场 → 全屏 4 列网格选人页 + 鉴赏页双状态（同画布 GridRoot/ViewerRoot 切换）；筛选弹窗复刻 CgGallery（自包含，不改图鉴本体）；缩略图 P1 分批移植（竖向「首可见卡」驱动）；冒烟 58→82 |
+| 角色鉴赏网格选人（2026-11-22 晚） | `CgCharaGridUi.cs`（新）+ `CgCharaViewerUi` 重构 | 右侧文字列表退场 → 全屏 4 列网格选人页 + 鉴赏页双状态（同画布 GridRoot/ViewerRoot 切换）；筛选弹窗复刻 CgGallery（自包含，不改图鉴本体）；缩略图 P1 分批移植（竖向「首可见卡」驱动）；冒烟 58→83 |
 
 > 统一重跑（2026-11-22）：`CgPlayerProbe` **265/265**、`CgUpdateImportSmoke` **53**、`CgDevicePipelineSmoke` 失败 0（text.sc 149688=149688 对账）、`CgGallerySmoke` 52 ALL PASS、`CgCharaViewerSmoke` 58/58、`CgHomeSmoke` 75/75（pill 断言含）、`CgSettingsSmoke` 27/27。
 
