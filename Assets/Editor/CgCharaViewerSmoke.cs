@@ -594,6 +594,43 @@ public static class CgCharaViewerSmoke
             Check("drag-clamp-y-max", Mathf.Abs(dragY2.y - (dragP0.y + 2070f)) < 1e-3f,
                   $"({dragY2.x:F1},{dragY2.y:F1}) → 偏移 y=+2070");
 
+            /* ---- 18) UI 序列化真值配色（2026-11-22 收尾，探针 work/tmp/chara_color_probe.py
+             * 对 UI_ChaInfo/GrpView 取证）：底板 UIbtn_007 一律 alpha=0（透明热区）、衣架
+             * 图标/数字可用=白×1（当前）/×0.65（可用非当前，自定）/×0.235（缺变体）、
+             * 滑条 Background=UIbak_001×(0,0,0,0.196)、Fill=UIbak_001×(0.18,0.729,0.973,1)
+             * =#2EB9F8、Handle=UIbak_026×白。 */
+            Check("truth-hanger-base-transparent", BaseAlpha("BtnHanger1") == 0f && BaseAlpha("BtnHanger2") == 0f
+                  && BaseAlpha("BtnHanger3") == 0f && BaseAlpha("BtnCloth") == 0f,
+                  $"{BaseAlpha("BtnHanger1")}/{BaseAlpha("BtnHanger2")}/{BaseAlpha("BtnHanger3")}/{BaseAlpha("BtnCloth")}（UIbtn_007 ×0）");
+            Check("truth-zoom-base-transparent", BaseAlpha("BtnZoomOut") == 0f && BaseAlpha("BtnZoomIn") == 0f,
+                  $"{BaseAlpha("BtnZoomOut")}/{BaseAlpha("BtnZoomIn")}（UIbtn_007 ×0，只显示 Icon）");
+            var h1Icon = GameObject.Find("BtnHanger1/Icon")?.GetComponent<UnityEngine.UI.Image>();
+            var h2Icon = GameObject.Find("BtnHanger2/Icon")?.GetComponent<UnityEngine.UI.Image>();
+            Check("truth-hanger-icon-alpha", h1Icon != null && h2Icon != null
+                  && Mathf.Abs(h1Icon.color.a - 1f) < 1e-4f
+                  && Mathf.Abs(h2Icon.color.a - 0.65f) < 1e-4f,
+                  $"h1={h1Icon?.color.a}（当前=白×1）/ h2={h2Icon?.color.a}（可用非当前=×0.65 自定）");
+            var sliderBg = viewer.ZoomSlider.transform.Find("Background")?.GetComponent<UnityEngine.UI.Image>();
+            Check("truth-slider-bg-dim", sliderBg != null
+                  && Mathf.Abs(sliderBg.color.r) < 1e-4f && Mathf.Abs(sliderBg.color.g) < 1e-4f
+                  && Mathf.Abs(sliderBg.color.b) < 1e-4f && Mathf.Abs(sliderBg.color.a - 0.196f) < 1e-4f,
+                  sliderBg != null ? sliderBg.color.ToString("F3") : "null（UIbak_001 ×(0,0,0,0.196)）");
+            var fillImg = viewer.ZoomSlider.fillRect != null
+                ? viewer.ZoomSlider.fillRect.GetComponent<UnityEngine.UI.Image>() : null;
+            Check("truth-slider-fill-blue", fillImg != null
+                  && Mathf.Abs(fillImg.color.r - 0.18f) < 1e-3f
+                  && Mathf.Abs(fillImg.color.g - 0.729f) < 1e-3f
+                  && Mathf.Abs(fillImg.color.b - 0.973f) < 1e-3f
+                  && Mathf.Abs(fillImg.color.a - 1f) < 1e-4f
+                  && fillImg.type == UnityEngine.UI.Image.Type.Sliced,
+                  fillImg != null ? $"{fillImg.color.ToString("F3")} sliced={fillImg.type == UnityEngine.UI.Image.Type.Sliced}"
+                                  : "null（UIbak_001 ×#2EB9F8）");
+            var handleImg = viewer.ZoomSlider.handleRect != null
+                ? viewer.ZoomSlider.handleRect.GetComponent<UnityEngine.UI.Image>() : null;
+            Check("truth-slider-handle-white", handleImg != null && handleImg.sprite != null
+                  && Mathf.Abs(handleImg.color.r - 1f) < 1e-4f && Mathf.Abs(handleImg.color.a - 1f) < 1e-4f,
+                  handleImg != null ? $"sprite={handleImg.sprite != null} {handleImg.color}" : "null（UIbak_026 ×白）");
+
             if (fails.Count == 0) result["result"] = "PASS";
             else { result["result"] = "FAIL"; result["fails"] = fails; }
         }
@@ -618,6 +655,15 @@ public static class CgCharaViewerSmoke
         Debug.Log($"[chara-smoke] {(fails.Count == 0 ? "ALL PASS" : "FAILED " + fails.Count)} -> {outPath}");
         EditorApplication.Exit(fails.Count == 0 ? 0 : 1);
         return fails.Count;
+    }
+
+    // 按名字取 viewer 钮底板 Image 的 alpha（§18 真值断言：UIbtn_007 底板序列化 alpha=0）。
+    // 只在鉴赏页前台（对象 active）时可用；找不到 = -1。
+    static float BaseAlpha(string goName)
+    {
+        var go = GameObject.Find(goName);
+        var img = go != null ? go.GetComponent<UnityEngine.UI.Image>() : null;
+        return img != null ? img.color.a : -1f;
     }
 
     // Renderer bounds 并集（CgCharaViewerUi.UnionBounds 的冒烟侧同款）：原样显示断言用

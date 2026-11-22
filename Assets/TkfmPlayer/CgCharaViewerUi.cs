@@ -125,10 +125,21 @@ namespace TkfmPlayer
         static readonly Color RowColor = new Color(1f, 1f, 1f, 0.08f);
         static readonly Color TextColor = new Color(0.92f, 0.92f, 0.95f, 1f);
         static readonly Color HintColor = new Color(0.62f, 0.62f, 0.70f, 1f);
-        // 右缘钮组配色：普通 / 当前衣架高亮 / 缺变体置灰
-        static readonly Color BtnIdleColor = new Color(1f, 1f, 1f, 0.72f);
-        static readonly Color BtnActiveColor = new Color(1f, 0.95f, 0.80f, 1f);
-        static readonly Color BtnLockColor = new Color(0.45f, 0.45f, 0.52f, 0.85f);
+        // 右缘钮组 / 缩放条配色（2026-11-22 收尾对齐 uis.bundle 序列化真值，探针
+        // work/tmp/chara_color_probe.py 对 UI_ChaInfo/GrpView 全量取证）：
+        //   底板 UIbtn_007 一律 alpha=0（透明，只显示 Icon；BtnR1/R2/R3、BtnCloth、
+        //   ZoomIn/ZoomOut 全部 (1,1,1,0)）——点击热区由透明底板承担；
+        //   衣架 Icon/数字 Text：可用=白 (1,1,1,1)（prefab 默认 R1=当前+可用）、
+        //   缺变体=白×0.235 + Lock 白显（R2/R3 默认态）；「可用非当前」游戏真值无
+        //   静态样本（运行时状态），取两真值之间的 0.65 自定高亮口径（推断项）；
+        //   滑条 Background=UIbak_001×(0,0,0,0.196)、Fill=UIbak_001×(0.18,0.729,0.973,1)
+        //   （#2EB9F8 亮蓝）、Handle=UIbak_026×白。
+        static readonly Color PlateColor = new Color(1f, 1f, 1f, 0f);          // UIbtn_007 ×0
+        static readonly Color HangerCurrentColor = new Color(1f, 1f, 1f, 1f);  // 当前衣架（真值亮态）
+        static readonly Color HangerIdleColor = new Color(1f, 1f, 1f, 0.65f);  // 可用非当前（推断，见上）
+        static readonly Color HangerLockColor = new Color(1f, 1f, 1f, 0.235f); // 缺变体（真值暗态）
+        static readonly Color SliderBgColor = new Color(0f, 0f, 0f, 0.196f);        // UIbak_001 ×黑 19.6%
+        static readonly Color SliderFillColor = new Color(0.18f, 0.729f, 0.973f, 1f); // #2EB9F8
         const string BgCameraBackColor = "#1A1521";   // Open 时 bgCamera 的背景（近黑紫，与首页同系）
 
         /* ---- 鉴赏页操作真值（dump.cs UI_ChaInfo TypeDefIndex 805；拖动边界为游戏 UI 像素，
@@ -424,10 +435,10 @@ namespace TkfmPlayer
         float zoomFactor = 1f;                  // 手动缩放（基准 1=原样）
         readonly bool[] hangerAvail = new bool[3];
         readonly Button[] hangerButtons = new Button[3];
-        readonly Image[] hangerBgImgs = new Image[3];
+        readonly Image[] hangerIconImgs = new Image[3];     // 衣架图标（亮暗=状态，底板恒透明）
+        readonly Text[] hangerNumTexts = new Text[3];       // 编号 1/2/3（亮暗随图标）
         readonly Image[] hangerLockImgs = new Image[3];
         Button clothButton;
-        Image clothBtnImg;
         Text clothLvText;
         UnityEngine.UI.Slider zoomSlider;
         bool zoomSliderSyncing;                 // ApplyZoom→SyncZoomSlider 的回环抑制
@@ -713,11 +724,12 @@ namespace TkfmPlayer
                    new Vector2(ViewW, 80), SpineCenter);
         }
 
-        // 右缘竖排钮组（游戏 UI_ChaInfo/GrpView 序列化真值 1242×2688：BtnR1/R2/R3 200×120
-        // 右缘 y=450/270/90，Icon=UIbtn_056 衣架 110×80 + 数字 Text + 锁 UIicon_027 86×102；
-        // BtnCloth 140×140 其下 y=-90，Icon=UIbtn_057 110×110。×0.58 换算到 720 画布并按
-        // 播放器版式微调：右缘内缩 18、衣架 y=270/160/50、束身衣 y=-70，±20px 允许）。
-        // 每个衣架 = 9-slice 底（dlg_btn_dark）+ 衣架图标 + 编号 + 锁标（缺变体时显示）。
+        // 右缘竖排钮组（游戏 UI_ChaInfo/GrpView 序列化真值 1242×2688，探针取证见
+        // PlateColor 注释）：BtnR1/R2/R3 200×120 右缘 y=450/270/90，底板 UIbtn_007×透明、
+        // Icon=UIbtn_056 衣架 110×80（可用白 / 缺变体白×0.235）+ 数字 Text（白 48 号、
+        // 中心偏移 (40,36)，亮暗随 Icon）+ 锁 UIicon_027 86×102（缺变体白显）；
+        // BtnCloth 140×140 其下 y=-90，Icon=UIbtn_057 110×110 恒白。×0.58 换算到 720 画布
+        // 并按播放器版式微调：右缘内缩 18、衣架 y=270/160/50、束身衣 y=-70，±20px 允许。
         void BuildSideControls()
         {
             for (int i = 0; i < 3; i++)
@@ -732,32 +744,35 @@ namespace TkfmPlayer
                 var btn = go.GetComponent<Button>();
                 btn.onClick.AddListener(() => PressHanger(cloth));
                 hangerButtons[i] = btn;
-                hangerBgImgs[i] = go.GetComponent<Image>();
                 var icon = UiIcon("Icon", go.transform, "gallery/ui/hanger.png");
                 Stretch((RectTransform)icon.transform);
                 icon.preserveAspect = true;
-                var num = NewText("Num", go.transform, LoadHeavyFont(), 24, TextColor, TextAnchor.UpperRight);
+                icon.color = HangerIdleColor;          // 状态由 SyncViewerControls 管理
+                hangerIconImgs[i] = icon;
+                var num = NewText("Num", go.transform, LoadHeavyFont(), 28, Color.white, TextAnchor.MiddleCenter);
                 num.text = (i + 1).ToString();
+                // 游戏真值 Text 中心偏移 (40,36)/1242 空间 → ×0.58 ≈ (23,21)
                 Anchor((RectTransform)num.transform,
-                       new Vector2(1, 1), new Vector2(1, 1), new Vector2(1, 1),
-                       new Vector2(34, 30), new Vector2(-8, -4));
+                       new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f),
+                       new Vector2(34, 36), new Vector2(23, 21));
+                hangerNumTexts[i] = num;
                 var lockImg = UiIcon("Lock", go.transform, "gallery/ui/lock_icon.png",
                                      new Vector2(40f, 48f));
                 hangerLockImgs[i] = lockImg;
                 lockImg.gameObject.SetActive(false);   // 显隐由 SyncViewerControls 管理
             }
-            // 束身衣（暴露度档位循环，游戏 BtnCloth）
+            // 束身衣（暴露度档位循环，游戏 BtnCloth：底板透明、Icon=UIbtn_057 恒白）
             var cgo = SlicedButton("BtnCloth", viewerRootGo.transform, new Vector2(ClothW, ClothH));
             var crt = (RectTransform)cgo.transform;
             Anchor(crt, new Vector2(1, 0.5f), new Vector2(1, 0.5f), new Vector2(1, 0.5f),
                    new Vector2(ClothW, ClothH),
                    new Vector2(-(SideMarginX + ClothW / 2f), ClothY));
             clothButton = cgo.GetComponent<Button>();
-            clothBtnImg = cgo.GetComponent<Image>();
             clothButton.onClick.AddListener(PressClothBtn);
             var cicon = UiIcon("Icon", cgo.transform, "gallery/ui/cloth_icon.png");
             Stretch((RectTransform)cicon.transform);
             cicon.preserveAspect = true;
+            cicon.color = Color.white;                 // 真值 (1,1,1,1)，不随档位变
             clothLvText = NewText("Lv", cgo.transform, LoadHeavyFont(), 30, TextColor, TextAnchor.MiddleCenter);
             clothLvText.text = "0";
             Anchor((RectTransform)clothLvText.transform,
@@ -765,10 +780,11 @@ namespace TkfmPlayer
                    new Vector2(44, 36), new Vector2(0, 3));
         }
 
-        // 底部缩放条（游戏 Zoom 组：Slider 600×60 轨道/Fill=UIbak_001、Handle=UIbak_026 +
-        // ZoomOut x=-400 / ZoomIn x=+400 108×108，Icon=UIbtn_026a/026 76×74。×0.58 换算：
-        // 滑条 350×36、± 钮 63 @ ±232、y≈-740 底部居中；UIbak_001 不在 gallery/ui，
-        // 轨道/Fill 用半透明色块替代）。
+        // 底部缩放条（游戏 Zoom 组序列化真值，探针取证见 PlateColor 注释）：Slider 600×60
+        // Background=UIbak_001×(0,0,0,0.196)、Fill=UIbak_001×(0.18,0.729,0.973,1)=#2EB9F8、
+        // Handle=UIbak_026×白；ZoomOut x=-400 / ZoomIn x=+400 108×108，底板 UIbtn_007×透明、
+        // Icon=UIbtn_026a/026 76×74 白。×0.58 换算：滑条 350×36、± 钮 63 @ ±232、y≈-740。
+        // UIbak_001 = gallery/ui/dlg_rarebg.png（export_gallery_ui.py DIALOG_TARGETS 对账）。
         void BuildZoomBar()
         {
             var sgo = new GameObject("ZoomSlider", typeof(RectTransform), typeof(UnityEngine.UI.Slider));
@@ -783,7 +799,9 @@ namespace TkfmPlayer
             bg.transform.SetParent(sgo.transform, false);
             Stretch((RectTransform)bg.transform);
             var bgImg = bg.GetComponent<Image>();
-            bgImg.color = new Color(0f, 0f, 0f, 0.45f);
+            var trackSp = LoadedSprite("dlg_rarebg");
+            if (trackSp != null) { bgImg.sprite = trackSp; bgImg.type = Image.Type.Sliced; }
+            bgImg.color = SliderBgColor;           // 真值：黑 ×0.196
             bgImg.raycastTarget = false;
             var fa = new GameObject("Fill Area", typeof(RectTransform));
             fa.transform.SetParent(sgo.transform, false);
@@ -794,7 +812,8 @@ namespace TkfmPlayer
             fill.transform.SetParent(fa.transform, false);
             Stretch((RectTransform)fill.transform);
             var fillImg = fill.GetComponent<Image>();
-            fillImg.color = new Color(0.55f, 0.72f, 0.92f, 0.85f);
+            if (trackSp != null) { fillImg.sprite = trackSp; fillImg.type = Image.Type.Sliced; }
+            fillImg.color = SliderFillColor;       // 真值：#2EB9F8 亮蓝
             fillImg.raycastTarget = false;
             var hsa = new GameObject("Handle Slide Area", typeof(RectTransform));
             hsa.transform.SetParent(sgo.transform, false);
@@ -811,6 +830,7 @@ namespace TkfmPlayer
             if (hTex != null)
                 hImg.sprite = Sprite.Create(hTex, new Rect(0, 0, hTex.width, hTex.height),
                                             new Vector2(0.5f, 0.5f));
+            hImg.color = Color.white;              // 真值 Handle ×白
             hImg.raycastTarget = true;
             zoomSlider.targetGraphic = hImg;
             zoomSlider.handleRect = hdrt;
@@ -832,6 +852,7 @@ namespace TkfmPlayer
                 var icon = UiIcon("Icon", go.transform, rel);
                 Stretch((RectTransform)icon.transform);
                 icon.preserveAspect = true;
+                icon.color = Color.white;      // 真值 Icon ×白（底板透明，只显示 Icon）
                 icon.raycastTarget = false;
             }
         }
@@ -1205,8 +1226,10 @@ namespace TkfmPlayer
             UpdateClothBtnUi();
         }
 
-        // 右缘钮组状态同步：衣架可用性（缺变体=灰+锁+不可点）、当前衣架高亮、束身衣档位、
-        // 缩放滑条。装载/换装/换角色/关页后调用。
+        // 右缘钮组状态同步：衣架可用性（缺变体=图标/数字×0.235+锁+不可点，游戏真值暗态；
+        // 当前衣架=白×1；可用非当前=白×0.65 自定口径，见 PlateColor 注释）、束身衣档位、
+        // 缩放滑条。底板恒透明（真值），状态全部落在 Icon/Text/Lock 上。
+        // 装载/换装/换角色/关页后调用。
         void SyncViewerControls()
         {
             bool loaded = SpineLoaded && actor != null && SelectedId > 0 && actors != null;
@@ -1214,23 +1237,26 @@ namespace TkfmPlayer
             {
                 hangerAvail[i] = loaded && actors.HasClothPrefab(SelectedId, i);
                 if (hangerButtons[i] != null) hangerButtons[i].interactable = hangerAvail[i];
-                if (hangerBgImgs[i] != null)
-                {
-                    hangerBgImgs[i].color = !hangerAvail[i] ? BtnLockColor
-                        : currentCloth == i ? BtnActiveColor : BtnIdleColor;
-                }
+                Color c = !hangerAvail[i] ? HangerLockColor
+                    : currentCloth == i ? HangerCurrentColor : HangerIdleColor;
+                if (hangerIconImgs[i] != null) hangerIconImgs[i].color = c;
+                if (hangerNumTexts[i] != null) hangerNumTexts[i].color = c;
                 if (hangerLockImgs[i] != null) hangerLockImgs[i].gameObject.SetActive(!hangerAvail[i]);
             }
             UpdateClothBtnUi();
             SyncZoomSlider();
         }
 
-        // 束身衣按钮：档位数字（0/1/2/3）+ 档位>0 提亮
+        // 束身衣按钮：Icon 恒白（真值），档位数字（0/1/2/3）按「档位>0 提亮」
+        //（0 档 = 数字 ×0.55 暗显、>0 = 白 ×1；底板恒透明）
         void UpdateClothBtnUi()
         {
             bool loaded = SpineLoaded && actor != null;
-            if (clothLvText != null) clothLvText.text = loaded ? currentDiff.ToString() : "";
-            if (clothBtnImg != null) clothBtnImg.color = loaded && currentDiff > 0 ? Color.white : BtnIdleColor;
+            if (clothLvText != null)
+            {
+                clothLvText.text = loaded ? currentDiff.ToString() : "";
+                clothLvText.color = loaded && currentDiff > 0 ? Color.white : new Color(1f, 1f, 1f, 0.55f);
+            }
         }
 
         // ---- 手动缩放（UI_ChaInfo Zoom 组：ZoomPlus/ZoomMinus ± SPINE_SCALE_OFFSET 并钳制、
@@ -1632,19 +1658,22 @@ namespace TkfmPlayer
         // ================================================================ 工具
         // ---- gallery/ui 素材（鉴赏页操作钮用；LoadTex/LoadedSprite/LoadHeavyFont =
         // CgCharaGridUi 同款自包含复制，galleryRoot 相对路径，编辑态/运行时同路）
-        // 9-slice 边距：gallery/ui/ui.json 的 borders（Unity 语义 (l,b,r,t)），dlg_btn_dark
-        // 兜底 (30,30,30,30)。本页只用这一个 9-slice 键（CgCharaGridUi.LoadDlgBorders 同读法）。
+        // 9-slice 边距：gallery/ui/ui.json 的 borders（Unity 语义 (l,b,r,t)）。dlg_btn_dark
+        // 兜底 (30,30,30,30)；dlg_rarebg（=UIbak_001，滑条轨道/Fill 用）兜底 (8,8,8,8)
+        //（CgCharaGridUi.LoadDlgBorders 同读法）。
         void LoadUiBorders()
         {
             uiBorders["dlg_btn_dark"] = new Vector4(30, 30, 30, 30);
+            uiBorders["dlg_rarebg"] = new Vector4(8, 8, 8, 8);
             if (galleryRoot == null) return;
             var p = Path.Combine(galleryRoot, "gallery/ui/ui.json");
             if (!File.Exists(p)) return;
             try
             {
                 var jo = JObject.Parse(File.ReadAllText(p));
-                if (jo["borders"]?["dlg_btn_dark"] is JArray a && a.Count == 4)
-                    uiBorders["dlg_btn_dark"] = new Vector4((float)a[0], (float)a[1], (float)a[2], (float)a[3]);
+                foreach (var key in new[] { "dlg_btn_dark", "dlg_rarebg" })
+                    if (jo["borders"]?[key] is JArray a && a.Count == 4)
+                        uiBorders[key] = new Vector4((float)a[0], (float)a[1], (float)a[2], (float)a[3]);
             }
             catch (Exception e)
             {
@@ -1684,7 +1713,8 @@ namespace TkfmPlayer
             return sp;
         }
 
-        // 9-slice 底 + Button 的按钮（数字/图标由调用方加子节点）
+        // 9-slice 底 + Button 的按钮（数字/图标由调用方加子节点）。底板按游戏真值恒透明
+        //（UIbtn_007 ×(1,1,1,0)，只作点击热区；见 PlateColor 注释）。
         GameObject SlicedButton(string name, Transform parent, Vector2 size)
         {
             var go = new GameObject(name, typeof(RectTransform), typeof(Image), typeof(Button));
@@ -1694,8 +1724,8 @@ namespace TkfmPlayer
             var img = go.GetComponent<Image>();
             var sp = LoadedSprite("dlg_btn_dark");
             if (sp != null) { img.sprite = sp; img.type = Image.Type.Sliced; }
-            img.color = BtnIdleColor;
-            img.raycastTarget = true;
+            img.color = PlateColor;
+            img.raycastTarget = true;      // alpha=0 也吃射线（uGUI 射线不看 alpha）
             var btn = go.GetComponent<Button>();
             btn.targetGraphic = img;
             return go;
