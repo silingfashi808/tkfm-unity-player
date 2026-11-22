@@ -33,6 +33,32 @@
 //（SAnim.Update + LateUpdate，与 CgHeadlessSession.Frame 同款手法）让 AVG_Idle
 // 首帧 mesh 生成、bounds 可用；Play 模式下 SkeletonAnimation 自更新。
 //
+/* ================================================================================
+ * 触摸交互（2026-11-22，仿原作首页看板娘系统；调研证据见
+ * D:/手游文件夹/tkfm/work/tmp/agent_reports/task4_chara_touch.md）
+ *
+ * 原作口径（dump.cs / bundle 取证）：
+ *   - 分区：cb prefab 每个骨架变体自带 Touch_00/01/02 三个 RectTransform +
+ *     PolygonCollider2D 分区对象（UI_SpineChar.TOUCH_STR="Touch_"，点击对象名 → touchID；
+ *     GetInteractData(charID, touchID) 按 分区×角色 查服务器 Interactive 表）。
+ *     Touch_00 = 全身大区（兜底），Touch_01/02 = 叠在其上的小分区；本页命中测试按
+ *     多边形面积升序尝试（小分区优先），直接用 prefab 真值多边形，没有才回退 bounds 三分带。
+ *   - 反应：TInteractData{aniID,idleID,emoID,voiceID,actTime,...}（服务器表，静态无）。
+ *     aniID>9 → GSpineCharObj.PlayAni 用 "Act_{aniID:D2}"（37 个 cb 真带 Act_11..16）；
+ *     emoID → ChangeEmo；voiceID → se<voiceID>；播完回 idle（op18 同款 AddAnimation 排队）。
+ *     表缺失 → 本页从该骨架**实际存在**的动画里选：分区优先 Act_1{zone+1}（推断），
+ *     随机 Act_NN 次之，AVG_Hit（全部 cb 都有）兜底；语音号段 = se((charID-9001)*1000+n)
+ *     （7 位角色语音池，与 cb 角色集完全对账），解析不到就静默跳过。
+ *   - 手感：UI_Home.SPINE_CLICK_TIME=3 / SPINE_CLICK_COUNT=5 → 3 秒内连点 5 次触发
+ *     特殊反应（真值常量；特殊动画取最高 Act_NN，无 Act 用 AVG_Hit）；反应期间再点击
+ *     不重启（只累计连点计数）；闲置自动 PlayDefaultInteract 未做（正式版再议）。
+ *   - 动画驱动：Play 模式 SkeletonAnimation 自更新（animDt 口径，不碰 timeScale）；
+ *     edit-mode 冒烟用 PumpTouchFrame(dt) 手泵（同 PumpOneFrame 手法）。
+ *
+ * 输入接线：画布最底层放一块全透明 raycast Image（TouchArea）吃 spine 显示区的点击
+ * （overlay 画布顶层组件先收 → 点顶栏/列表不触发触摸）；viewer 在前台时 Bootstrap
+ * HandleForegroundInput 分支④整体吞输入，触摸点击不会透传成剧本推进。
+ * ================================================================================ */
 // UI 不依赖 skin.json（demo 从简：纯色面板 + 文字按钮；正式版接 CgHomeUi 同款皮肤管线）。
 // 版式：锚点比例定位；唯一一处 LayoutGroup 是列表 content 的单层 VerticalLayoutGroup
 //（工程禁的是嵌套 LayoutGroup —— 首帧只算外层的坑，见 CgHomeUi 头注释）。
@@ -50,7 +76,9 @@ using UnityEngine.UI;
 
 namespace TkfmPlayer
 {
-    public class CgCharaViewerUi : MonoBehaviour
+    // IPointerClickHandler：只有 TouchArea（画布最底层全透明 Image）的点击会沿父链
+    // 冒泡到这里（列表行/返回按钮自带 Button 先接管）；见 BuildTouchArea 注释。
+    public class CgCharaViewerUi : MonoBehaviour, IPointerClickHandler
     {
         // ---- 常量（画布 720×1600 参考系，锚点比例定位；与 CgStage.ViewW/ViewH 口径一致）
         const float ViewW = 720f, ViewH = 1600f;
@@ -74,6 +102,13 @@ namespace TkfmPlayer
         static readonly Color TextColor = new Color(0.92f, 0.92f, 0.95f, 1f);
         static readonly Color HintColor = new Color(0.62f, 0.62f, 0.70f, 1f);
         const string BgCameraBackColor = "#1A1521";   // Open 时 bgCamera 的背景（近黑紫，与首页同系）
+        // ---- 触摸手感常量（UI_Home 真值：dump.cs TypeDefIndex 1172）
+        const float TouchSpecialWindowSec = 3f;       // SPINE_CLICK_TIME：连点窗口
+        const int TouchSpecialCount = 5;              // SPINE_CLICK_COUNT：触发特殊反应的连点数
+        // 7 位角色语音号段：se((charID-9001)*1000 + n)。与 287 个 cb 对账全对上
+        //（10001..10022 → 1000..1021、10081/10082 → 1080/1081、10091..10095 → 1090..1094、
+        // 10201 → 1200），号段内容 = 该角色的语音池（推断：原作 TInteractData.voiceID 取自这里）
+        const int VoiceSegCharOffset = 9001;
 
         public class CharItem
         {
@@ -95,6 +130,29 @@ namespace TkfmPlayer
         public Spine.Unity.SkeletonAnimation SpineSAnim => actor != null ? actor.SAnim : null;
         public Vector3 SpineLocalScale => spineTrans != null ? spineTrans.localScale : Vector3.zero;
         public Vector3 SpineLocalPosition => spineTrans != null ? spineTrans.localPosition : Vector3.zero;
+
+        // ---- 触摸交互（冒烟/诊断只读钩子 + 测试驱动入口，见文件头触摸注释）
+        /// <summary>当前角色的触摸分区数（prefab 真值 Touch_NN 多边形；未装载 = 0）。</summary>
+        public int TouchZoneCount => touchZones.Count;
+        /// <summary>分区是否来自 prefab 真值多边形（false = bounds 三分带回退）。</summary>
+        public bool TouchZonesFromPrefab => touchZonesFromPrefab;
+        /// <summary>反应动画在播（播完回 AVG_Idle 之前）——期间再点击不重启。</summary>
+        public bool ReactBusy => reactActive && reactEntry != null
+                                 && actor?.SAnim?.state != null
+                                 && ReferenceEquals(actor.SAnim.state.GetCurrent(0), reactEntry)
+                                 && !reactEntry.IsComplete;
+        /// <summary>上一次触发的反应动画名（"" = 该骨架没有可用反应动画）。</summary>
+        public string LastReactAnimation => lastReactAnimation;
+        /// <summary>上一次反应的分区（TouchReactZone 直调时 = 传入值）。</summary>
+        public int LastReactZone => lastReactZone;
+        /// <summary>上一次实际起播的语音 rel（"" = 静默跳过：无语音池 / 无音频系统 / 解析失败）。</summary>
+        public string LastVoiceName => lastVoiceRel;
+        /// <summary>当前角色的语音池条数（(charID-9001)*1000 号段；edit-mode 也可断言）。</summary>
+        public int VoicePoolCount => SelectedId > 0 && voicePoolCache.TryGetValue(SelectedId, out var p) ? p.Count : 0;
+        /// <summary>连点计数（3 秒窗口，达到 5 触发特殊反应后清零）。</summary>
+        public int TouchHitCount => touchHitCount;
+        /// <summary>TouchArea 是否在场且位于画布最底层（UI 点击优先于触摸区的口径）。</summary>
+        public bool TouchAreaBottom => touchAreaImg != null && touchAreaImg.transform.GetSiblingIndex() == 0;
 
         /// <summary>Bootstrap 注入的「关闭并回首页」回调（viewer.Close + Home.Show）。
         /// null 时 PressBack 只 Close。</summary>
@@ -233,6 +291,27 @@ namespace TkfmPlayer
         Color prevBgColor;
         bool bgSaved;
 
+        // ---- 触摸交互内部状态（文件头「触摸交互」注释）
+        class TouchZoneInfo
+        {
+            public int id;                      // Touch_NN 的 N
+            public PolygonCollider2D col;
+            public float area;                  // 多边形面积（升序尝试 = 覆盖在上的小分区优先）
+        }
+        readonly List<TouchZoneInfo> touchZones = new List<TouchZoneInfo>();
+        bool touchZonesFromPrefab;
+        Image touchAreaImg;                     // 画布最底层的全透明 raycast Image
+        bool reactActive;                       // 反应动画在播（ReactBusy 的闸门）
+        Spine.TrackEntry reactEntry;            // 反应动画的 track0 entry（播完/被顶掉 = 结束）
+        int reactEmo;                           // 反应期临时表情（>0 时结束回 0）
+        string lastReactAnimation = "";
+        int lastReactZone = -1;
+        string lastVoiceRel = "";
+        int touchHitCount;                      // 连点计数（TouchSpecialWindowSec 窗口）
+        double touchHitWindowStart;
+        double touchClock;                      // 触摸时钟：Play 由 Update 喂、edit-mode 由 PumpTouchFrame 喂
+        readonly Dictionary<int, List<int>> voicePoolCache = new Dictionary<int, List<int>>();
+
         public static CgCharaViewerUi Create(CgPlayerBootstrap boot, CgData d, CgStage st, Font f)
         {
             var go = new GameObject("CgCharaViewerUi");
@@ -300,9 +379,40 @@ namespace TkfmPlayer
 
             // 注意：不放全屏底图 —— overlay 会盖住 UiCamera 渲染的 spine（见文件头注释），
             // 背景色由 Open() 写进 CgStage.bgCamera.backgroundColor。
+            BuildTouchArea();
             BuildTopBar();
             BuildList();
             BuildSpineArea();
+        }
+
+        // 触摸区：画布最底层的全透明 Image（先建 = sibling 0，顶栏/列表后建压在上面，
+        // uGUI 射线取最上层 → 点 UI 不触发触摸分区）。它吃掉 spine 显示区的点击，
+        // 而 viewer 前台时 Bootstrap 分支④整体吞输入 → 触摸点击不会透传成剧本推进。
+        // 点击处理不走独立转发组件（嵌套 MonoBehaviour 文件名不匹配，编辑器 AddComponent
+        // 有坑）：IPointerClickHandler 由本类自己实现，ExecuteEvents 沿父链找到
+        // TouchArea→canvas→本组件，列表行/返回按钮自带的 Button 在更近的层级先接管。
+        void BuildTouchArea()
+        {
+            var go = new GameObject("TouchArea", typeof(RectTransform), typeof(Image));
+            go.transform.SetParent(canvasGo.transform, false);
+            Stretch((RectTransform)go.transform);
+            touchAreaImg = go.GetComponent<Image>();
+            touchAreaImg.color = new Color(0f, 0f, 0f, 0f);   // 全透明但 raycastTarget=true
+            touchAreaImg.raycastTarget = true;
+        }
+
+        // TouchArea 的点击转 TouchReactAt（overlay 画布无 worldCamera → pressEventCamera=null，
+        // localPoint 就是参考系 720×1600 的画布坐标，y 向上、原点居中）。严格只认射线命中
+        // TouchArea 本体的点击：TopBar 等无 Button 的 UI 不冒泡成角色触摸（"点 UI 不穿透"）。
+        void IPointerClickHandler.OnPointerClick(PointerEventData e)
+        {
+            if (canvasGo == null || touchAreaImg == null) return;
+            var hit = e.pointerCurrentRaycast.gameObject;
+            if (hit == null || hit.transform != touchAreaImg.transform) return;
+            var rt = canvasGo.transform as RectTransform;
+            if (rt == null) return;
+            if (RectTransformUtility.ScreenPointToLocalPointInRectangle(rt, e.position, e.pressEventCamera, out var lp))
+                TouchReactAt(lp.x, lp.y);
         }
 
         void BuildTopBar()
@@ -545,6 +655,8 @@ namespace TkfmPlayer
             SpineLoaded = true;
             SpineAnimationName = actor.SAnim != null && actor.SAnim.state != null
                 ? (actor.SAnim.state.GetCurrent(0)?.Animation?.Name ?? "") : "";
+            ResetTouchState();            // 换角色：连点窗口/反应状态/分区全部重来
+            RebuildTouchZones();          // 收集 prefab 真值 Touch_NN 多边形（fit 后坐标随 transChar）
             SyncSelectionUi();
 
             // 沉降帧：保证 Show 之后 ≥2 次帧尾渲染才轮到 finally 的 EndScope→Hide。
@@ -615,7 +727,23 @@ namespace TkfmPlayer
             SpineAnimationName = "";
             SelectedId = -1;
             SelectedIndex = -1;
+            ResetTouchState();
             SyncSelectionUi();
+        }
+
+        // 换角色 / 关页时的触摸状态复位（连点窗口、在播反应、临时表情、分区缓存）
+        void ResetTouchState()
+        {
+            touchZones.Clear();
+            touchZonesFromPrefab = false;
+            reactActive = false;
+            reactEntry = null;
+            reactEmo = 0;
+            lastReactAnimation = "";
+            lastReactZone = -1;
+            lastVoiceRel = "";
+            touchHitCount = 0;
+            touchHitWindowStart = 0;
         }
 
         void SyncSelectionUi()
@@ -628,6 +756,300 @@ namespace TkfmPlayer
             if (nameLabel != null)
                 nameLabel.text = SelectedIndex >= 0 && SelectedIndex < chars.Count ? chars[SelectedIndex].name : "";
             if (hintLabel != null) hintLabel.gameObject.SetActive(SelectedIndex < 0);
+        }
+
+        // ================================================================ 触摸交互
+        // 分区收集：prefab 里 Touch_00/01/02（RectTransform + PolygonCollider2D）真值多边形。
+        // 每个骨架变体一组，实例化后只有当前 cloth 变体在场。缺失（如 cb00000 兜底立绘）
+        // → TouchZonesFromPrefab=false，命中测试回退 bounds 三分带。
+        void RebuildTouchZones()
+        {
+            touchZones.Clear();
+            touchZonesFromPrefab = false;
+            if (actor?.Root == null) return;
+            foreach (var col in actor.Root.GetComponentsInChildren<PolygonCollider2D>(true))
+            {
+                if (col == null) continue;
+                string n = col.gameObject.name;
+                if (n == null || !n.StartsWith("Touch_", StringComparison.Ordinal)) continue;
+                int zone = TrailingInt(n);
+                if (zone < 0 || zone > 2) continue;
+                var pts = col.points;
+                float a2 = 0f;
+                for (int i = 0, j = pts.Length - 1; i < pts.Length; j = i++)
+                    a2 += (pts[j].x + pts[i].x) * (pts[j].y - pts[i].y);   // 鞋带公式（2A 有符号）
+                touchZones.Add(new TouchZoneInfo { id = zone, col = col, area = Mathf.Abs(a2) * 0.5f });
+            }
+            touchZones.Sort((x, y) => x.area.CompareTo(y.area));   // 小分区优先（Touch_00 全身大区垫底）
+            touchZonesFromPrefab = touchZones.Count > 0;
+        }
+
+        // "Touch_00" 的数字后缀（CgActors.TrailingInt 的局部等价物）
+        static int TrailingInt(string name)
+        {
+            int i = name.Length;
+            while (i > 0 && (name[i - 1] < '0' || name[i - 1] > '9')) i--;
+            int j = i;
+            while (j > 0 && name[j - 1] >= '0' && name[j - 1] <= '9') j--;
+            return int.TryParse(name.Substring(j, i - j), out int v) ? v : -1;
+        }
+
+        // 点在多边形内（PNPOLY）：查询点经 collider 自身 transform 逆变换到局部空间再判。
+        // 不走 Physics2D（edit-mode 无物理步进也成立）；Touch 链（Root→Touch→Touch_NN）
+        // 无旋转、xy 等比缩放，查询点的 z 不影响局部 x/y。
+        static bool PointInPoly(PolygonCollider2D col, Vector3 world)
+        {
+            var p = col.transform.InverseTransformPoint(world);
+            var pts = col.points;
+            bool inside = false;
+            for (int i = 0, j = pts.Length - 1; i < pts.Length; j = i++)
+            {
+                var a = pts[i]; var b = pts[j];
+                if ((a.y > p.y) != (b.y > p.y)
+                    && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x)
+                    inside = !inside;
+            }
+            return inside;
+        }
+
+        /// <summary>
+        /// 屏幕坐标 → 分区。入参 = viewer 画布坐标（720×1600 参考系，y 向上原点居中）；
+        /// 该坐标系与 CgStage.UiRoot 的世界 xy 一致（两边都把 1600 逻辑单位铺满屏高），
+        /// 直接当世界点投给 Touch_NN 多边形 / bounds。返回 -1 = 未命中角色。
+        /// </summary>
+        public int TouchZoneAt(float uiX, float uiY)
+        {
+            if (IsHeadless || !SpineLoaded || actor?.Root == null) return -1;
+            var wp = new Vector3(uiX, uiY, actor.Root.transform.position.z);
+            if (touchZones.Count > 0)
+            {
+                // prefab 真值分区在场：以多边形为准（面积升序 = 叠加小分区优先于全身区）
+                foreach (var z in touchZones)
+                    if (z.col != null && z.col.enabled && PointInPoly(z.col, wp)) return z.id;
+                return -1;
+            }
+            // 回退：bounds 三分带（上 1/3 = 头/上身 0、中 1/3 = 上身 1、下 1/3 = 下身 2）
+            var b = UnionBounds(actor.Root);
+            if (!b.HasValue) return -1;
+            var bb = b.Value;
+            if (wp.x < bb.min.x || wp.x > bb.max.x || wp.y < bb.min.y || wp.y > bb.max.y) return -1;
+            float v = (wp.y - bb.min.y) / Mathf.Max(1e-3f, bb.size.y);
+            return v >= 2f / 3f ? 0 : v >= 1f / 3f ? 1 : 2;
+        }
+
+        /// <summary>
+        /// 触摸主入口（TouchArea 点击 / 冒烟共用）：命中分区 → 连点计数 → 反应。
+        /// 反应动画在播（ReactBusy）时再点击只累计连点计数、不重启（播完才接下一次）；
+        /// 3 秒窗口内连点满 5 次 → 特殊反应（UI_Home.SPINE_CLICK_TIME/COUNT 真值）。
+        /// 返回是否触发了反应（未命中角色 / 反应在播 = false）。
+        /// </summary>
+        public bool TouchReactAt(float uiX, float uiY)
+        {
+            PollReactEnd();                       // 先收口上一次（edit-mode 没有 Update 喂轮询）
+            int zone = TouchZoneAt(uiX, uiY);
+            if (zone < 0) return false;
+            // 连点窗口（UI_Home mClickedTime/mClickedCount）：3 秒内累计。窗口刷新时机
+            // 不可考（反汇编没读），取"每次命中滚动刷新"——连点间隔都 <3s 就持续累计，
+            // 反应动画时长不影响计数（反应期间点击也计入，与"连点 5 次触发"的体感一致）。
+            if (touchClock - touchHitWindowStart > TouchSpecialWindowSec)
+                touchHitCount = 0;
+            touchHitWindowStart = touchClock;
+            touchHitCount++;
+            if (ReactBusy) return false;          // 反应期间再点击不重启（计数已累计）
+            bool special = touchHitCount >= TouchSpecialCount;
+            if (special) touchHitCount = 0;
+            PlayReact(zone, special);
+            return true;
+        }
+
+        /// <summary>绕过命中测试直接按分区触发反应（冒烟/外部直调；不做连点计数）。</summary>
+        public void TouchReactZone(int zone, bool special = false)
+        {
+            if (IsHeadless || !SpineLoaded) return;
+            PlayReact(zone, special);
+        }
+
+        // 反应播放（TInteractData{aniID,emoID,voiceID} 的等价物，逐项见文件头触摸注释）：
+        //   动画：从该骨架实际存在的动画表里选 → 播前过滤，绝不播不存在的动画；
+        //         起播即排队 AVG_Idle（op18 真值口径 AddAnimation），播完自动回待机。
+        //   表情：TInteractData.emoID 的近似——从该骨架真实存在的非 0 表情随机，结束回 0。
+        //   语音：(charID-9001)*1000 号段随机一条，解析不到就静默跳过（不报错不刷日志）。
+        void PlayReact(int zone, bool special)
+        {
+            lastReactZone = zone;
+            lastReactAnimation = "";
+            lastVoiceRel = "";
+            var a = actor;
+            if (a?.SAnim?.state == null || a.SAnim.skeleton?.Data == null) return;
+            var data = a.SAnim.skeleton.Data;
+
+            var acts = ActIDsOf(a);               // 该骨架实际存在的 Act_NN（升序）
+            int aniID = 0;
+            if (special && acts.Count > 0)
+                aniID = acts[acts.Count - 1];     // 特殊反应 = 最高编号 Act_NN（推断）
+            else if (!special)
+            {
+                int prefer = 11 + zone;           // 分区→Act_11/12/13（推断；表缺失无真值）
+                if (acts.Contains(prefer)) aniID = prefer;
+                else if (acts.Count > 0) aniID = acts[UnityEngine.Random.Range(0, acts.Count)];
+            }
+
+            if (aniID > 0)
+            {
+                actors.PlayAni(10, aniID, 0);     // actorIdx=10 = 单立绘（op 系 10 基约定）；
+                reactEntry = a.SAnim.state.GetCurrent(0);   // op18 真值：SetAnimation(main,false)+排队 idle
+                reactActive = reactEntry != null;
+                lastReactAnimation = $"Act_{aniID:D2}";
+            }
+            else
+            {
+                var anim = data.FindAnimation("AVG_Hit");   // 全部 cb 都有的反应兜底
+                if (anim != null)
+                {
+                    var e = a.SAnim.state.SetAnimation(0, anim, false);
+                    var idle = data.FindAnimation("AVG_Idle");
+                    if (idle != null) a.SAnim.state.AddAnimation(0, idle, true, 0);   // 播完回待机
+                    if (e != null) e.TimeScale = 1f;
+                    reactEntry = e;
+                    reactActive = e != null;
+                    lastReactAnimation = anim.Name;
+                }
+                // 连 AVG_Hit 都没有（6 个特殊 cb）：只走语音/表情，不硬凑动画
+            }
+
+            if (reactActive)
+            {
+                int emo = PickReactEmo(a);
+                if (emo > 0)
+                {
+                    actors.ChangeEmo(10, emo, false);
+                    reactEmo = emo;
+                }
+            }
+            PlayReactVoice(a);
+        }
+
+        // 该骨架实际存在的 Act_NN 动画编号（升序）；每次现场扫（Animations 数量小）
+        static List<int> ActIDsOf(CgActor a)
+        {
+            var ids = new List<int>();
+            var anims = a?.SAnim?.skeleton?.Data?.Animations;
+            if (anims == null) return ids;
+            for (int i = 0; i < anims.Count; i++)
+            {
+                var n = anims.Items[i]?.Name;
+                if (n != null && n.Length > 4 && n.StartsWith("Act_", StringComparison.Ordinal)
+                    && int.TryParse(n.Substring(4), out int v) && v > 0)
+                    ids.Add(v);
+            }
+            ids.Sort();
+            return ids;
+        }
+
+        // 该骨架真实存在的非 0 表情（emoSlot 只含 base 组齐备的 id，ChangeEmo 不会空转）
+        static int PickReactEmo(CgActor a)
+        {
+            if (a.emoSlot.Count == 0) return 0;
+            var ids = new List<int>();
+            foreach (var kv in a.emoSlot)
+                if (kv.Key != 0) ids.Add(kv.Key);
+            return ids.Count == 0 ? 0 : ids[UnityEngine.Random.Range(0, ids.Count)];
+        }
+
+        // 触摸语音：(charID-9001)*1000 + n 号段随机一条。三种静默跳过：无语音池 /
+        // 无音频系统（edit-mode、无头）/ ResolveVoice 落空——都不报错不刷缺资源日志。
+        void PlayReactVoice(CgActor a)
+        {
+            var pool = VoicePool(SelectedId);
+            if (pool.Count == 0) return;
+            var sys = boot != null ? boot.Audio : null;
+            if (sys == null) return;
+            int id = pool[UnityEngine.Random.Range(0, pool.Count)];
+            string name = $"se{id}";
+            string rel = data.ResolveVoice(name);   // 先解析，落空就不进 PlayVoice（免"缺少"日志）
+            if (rel == null) return;
+            sys.PlayVoice(name);
+            lastVoiceRel = rel;
+        }
+
+        // 语音池收集：audioIndex 键（se<id>[_jp|_zh]）里落在该角色号段的全部 id（升序去重）。
+        // 与 287 个 cb 全量对账过（见文件头注释），号段没文件的角色自然得空池。
+        List<int> VoicePool(int charID)
+        {
+            var empty = new List<int>();
+            if (charID <= 0 || data?.audioIndex == null) return empty;
+            if (voicePoolCache.TryGetValue(charID, out var cached)) return cached;
+            int seg = charID - VoiceSegCharOffset;
+            var p = new List<int>();
+            if (seg > 0)
+            {
+                int lo = seg * 1000 + 1, hi = seg * 1000 + 999;
+                foreach (var key in data.audioIndex.Keys)
+                {
+                    int id = SeIdOf(key);
+                    if (id >= lo && id <= hi) p.Add(id);
+                }
+                p.Sort();
+            }
+            voicePoolCache[charID] = p;
+            return p;
+        }
+
+        // "se1000101_jp" → 1000101；非纯数字 se 键（音效/台词之外的形态）返回 0
+        static int SeIdOf(string key)
+        {
+            if (key == null || key.Length < 3 || !key.StartsWith("se", StringComparison.Ordinal)) return 0;
+            long v = 0;
+            int i = 2;
+            for (; i < key.Length && key[i] >= '0' && key[i] <= '9'; i++)
+            {
+                v = v * 10 + (key[i] - '0');
+                if (v > int.MaxValue) return 0;
+            }
+            if (i == 2) return 0;
+            if (i < key.Length && key[i] != '_') return 0;
+            return (int)v;
+        }
+
+        // 反应结束轮询：entry 被排队的 AVG_Idle 顶掉（cur != reactEntry）或已播完
+        //（IsComplete）→ 反应收口：临时表情回默认（ChangeEmo(0) 幂等）。
+        void PollReactEnd()
+        {
+            if (!reactActive) return;
+            var cur = actor?.SAnim?.state?.GetCurrent(0);
+            if (reactEntry == null || cur == null || !ReferenceEquals(cur, reactEntry) || reactEntry.IsComplete)
+            {
+                reactActive = false;
+                reactEntry = null;
+                if (reactEmo > 0 && actor != null)
+                {
+                    actors.ChangeEmo(10, 0, false);
+                    reactEmo = 0;
+                }
+            }
+        }
+
+        /// <summary>编辑态冒烟驱动：推进触摸时钟 + 手泵 spine 一帧（PumpOneFrame 同手法）+
+        /// 反应结束轮询。Play 模式由 Update 自走（SkeletonAnimation 自更新，animDt 口径），
+        /// 不要在 Play 下调用（会双倍步进动画时间）。</summary>
+        public void PumpTouchFrame(float dt)
+        {
+            if (dt > 0f) touchClock += dt;
+            var a = actor;
+            if (a?.SAnim != null)
+            {
+                if (!a.SAnim.valid) a.SAnim.Initialize(true);
+                a.SAnim.Update(dt);
+                a.SAnim.LateUpdate();
+            }
+            PollReactEnd();
+        }
+
+        void Update()
+        {
+            if (IsHeadless || canvasGo == null || !Visible) return;
+            touchClock += Time.unscaledDeltaTime;
+            PollReactEnd();
         }
 
         // ================================================================ 截图（冒烟/人眼比对）
