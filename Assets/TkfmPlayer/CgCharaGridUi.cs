@@ -7,7 +7,9 @@
 //
 // 数据：与 CgCharaViewerUi.LoadChars / CgGallery.LoadData 同口径 —— gallery.json 的
 // chars[]（webPublic → dataRoot 兜底解析 dataRoot），本页取
-// id/name/jp/short/tag/portrait/rarity(±Label)/element(±Label)/kind(±Label) 共 212 人。
+// id/name/jp/short/tag/portrait/rarity(±Label)/element(±Label)/kind(±Label) 共 212 人，
+// 另解析每个角色 cgs[] 的 title/script/cast 三个字段（仅搜索用，2026-11-22 补齐与
+// CgGallery.FilteredChars 的口径对齐：搜 CG 标题/剧本号/共演者也能过滤出角色）。
 // 不做「全部/已获得/未获得」标签页（用户指定）。
 //
 // 卡片（gallery/ui/ 游戏解包图形，LoadTex = CgGallery 同款 File.ReadAllBytes+LoadImage）：
@@ -33,7 +35,9 @@
 //   0.18s 去抖 / edit-mode 同步生效）+ 职业/属性/稀有度三节 AND 筛选（点选即刷，
 //   N 灰显）+ 恢复默认/确定 + UIbtn_029 菱形 X；入口按钮（dlg_btn_cancel 白底 +
 //   思源宋体 Heavy 深字 #13101F）在网格右上角，文案带当前生效筛选数。
-//   与图鉴差异：搜索词只匹配角色字段（name/jp/short/tag/三组 label），本页不载 cgs[]。
+//   搜索口径与 CgGallery.FilteredChars/CgMatch 逐字段同构：角色字段
+//   name/jp/short/三组 label，或 cgs[] 的 title/script/cast 任一命中
+//   （2026-11-22 补齐：此前只匹配角色字段，搜"监禁惩罚"/"10091"漏人）。
 //
 // 版式：单层 GridLayoutGroup + ContentSizeFitter（工程禁嵌套 LayoutGroup，见
 // CgHomeUi 头注释）；其余锚点比例定位。Headless 不由本类负责（viewer 不建画布就
@@ -50,12 +54,20 @@ namespace TkfmPlayer
 {
     public class CgCharaGridUi : MonoBehaviour
     {
+        // CG 条目（仅供搜索：title/script/cast，与 CgGallery.CgEntry 的搜索字段同集）
+        class CgEntry
+        {
+            public string title, script;
+            public List<string> cast = new List<string>();
+        }
+
         class CharEntry
         {
             public int id;
             public string name, jp, shortName, tag, portrait;
             public int rarity, element, kind;
             public string rarityLabel, elementLabel, kindLabel;
+            public List<CgEntry> cgs = new List<CgEntry>();
         }
 
         // 弹窗里的一枚筛选按钮（职业/属性 = 菱形图标，稀有度 = 字样按钮）——CgGallery.DlgToggle 同款
@@ -216,6 +228,17 @@ namespace TkfmPlayer
                     kind = (int?)c["kind"] ?? 0,
                     kindLabel = (string)c["kindLabel"] ?? "",
                 };
+                foreach (var g in c["cgs"] as JArray ?? new JArray())
+                {
+                    var cg = new CgEntry
+                    {
+                        title = (string)g["title"] ?? "",
+                        script = (string)g["script"] ?? "",
+                    };
+                    foreach (var x in g["cast"] as JArray ?? new JArray())
+                        cg.cast.Add((string)x ?? "");
+                    it.cgs.Add(cg);
+                }
                 if (it.id > 0) chars.Add(it);
             }
             Debug.Log($"[TKFM] [chargrid] 角色网格 {chars.Count} 人 · root={galleryRoot}");
@@ -689,7 +712,9 @@ namespace TkfmPlayer
         }
 
         // ================================================================ 数据筛选
-        // 与 CgGallery.FilteredChars 同构；搜索词只匹配角色字段（本页不载 cgs[]）。
+        // 与 CgGallery.FilteredChars/CgMatch 逐字段同构（2026-11-22 补齐 cgs 搜索）：
+        // 角色字段 name/jp/short/三组 label，或 cgs[] 的 title/script/cast 任一命中。
+        // 注意：不含 tag（图鉴口径也不含，保证两处过滤结果恒一致）。
 
         static string Norm(string s) => (s ?? "").ToLowerInvariant()
             .Replace(" ", "").Replace("\u3000", "").Replace("\t", "");
@@ -705,12 +730,24 @@ namespace TkfmPlayer
                 if (activeKind != 0 && c.kind != activeKind) continue;
                 if (q.Length == 0) { list.Add(c); continue; }
                 if (Norm(c.name).Contains(q) || Norm(c.shortName).Contains(q)
-                    || Norm(c.jp).Contains(q) || Norm(c.tag).Contains(q)
-                    || Norm(c.rarityLabel).Contains(q)
+                    || Norm(c.jp).Contains(q) || Norm(c.rarityLabel).Contains(q)
                     || Norm(c.elementLabel).Contains(q) || Norm(c.kindLabel).Contains(q))
+                {
                     list.Add(c);
+                    continue;
+                }
+                foreach (var cg in c.cgs)
+                    if (CgMatch(cg, q)) { list.Add(c); break; }
             }
             return list;
+        }
+
+        static bool CgMatch(CgEntry cg, string q)
+        {
+            if (q.Length == 0) return true;
+            if (Norm(cg.title).Contains(q) || Norm(cg.script).Contains(q)) return true;
+            foreach (var x in cg.cast) if (Norm(x).Contains(q)) return true;
+            return false;
         }
 
         // 稀有度字样：UI_FilterSort rare_1/2/3 → UIicon_055b/055a/055（N 不进图鉴）

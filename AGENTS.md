@@ -29,7 +29,7 @@ Python：`D:\py-uv`（所有第三方库，勿再建 venv）；ffmpeg：`C:\User
 | `AndroidDataImporter.cs` | SAF tree/zip 桥接；禁引用 UnityEditor；DONE 单位随模式；StagedZipPath 与 Java `AndroidFilesDir()` 同源 |
 | `AndroidImportUi.cs` | 导入覆盖层 sortingOrder=10000；`WaitForIntro` / `SetStatus`，进结果页进度清空 |
 | `CgCharaViewerUi.cs` | 角色鉴赏（首页按钮 → **网格选人页 ↔ 鉴赏页** 双状态，2026-11-22 重构：右侧 236px 文字列表退场）：canvas(1050) 内 GridRoot（CgCharaGridUi 全屏网格）+ ViewerRoot（顶栏+TouchArea+提示）两根节点切显隐；Open→网格页（spine 必须已释放），点卡→鉴赏页（ShowChar 原流程含 BeginLoad 分帧），鉴赏页返回→回网格页（ReleaseSpine(keepSelection:true)，再进别的角色不泄漏），网格页返回→OnCloseRequested；筛选弹窗开着时 Esc 只关弹窗（CgGallery 口径）；立绘居中 SpineCenter=(0,-52)、区 660×1080；复用 CgActors（prefab 自带 "Idle" 会摘表情附件，改用 AVG_Idle）；overlay 画布不放全屏底图（网格页 GridRoot 自带底图属预期），背景走 `stage.bgCamera.backgroundColor`；fit = Renderer bounds 反推 transChar 缩放/平移；换角色再 `actors.Load`（内部销毁旧实例）；bundle 不 Unload（SharedBundles 进程缓存）；编辑态手泵一帧让 mesh/bounds 可用；**仿原作看板娘触摸系统**（cb prefab Touch_00/01/02 真值多边形 PNPOLY 分区 → 反应动画 Act_NN/AVG_Hit 兜底播完回 AVG_Idle、随机非 0 表情、语音池 `(charID-9001)*1000` 号段、连点 UI_Home 真值 3s/5 次特殊反应；Interactive 服务器表缺失，分区→Act 映射为推断项） |
-| `CgCharaGridUi.cs` | 角色网格选人页（CgCharaViewerUi 的 GridRoot，2026-11-22）：gallery.json chars[] 212 人，**一排 4 卡**（GridLayoutGroup constraintCount=4 + ContentSizeFitter，cell 168×493=242:710、间距 8、左右边距 12、上下 46 容纳半压边图标）；卡 = card_frame 底板 + 立绘满铺内缩 6 + prop_N 顶缘/ kind_N 底缘中央半压边 + rare 字样右下（FitSize 23）+ card_choice 薄纱选中态；**P1 缩略图分批装载**自 CgGallery 移植（thumbTex/thumbLru/EnsureGridWindow/TrimThumbCache/PumpStripLoad，Warm 25/Prefetch 15/Cap 40/预算 4ms，竖向按「首可见卡−一行」驱动；edit-mode 同步直通 + ForceStripAsync 冒烟手动泵）；**筛选与搜索弹窗**自 CgGallery.BuildPopup/SectionBar/BuildIconSection/UpdateDlgStates 自包含复制（搜索实时生效 0.18s 去抖 / edit-mode 同步、职业/属性/稀有度 AND、恢复默认/确定、UIbtn_029 菱形关闭；搜索词只匹配角色字段）；入口按钮=网格右上角 dlg_btn_cancel 白底 Heavy 深字带生效数，返回=左上 btn_back 胶囊；GridRoot 全屏底 Image 挡射线（网格页 TouchArea 收不到点击） |
+| `CgCharaGridUi.cs` | 角色网格选人页（CgCharaViewerUi 的 GridRoot，2026-11-22）：gallery.json chars[] 212 人，**一排 4 卡**（GridLayoutGroup constraintCount=4 + ContentSizeFitter，cell 168×493=242:710、间距 8、左右边距 12、上下 46 容纳半压边图标）；卡 = card_frame 底板 + 立绘满铺内缩 6 + prop_N 顶缘/ kind_N 底缘中央半压边 + rare 字样右下（FitSize 23）+ card_choice 薄纱选中态；**P1 缩略图分批装载**自 CgGallery 移植（thumbTex/thumbLru/EnsureGridWindow/TrimThumbCache/PumpStripLoad，Warm 25/Prefetch 15/Cap 40/预算 4ms，竖向按「首可见卡−一行」驱动；edit-mode 同步直通 + ForceStripAsync 冒烟手动泵）；**筛选与搜索弹窗**自 CgGallery.BuildPopup/SectionBar/BuildIconSection/UpdateDlgStates 自包含复制（搜索实时生效 0.18s 去抖 / edit-mode 同步、职业/属性/稀有度 AND、恢复默认/确定、UIbtn_029 菱形关闭；搜索 = CgGallery.FilteredChars/CgMatch 逐字段同构：角色字段 + cgs[] title/script/cast，不含 tag）；入口按钮=网格右上角 dlg_btn_cancel 白底 Heavy 深字带生效数，返回=左上 btn_back 胶囊；GridRoot 全屏底 Image 挡射线（网格页 TouchArea 收不到点击） |
 | `CgHomeUi.cs` | 首页 + 设置子页（4 轨音量/F3 帧率/F4 自动点击/F5 CG自动播放/数据包行）；PlayerPrefs 键与 CgSettingsUi 同步；F3/F4/F5 用原版 UI_Option 胶囊（UIbtn_089 蓝 ON / 089a 白 OFF，276×108，border 136/0/136/0）；`PressDataImport` 注入优先；`OnQuitRequested` |
 | `CgConfirmPopup.cs` | 从 SKIP 抽离的可复用确认弹窗供首页退出用（Runner.Dialog 懒建，首页为 null）；sortingOrder=1300；编辑态只置 `QuitRequestedForTest`；Esc 分支先于 Loading.Visible |
 
@@ -52,7 +52,7 @@ Python：`D:\py-uv`（所有第三方库，勿再建 venv）；ffmpeg：`C:\User
 `CgPlayerCli`（跑剧本/抓帧/showcase 视频）、`CgPlayerProbe`（265 项 per-op）、`CgGallerySmoke`（角色/槽/筛选/布局/点击 + 选人不重定位）、
 `CgUpdateUnpackerSmoke`（30）、`CgUpdateIndexerSmoke`（47，含 cg11061 重建回归）、`CgUpdateImportSmoke`（53，自造数据 + 2026-11-22 更新后对白表刷新回归 11 项）、
 `CgDevicePipelineSmoke`（全管线对账 PC 产物，77s，ALL PASS + P7 pill 补齐 10 项）、`CgSettingsSmoke`、`CgDialogSmoke`（57）、`CgHomeSmoke`（含 F3/F4/F5）、
-`CgCharaViewerSmoke`（83 = 旧 58 换网格口径 + 网格/分批/弹窗/真实按钮路径 25；2026-11-22 网格重构起）、`CgScreenFitSmoke`（20）、`CgLoadingSmoke`、`CgFfCameraAudit`（8 剧本×8 项 = 64，改快进/相机后必跑）、
+`CgCharaViewerSmoke`（85 = 旧 58 换网格口径 + 网格/分批/弹窗/真实按钮路径/CG 词搜索 27；2026-11-22 网格重构起）、`CgScreenFitSmoke`（20）、`CgLoadingSmoke`、`CgFfCameraAudit`（8 剧本×8 项 = 64，改快进/相机后必跑）、
 `CgCharaShot`（三相机合成出图 + 像素断言）、`BundleAB`/`TkfmApkBuild`/`SetAndroidPaths`/`DiagNdk*`（探针构建链，已结案）、
 `TkfmPlayerApkBuild`（播放器 APK 构建，IL2CPP/ARM64/GLES3，默认 Development 便于 run-as）。
 
@@ -82,7 +82,7 @@ Python：`D:\py-uv`（所有第三方库，勿再建 venv）；ffmpeg：`C:\User
 | 设置页 on/off 胶囊白板 | `CgUiSpriteExporter` + `Resources/UiSeed` | 双因：种子缺 `ui_btn_pill_on/off.png` + skin.json 旧版；P7"锚 JSON 在→整目录跳过"老数据根永远补不进。种子已对齐 PC（32 文件），P7 改逐文件幂等；实机无需重装，下次导入/更新管线自动补齐 |
 | 图鉴选人自动重定位 | `CgGallery.Select` | 删 ScrollToSelected（BuildStrip 打开/切筛选路径保留）；预取窗口按当前视口 + 选中卡索引直接入队；冒烟 `select-no-reposition`，窗口断言 25→26 |
 | 角色鉴赏触摸系统 | `CgCharaViewerUi` | 仿原作看板娘：Touch_00/01/02 prefab 真值多边形分区（PNPOLY，面积升序小分区优先）、反应动画分区优先 Act_11/12/13 → 随机 Act_NN → AVG_Hit 兜底、播完回 AVG_Idle、语音池 `(charID-9001)*1000`、连点 3s/5 次特殊反应（UI_Home 真值常量）；Interactive 服务器表缺失 → 分区→Act 映射等 7 项推断，见 task4 报告 |
-| 角色鉴赏网格选人（2026-11-22 晚） | `CgCharaGridUi.cs`（新）+ `CgCharaViewerUi` 重构 | 右侧文字列表退场 → 全屏 4 列网格选人页 + 鉴赏页双状态（同画布 GridRoot/ViewerRoot 切换）；筛选弹窗复刻 CgGallery（自包含，不改图鉴本体）；缩略图 P1 分批移植（竖向「首可见卡」驱动）；冒烟 58→83 |
+| 角色鉴赏网格选人（2026-11-22 晚） | `CgCharaGridUi.cs`（新）+ `CgCharaViewerUi` 重构 | 右侧文字列表退场 → 全屏 4 列网格选人页 + 鉴赏页双状态（同画布 GridRoot/ViewerRoot 切换）；筛选弹窗复刻 CgGallery（自包含，不改图鉴本体，搜索含 cgs title/script/cast 逐字段同构）；缩略图 P1 分批移植（竖向「首可见卡」驱动）；冒烟 58→85 |
 
 > 统一重跑（2026-11-22）：`CgPlayerProbe` **265/265**、`CgUpdateImportSmoke` **53**、`CgDevicePipelineSmoke` 失败 0（text.sc 149688=149688 对账）、`CgGallerySmoke` 52 ALL PASS、`CgCharaViewerSmoke` 58/58、`CgHomeSmoke` 75/75（pill 断言含）、`CgSettingsSmoke` 27/27。
 

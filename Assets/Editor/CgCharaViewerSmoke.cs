@@ -196,11 +196,25 @@ public static class CgCharaViewerSmoke
             Check("grid-popup-toggles",
                   viewer.Grid.PopupKindCount == 5 && viewer.Grid.PopupPropCount == 5 && viewer.Grid.PopupRareCount == 4,
                   $"{viewer.Grid.PopupKindCount}/{viewer.Grid.PopupPropCount}/{viewer.Grid.PopupRareCount}");
+            /* 搜索口径 = CgGallery.FilteredChars/CgMatch 逐字段同构（2026-11-22 补齐 cgs
+             * title/script/cast 匹配）。期望值按同一逻辑对 gallery.json 手工核算：
+             *   "巴尔"    → 17（9 个角色字段命中 + 8 个经 CG 标题/cast 命中；
+             *                      旧口径 9 含 4 个 tag 命中，tag 不在图鉴口径内已移除）
+             *   "监禁惩罚" → 1（10001 的 CG 标题，剧本 10011）
+             *   "10091"   → 1（10009 艾可的剧本号 savg10091） */
             viewer.Grid.PopupSearch.text = "巴尔";   // InputField.text 走 SetText(sendCallback:true)
                                                      // → onValueChanged 即用户输入路径（uGUI 源码口径）
             Check("grid-popup-search-narrows",
-                  viewer.Grid.Query == "巴尔" && viewer.Grid.CardCount > 0 && viewer.Grid.CardCount < 212,
-                  $"q={viewer.Grid.Query} cards={viewer.Grid.CardCount}");
+                  viewer.Grid.Query == "巴尔" && viewer.Grid.CardCount == 17,
+                  $"q={viewer.Grid.Query} cards={viewer.Grid.CardCount}（含 cgs 标题/cast 命中）");
+            viewer.Grid.PopupSearch.text = "监禁惩罚";   // CG 标题搜索（搜词不止角色字段）
+            Check("grid-popup-search-cgtitle",
+                  viewer.Grid.Query == "监禁惩罚" && viewer.Grid.CardCount == 1,
+                  $"q={viewer.Grid.Query} cards={viewer.Grid.CardCount}（10001 的 CG 标题）");
+            viewer.Grid.PopupSearch.text = "10091";      // 剧本号搜索（与图鉴 search-script 同真值角色）
+            Check("grid-popup-search-script",
+                  viewer.Grid.Query == "10091" && viewer.Grid.CardCount == 1,
+                  $"q={viewer.Grid.Query} cards={viewer.Grid.CardCount}（10009 艾可）");
             var resetBtn = GameObject.Find("BtnReset");
             var resetB = resetBtn != null ? resetBtn.GetComponent<UnityEngine.UI.Button>() : null;
             Check("grid-popup-reset-btn", resetB != null, resetBtn != null ? resetBtn.name : "null");
