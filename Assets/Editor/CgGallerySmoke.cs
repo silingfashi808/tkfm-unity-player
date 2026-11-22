@@ -72,23 +72,30 @@ public static class CgGallerySmoke
 
             /* 【2026-11-17 P1】缩略图分批装载：
              * 上面这一轮是 edit-mode 同步直通（全量解码，兼容旧断言）；这里强制走异步窗口路径，
-             * 断言「只解窗口 25 张 → 手动泵完 → 命中缓存不再重解」，再切回同步恢复全量缓存。 */
+             * 断言「只解窗口 25 张 → 手动泵完 → 命中缓存不再重解」，再切回同步恢复全量缓存。
+             * 【2026-11-22 选人不重定位】SelectCharacter 不再滚动条带（断言 select-no-reposition）：
+             * 预取窗口改按视口位置排（首可见=0 → 25 张），选中卡若在窗口外按其索引直接入队兜底
+             * （10088 在条带第 78 位 → 共 26 张）；远端窗口与驻留上限改由 ScrollStripForTest
+             * 显式滚动驱动（10117 在第 100 位、10802 在第 200 位），Trim 逻辑本身不变。 */
             Check("thumb-sync-all", gallery.ThumbTexCount >= 210, gallery.ThumbTexCount);
             gallery.ForceStripAsync = true;
             gallery.ClearThumbCacheForTest();
+            float nvpBefore = gallery.StripNormalizedPos;
             gallery.SelectCharacter(10088);
-            Check("thumb-window-queued", gallery.ThumbPending == 25, gallery.ThumbPending);
+            Check("select-no-reposition", Mathf.Approximately(gallery.StripNormalizedPos, nvpBefore),
+                $"{nvpBefore} -> {gallery.StripNormalizedPos}");
+            Check("thumb-window-queued", gallery.ThumbPending == 26, gallery.ThumbPending);
             Check("thumb-not-all-loaded", gallery.ThumbTexCount == 0 && gallery.StripCardsWithTexture == 0,
                 $"tex={gallery.ThumbTexCount} cards={gallery.StripCardsWithTexture}");
             gallery.PumpStripForTest();
             Check("thumb-window-loaded",
-                gallery.ThumbPending == 0 && gallery.ThumbTexCount == 25 && gallery.StripCardsWithTexture == 25,
+                gallery.ThumbPending == 0 && gallery.ThumbTexCount == 26 && gallery.StripCardsWithTexture == 26,
                 $"pending={gallery.ThumbPending} tex={gallery.ThumbTexCount} cards={gallery.StripCardsWithTexture}");
-            // 驻留上限 40：连跳到两个远端角色（各自 25 张窗口 + 15 张前向预取），
+            // 驻留上限 40：显式滚到两个远端位置（各 25 张窗口 + 15 张前向预取），
             // 解码队列消化期间也必须 Trim（否则停下滚动时会冲到 ~80 张 / 40MB）。
-            gallery.SelectCharacter(10117);
+            gallery.ScrollStripForTest(100);
             gallery.PumpStripForTest();
-            gallery.SelectCharacter(10802);
+            gallery.ScrollStripForTest(200);
             gallery.PumpStripForTest();
             Check("thumb-resident-cap", gallery.ThumbTexCount <= 40, gallery.ThumbTexCount);
             gallery.ForceStripAsync = false;

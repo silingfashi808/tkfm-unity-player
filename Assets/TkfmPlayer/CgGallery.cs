@@ -1419,10 +1419,19 @@ namespace TkfmPlayer
             if (!byId.ContainsKey(id)) return;
             selectedId = id;
             UpdateStripSelection();
-            ScrollToSelected();
             UpdateSelName();
-            // 选中即把该位置周围的窗口排进队列（ScrollToSelected 已同步改好归一化位置）
-            if (!SyncStripLoad) EnsureStripWindow(FirstVisibleStripIndex(), resetAnchor: true);
+            /* 2026-11-22 需求：点选角色不再自动滚动/重定位条带，保持用户当前滚动位置
+             * （打开/切筛选的初始定位仍由 BuildStrip 里的 ScrollToSelected 负责）。
+             * 预取窗口照旧按视口排（点选的卡必然可见、落进窗口 25 张）；
+             * 另按选中卡的索引直接入队兜底，不依赖滚动位置——超宽视口点最右可见卡
+             * （可见卡数 > 25 时窗口盖不到）、或程序化选人（不滚动）时，选中卡也不会
+             * 停在占位色白块。 */
+            if (!SyncStripLoad)
+            {
+                EnsureStripWindow(FirstVisibleStripIndex(), resetAnchor: true);
+                int selIdx = stripVis != null ? stripVis.FindIndex(c => c.id == id) : -1;
+                if (selIdx >= 0) QueueThumb(stripVis[selIdx]);
+            }
             BuildGrid();
         }
 
@@ -1784,6 +1793,26 @@ namespace TkfmPlayer
             int n = 0;
             while (thumbQueue.Count > 0 && n < max) n += PumpStripLoad(0f);   // 预算 0 = 每次只解 1 张
             return n;
+        }
+
+        /// <summary>冒烟专用：角色条当前归一化滚动位置（2026-11-22「选人不重定位」断言用）。</summary>
+        public float StripNormalizedPos
+            => stripScroll != null ? stripScroll.horizontalNormalizedPosition : -1f;
+
+        /// <summary>冒烟专用：模拟把角色条滚到第 firstIndex 张卡为首可见。运行时是拖动改
+        /// horizontalNormalizedPosition、Update 轮询 EnsureStripWindow；edit-mode 没有
+        /// PlayerLoop，这里一步到位（镜像 Update 的滚动处理），返回实际生效的首可见序号。</summary>
+        public int ScrollStripForTest(int firstIndex)
+        {
+            if (stripScroll == null || stripVis == null || stripVis.Count == 0) return -1;
+            float viewW = stripScroll.viewport != null ? stripScroll.viewport.rect.width : 720f;
+            int visible = Mathf.Max(1, Mathf.CeilToInt(viewW / (StripCardW + StripCardGap)));
+            int maxFirst = Mathf.Max(0, stripVis.Count - visible);
+            stripScroll.horizontalNormalizedPosition =
+                maxFirst > 0 ? Mathf.Clamp01((float)firstIndex / maxFirst) : 0f;
+            int first = FirstVisibleStripIndex();
+            if (first != stripLastFirst) EnsureStripWindow(first);
+            return first;
         }
 
         public void ApplyFilter(int element, int rarity, int kind, string q)
