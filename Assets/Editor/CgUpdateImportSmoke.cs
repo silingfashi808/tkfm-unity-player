@@ -2,14 +2,18 @@
 //   Unity.exe -batchmode -projectPath D:/Unity/exp/p3895 \
 //     -executeMethod CgUpdateImportSmoke.Run -logFile out/update_import_smoke.log -quit
 //
-// 四组测试：
+// 五组测试：
 //   A) DetectTopPrefix：zip 内部布局识别（有前缀 / 无前缀 / 纯 bundles / 杂物混入 / 未知目录）；
 //   B) 更新包：mini zip Apply(landExtras) 的落地/删旧/manifest 与 bundle_index 改写/
 //      附加文件落地/垃圾跳过/filelistdata 基线写回/幂等（不依赖真机数据）；
 //   C) 完整数据包：Inspect 分派 + DoFullImport 解压换入/备份回滚/前缀剥离/垃圾跳过/幂等；
-//   D) 首页设置子页的「游戏数据包」行：构建、文字、点击注入（OnDataImportRequested）。
+//   D) 首页设置子页的「游戏数据包」行：构建、文字、点击注入（OnDataImportRequested）；
+//   E) 更新后对白表刷新（2026-11-22 实机 bug 回归）：基线管线跑 → Plan/Apply 带
+//      "新增 TextData 条目"的更新包 → 管线重跑 → 断言 text/sc.json 含新条目
+//      （旧版 StageStringdata"文件存在即跳过"会留旧表 → 实机"〔未收录文本 175xxx〕"）。
 // 交互段（SAF 选择器、协程编排）真机/Play 验证，这里只测纯数据层与 UI 存在性。
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
@@ -206,6 +210,100 @@ public static class CgUpdateImportSmoke
             Check("ui.click-injected", clicks == 1, clicks);
             Check("ui.no-internal-flow", !home.DataImportFlowRunning, "handler intercepts");
             UnityEngine.Object.DestroyImmediate(homeGo);
+
+            // ---------------- E) 更新后对白表刷新（2026-11-22 实机 bug 回归）----------------
+            // 复现实机链路（自造数据 + 现场构建真 AssetBundle）：
+            //   基线数据根（stringdata bundle，TextData_sc 2 条）→ 管线跑 → sc.json 落 2 条
+            //   → 更新包（同逻辑名新 hash bundle，TextData_sc 多一条 175182）Plan/Apply
+            //   → 管线重跑 → sc.json 必须含 175182。
+            // 旧版 StageStringdata 在"sc.json 已存在"时跳过写盘 → 本段 refresh.sc-has-new FAIL。
+            // 第二次运行带 pipeline_state.json（第一次 SaveState 的 avgdataCrc/audioCrcs 锚点），
+            // 同时钉死"锚点不会坑掉文本阶段"（StageStringdata 从不读 state）。
+            const string projDir = "Assets/TempCgUpdateSmoke";
+            string trRoot = Path.Combine(TMP, "text_refresh", "playerdata");
+            string trBundles = Path.Combine(trRoot, "bundles");
+            Directory.CreateDirectory(trBundles);
+            const string OldBundle = "stringdata_assets_all_00000000000000000000000000000aaa.bundle";
+            const string NewBundle = "stringdata_assets_all_00000000000000000000000000000bbb.bundle";
+            try
+            {
+                File.WriteAllBytes(Path.Combine(trBundles, OldBundle),
+                    BuildTextDataBundle(projDir, OldBundle,
+                        FakeTextData((1001, "旧台词一"), (1002, "旧台词二"))));
+
+                var trReport1 = new CgPipelineReport();
+                PumpPipeline(CgDevicePipeline.Run(trRoot, new CgPipelineOptions
+                {
+                    SkipImages = true,
+                    Log = m => Debug.Log("[pipe] " + m),
+                }, trReport1));
+                Check("refresh.baseline.no-error", trReport1.Error == null,
+                      trReport1.Error ?? trReport1.SummaryLine().Replace('\n', ' '));
+
+                var scPath = Path.Combine(trRoot, "text", "sc.json");
+                var sc0 = File.Exists(scPath) ? JObject.Parse(File.ReadAllText(scPath)) : null;
+                Check("refresh.baseline-written", sc0 != null && (string)sc0["1001"] == "旧台词一",
+                      sc0 == null ? "sc.json 未生成" : $"{sc0.Count}条");
+                Check("refresh.baseline-no-new", sc0 != null && sc0["175182"] == null,
+                      "175182 应只在更新包之后出现");
+                Check("refresh.state-anchors", File.Exists(Path.Combine(trRoot, "pipeline_state.json")),
+                      "pipeline_state.json 存在（第二次运行带旧锚点也要刷新文本）");
+
+                // 现场构建的 bundle 里资产名必须能对应 TextData_sc（PumpTextAssets 字典
+                // OrdinalIgnoreCase，BuildPipeline 容器键恒小写也认）
+                string bundleNames = null;
+                try
+                {
+                    var ab = AssetBundle.LoadFromMemory(CgUpdateUnpacker.Stripped(
+                        File.ReadAllBytes(Path.Combine(trBundles, OldBundle))));
+                    if (ab != null)
+                    {
+                        try { bundleNames = string.Join(",", ab.GetAllAssetNames()); }
+                        finally { ab.Unload(true); }
+                    }
+                }
+                catch (Exception e) { bundleNames = "EX " + e.Message; }
+                Check("refresh.bundle-assetname", bundleNames != null && bundleNames.Split(',')
+                          .Any(n => string.Equals(Path.GetFileNameWithoutExtension(n),
+                               "TextData_sc", StringComparison.OrdinalIgnoreCase)),
+                      bundleNames ?? "(bundle 加载失败)");
+
+                // 更新包：同逻辑名（stringdata.bundle）新 hash 名，TextData 多一条 175182
+                string updZip2 = Path.Combine(TMP, "text_refresh", "update.zip");
+                using (var zfs = File.Create(updZip2))
+                using (var z = new ZipArchive(zfs, ZipArchiveMode.Create))
+                    Put(z, "bundles/" + NewBundle,
+                        BuildTextDataBundle(projDir, NewBundle,
+                            FakeTextData((1001, "旧台词一"), (1002, "旧台词二"), (175182, "新增台词"))));
+                var plan2 = CgUpdateUnpacker.Plan(updZip2, trRoot);
+                Check("refresh.plan", plan2.Add.Count == 1 && plan2.Add[0] == NewBundle &&
+                                       plan2.Delete.Count == 1 && plan2.Delete[0] == OldBundle,
+                      $"add={string.Join(",", plan2.Add)} del={string.Join(",", plan2.Delete)}");
+                var r3 = CgUpdateUnpacker.Apply(updZip2, trRoot, plan2, null, landExtras: true);
+                Check("refresh.apply", r3.Ok && r3.Added == 1 && r3.Deleted == 1, r3.Error);
+                Check("refresh.old-bundle-gone",
+                      File.Exists(Path.Combine(trBundles, NewBundle)) &&
+                      !File.Exists(Path.Combine(trBundles, OldBundle)), OldBundle);
+
+                var trReport2 = new CgPipelineReport();
+                PumpPipeline(CgDevicePipeline.Run(trRoot, new CgPipelineOptions
+                {
+                    SkipImages = true,
+                    Log = m => Debug.Log("[pipe] " + m),
+                }, trReport2));
+                Check("refresh.run2.no-error", trReport2.Error == null,
+                      trReport2.Error ?? trReport2.SummaryLine().Replace('\n', ' '));
+                var sc1 = JObject.Parse(File.ReadAllText(scPath));
+                Check("refresh.sc-has-new", (string)sc1["175182"] == "新增台词",
+                      $"{sc1.Count}条; 175182={(string)sc1["175182"] ?? "(缺失)"}");
+                Check("refresh.sc-keeps-old", (string)sc1["1001"] == "旧台词一",
+                      (string)sc1["1001"] ?? "(缺失)");
+            }
+            finally
+            {
+                if (!AssetDatabase.DeleteAsset(projDir))
+                    try { Directory.Delete(projDir, true); } catch { }
+            }
         }
         catch (Exception e)
         {
@@ -235,5 +333,77 @@ public static class CgUpdateImportSmoke
     {
         var e = z.CreateEntry(name, System.IO.Compression.CompressionLevel.Fastest);
         using (var s = e.Open()) s.Write(bytes, 0, bytes.Length);
+    }
+
+    // ---------------- E) 辅助 ----------------
+
+    /// <summary>P3 表二进制：u32 count + count×{ u32 textID, u16 len, UTF-8 }
+    /// （CgPacketTables.TryReadTextData 同构）。</summary>
+    static byte[] FakeTextData(params (int id, string s)[] rows)
+    {
+        using (var ms = new MemoryStream())
+        using (var w = new BinaryWriter(ms))
+        {
+            w.Write(rows.Length);
+            foreach (var (id, s) in rows)
+            {
+                var b = Encoding.UTF8.GetBytes(s);
+                w.Write(id);
+                w.Write((ushort)b.Length);
+                w.Write(b);
+            }
+            w.Flush();
+            return ms.ToArray();
+        }
+    }
+
+    /// <summary>
+    /// 现场构建真 AssetBundle：内部一个 TextAsset（TextData_sc.bytes）。
+    /// BuildPipeline 会把容器键小写成 "…/textdata_sc.bytes"，与真机 Addressables 包的
+    /// PascalCase 键不同——管线侧 PumpTextAssets 的 asset 名字典已 OrdinalIgnoreCase
+    /// （2026-11-22 诊断实证：对序列化文件原位补丁大小写会连 LoadAsset 一起弄坏，
+    /// 不可走补丁路线），故这里不再处理大小写。
+    /// 产物加 1 字节前缀与真机同款（Apply LooksLikeBundle / OpenBundle Stripped 口径）。
+    /// projDir = Assets 下的临时资产目录（用完即删）。
+    /// </summary>
+    static byte[] BuildTextDataBundle(string projDir, string bundleName, byte[] textData)
+    {
+        string outDir = Path.Combine(TMP, "bundle_build");
+        Directory.CreateDirectory(outDir);
+        if (Directory.Exists(projDir)) AssetDatabase.DeleteAsset(projDir);
+        Directory.CreateDirectory(projDir);
+        string assetPath = projDir + "/TextData_sc.bytes";
+        File.WriteAllBytes(assetPath, textData);
+        AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceSynchronousImport);
+        try
+        {
+            var build = new AssetBundleBuild
+            {
+                assetBundleName = bundleName,
+                assetNames = new[] { assetPath },
+            };
+            foreach (var f in Directory.GetFiles(outDir)) File.Delete(f);
+            if (!BuildPipeline.BuildAssetBundles(outDir, new[] { build },
+                    BuildAssetBundleOptions.ChunkBasedCompression,
+                    EditorUserBuildSettings.activeBuildTarget))
+                throw new Exception("BuildPipeline.BuildAssetBundles 失败: " + bundleName);
+            string built = Path.Combine(outDir, bundleName);
+            if (!File.Exists(built)) throw new Exception("bundle 产物缺失: " + built);
+            var raw = File.ReadAllBytes(built);
+            var prefixed = new byte[raw.Length + 1];
+            prefixed[0] = 0x5a;
+            Buffer.BlockCopy(raw, 0, prefixed, 1, raw.Length);
+            return prefixed;
+        }
+        finally
+        {
+            AssetDatabase.DeleteAsset(projDir);
+        }
+    }
+
+    /// <summary>batchmode 手动泵（CgDevicePipelineSmoke.Pump 同款；yield null 直接继续）。</summary>
+    static void PumpPipeline(IEnumerator it)
+    {
+        while (it.MoveNext()) { }
     }
 }

@@ -15,6 +15,8 @@
 //
 // 幂等：pipeline_state.json 记录数据源 bundle 的 CRC32；源没变 → 跳过 JSON 写盘 /
 // 音频名表重扫；图像导出按"目标文件存在"跳过。ForceRedo 全量重跑。
+// 例外（2026-11-22）：对白表 text/<TextLang>.json 不设锚点、每次管线运行都重写——
+// 增量更新的新台词必须进表（旧版"文件存在即跳过"导致实机新增剧本"〔未收录文本 175xxx〕"）。
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -624,7 +626,12 @@ namespace TkfmPlayer
                 report.Warnings.Add($"TextLang={opt.TextLang} ≠ 运行时默认 sc（CgData.Lang 固定 sc）——" +
                                     "该包导入后设备端对白为空，确认真的要出非 sc 整包并同步改运行时");
 
-            var bin = new Dictionary<string, byte[]>();     // asset 名 → bytes
+            // asset 名 → bytes。OrdinalIgnoreCase：真机 stringdata/maindata 包（Addressables
+            // 构建）容器键保真大小写（Assets/.../TextData_sc.bytes），而编辑器 BuildPipeline
+            // 自建的包容器键恒小写（assets/.../textdata_sc.bytes，2026-11-22 诊断实证；原位
+            // 补丁大小写会连 LoadAsset 一起弄坏）——宽松化让两条来源都取得到表；对真机数据
+            // 是纯超集（查找键与真机键同大小写，命中集合不变）。
+            var bin = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
             foreach (var f in files)
                 yield return PumpTextAssets(Path.Combine(bundlesDir, f), bin, report, log);
 
@@ -646,9 +653,15 @@ namespace TkfmPlayer
                     {
                         // TextData_<lang>：u32 count + {u32 id, u16 len, utf8}*
                         // 【P3 2026-11-17】对白 JSON 只解析+落盘 opt.TextLang 一种（默认 sc；
-                        // 14.9 万条/语言是文本段的大头，5 语言 748 440 条 / 61 MB / 设备约 20 s）。
-                        // 其它语言的 TextData_<lang> 资产不解析不写盘——换语言 = 换整包重新导入。
-                        // sc 的 map 恒解析（tables.TextSc → 图鉴台词数真值，:228 消费，与落盘语言无关）。
+                        // 14.9 万条/语言是文本段的大头）。其它语言的 TextData_<lang> 资产
+                        // 不解析不写盘——换语言 = 换整包重新导入。
+                        // sc 的 map 恒解析（tables.TextSc → 图鉴台词数真值，与落盘语言无关）。
+                        // 【2026-11-22】落盘恒重写，不做"文件存在即跳过"：增量更新换入新
+                        // stringdata（新剧本台词 ID）时，旧版直接跳过写盘，新解析的 TextData
+                        // 被丢弃，实机表现为新增剧本"〔未收录文本 175xxx〕"。管线只在导入/更新
+                        // 时跑，单语言 ~11.8MB 写盘几秒，正确性优先；pipeline_state 的
+                        // avgdataCrc/audioCrcs 只锚剧本/音频名表，本阶段不读 state，
+                        // 不存在被旧锚点跳过的路径。
                         bool textLang = lang == opt.TextLang;
                         if ((textLang || lang == "sc") && bin.TryGetValue("TextData_" + lang, out var td))
                         {
@@ -658,16 +671,11 @@ namespace TkfmPlayer
                                 if (textLang)
                                 {
                                     textEntries += map.Count;   // 报告口径 = 实际落盘的对白条数
-                                    if (!opt.ForceRedo && File.Exists(Path.Combine(textDir, lang + ".json")))
-                                        langs++;
-                                    else
-                                    {
-                                        var jo = new JObject();
-                                        foreach (var kv in map) jo[kv.Key] = kv.Value;
-                                        File.WriteAllText(Path.Combine(textDir, lang + ".json"),
-                                            jo.ToString(Formatting.None) + "\n", new UTF8Encoding(false));
-                                        langs++;
-                                    }
+                                    var jo = new JObject();
+                                    foreach (var kv in map) jo[kv.Key] = kv.Value;
+                                    File.WriteAllText(Path.Combine(textDir, lang + ".json"),
+                                        jo.ToString(Formatting.None) + "\n", new UTF8Encoding(false));
+                                    langs++;
                                 }
                             }
                             else report.Warnings.Add($"TextData_{lang} 解析失败: {e}");
@@ -723,7 +731,8 @@ namespace TkfmPlayer
             var files = fams.TryGetValue("maindata", out var l) ? l : new List<string>();
             if (files.Count == 0) { report.Warnings.Add("缺 maindata：图鉴槽位表缺失"); yield break; }
 
-            var bin = new Dictionary<string, byte[]>();
+            // 同 StageStringdata：OrdinalIgnoreCase（编辑器 BuildPipeline 自建包容器键恒小写）
+            var bin = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
             foreach (var f in files)
                 yield return PumpTextAssets(Path.Combine(bundlesDir, f), bin, report, log);
 
