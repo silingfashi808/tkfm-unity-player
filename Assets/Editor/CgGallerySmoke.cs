@@ -42,8 +42,8 @@ public static class CgGallerySmoke
             gallery = go.AddComponent<CgGallery>();
             gallery.Initialize(null, session.Data, session.Runner, CgPlayerBootstrap.LoadUiFont());
 
-            Check("total-chars", gallery.TotalCharacters == 212, gallery.TotalCharacters);   // 2026-11-07 剔除 3 个特殊剧情 NPC（29151/42001/47375）
-            Check("total-slots", gallery.TotalSlots == 621, gallery.TotalSlots);             // 槽位真值 = Femdom_C 调教房间表：642 房 - 16 空（doneAvgID=0）- 2 非图鉴角色
+            Check("total-chars", gallery.TotalCharacters == 214, gallery.TotalCharacters);   // 2026-11-22 归属修复后 = Femdom_C 全表（212 时代曾剔除错归的 10027/10081）
+            Check("total-slots", gallery.TotalSlots == 626, gallery.TotalSlots);             // 槽位真值 = Femdom_C 调教房间表：642 房 - 16 空（doneAvgID=0）；2026-11-22 归属修复 621→626
             /* 【2026-11-15 二修】长加载窗口改分帧后的 edit-mode 回归：冒烟没有 PlayerLoop，
              * Open() 必须走「同步泵同一迭代器」直通路 —— 不起 StartCoroutine、迭代器跑完、
              * 状态同帧可断言；同时验证迭代器本身确实带 ≥1 个分帧点（运行时才生效）。 */
@@ -66,7 +66,7 @@ public static class CgGallerySmoke
                 System.Text.RegularExpressions.Regex.IsMatch(gallery.SelNameFontName ?? "", "heavy",
                     System.Text.RegularExpressions.RegexOptions.IgnoreCase),
                 gallery.SelNameFontName);
-            Check("strip-cards", gallery.StripCardCount == 212, gallery.StripCardCount);
+            Check("strip-cards", gallery.StripCardCount == 214, gallery.StripCardCount);
             Check("textures-loaded", gallery.LoadedTextureCount >= 210, gallery.LoadedTextureCount);
             Check("grid-nonempty", gallery.GridCardCount == 3, gallery.GridCardCount);
 

@@ -21,7 +21,7 @@
 //   重建 / diff 回放 / 单变体探测 + PressHanger 守卫）、§15 暴露度（AvailableDiffCount=4、
 //   循环 0→1→2→3→0 皮肤名 default/Lv1/Lv2/Lv3、真实 BtnCloth 按钮）、§16 缩放（钳 0.5/2.5、
 //   ± 步进 0.1、滑条双向同步）、§17 拖动（游戏 DRAG 边界钳制 ±860/−870..+2070、拖动抑制
-//   一次点击触摸反应）。注：gallery 212 人全是多变体（bundle_index 对账 0/212 单变体在册）
+//   一次点击触摸反应）。注：gallery 214 人全是多变体（bundle_index 对账 0/212 单变体在册）
 //   → 衣架置灰路径以探测断言（cb10943 无 _1/_2）+ PressHanger 守卫 no-op 覆盖。
 using System;
 using System.Collections.Generic;
@@ -99,7 +99,7 @@ public static class CgCharaViewerSmoke
                   && viewer.SelectedLabel == "",
                   $"{viewer.SelectedId}/{viewer.SpineLoaded}/{viewer.SelectedLabel}");
 
-            // ---- 2b) 缩略图同步直通（edit-mode 默认）：212 张全部解出、卡上有图
+            // ---- 2b) 缩略图同步直通（edit-mode 默认）：214 张全部解出、卡上有图
             Check("grid-thumb-sync-all", viewer.Grid.ThumbTexCount >= 210 && viewer.Grid.CardsWithTexture >= 210,
                   $"tex={viewer.Grid.ThumbTexCount} cards={viewer.Grid.CardsWithTexture}");
 
@@ -244,7 +244,7 @@ public static class CgCharaViewerSmoke
             Check("grid-popup-reset-btn", resetB != null, resetBtn != null ? resetBtn.name : "null");
             if (resetB != null) resetB.onClick.Invoke();
             Check("grid-popup-reset-full",
-                  viewer.Grid.CardCount == 212 && viewer.Grid.Query == "",
+                  viewer.Grid.CardCount == 214 && viewer.Grid.Query == "",
                   $"cards={viewer.Grid.CardCount} q='{viewer.Grid.Query}'");
             var propGo = GameObject.Find("Prop_2");            // 弹窗属性节第 2 枚 = 水
             var propBtn = propGo != null ? propGo.GetComponent<UnityEngine.UI.Button>() : null;
@@ -484,7 +484,7 @@ public static class CgCharaViewerSmoke
                   && viewer.CurrentDiff < Mathf.Max(1, viewer.AvailableDiffCount)
                   && (viewer.SpineSAnim?.skeleton?.Skin?.Name ?? "") == "Lv2",
                   $"diff={viewer.CurrentDiff} skin={viewer.SpineSAnim?.skeleton?.Skin?.Name} avail={viewer.AvailableDiffCount}（回放不越界）");
-            // 单变体角色：bundle_index 对账 cb10943/10938/20061 无 _1/_2（gallery 212 人全是
+            // 单变体角色：bundle_index 对账 cb10943/10938/20061 无 _1/_2（gallery 214 人全是
             // 多变体，置灰场景用非图鉴 id 探测）；PressHanger 守卫（越界/不可用）= no-op
             Check("cloth-probe-plain", !viewer.HasClothPrefab(10943, 1) && !viewer.HasClothPrefab(10943, 2)
                   && viewer.HasClothPrefab(10943, 0),
