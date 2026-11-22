@@ -24,11 +24,11 @@ Python：`D:\py-uv`（所有第三方库，勿再建 venv）；ffmpeg：`C:\User
 | `CgPlayerBootstrap.cs` | 交互入口；G/Esc/N/B(全量 2262 随机跳)/J/X；点击落在 UI 上不得推进；下拉 200px 隐藏对白框 |
 | `CgDialogUi.cs` | 对白框 + 已播放台词 + 下拉隐藏状态机；原版 UI_Avg 素材；**一切按设计宽 1242 换算**（`scale=画布宽/1242`）；字体 NotoSansCJKtc-Medium；隐藏用下移出屏而非 SetActive，只有点击才恢复 |
 | `CgSettingsUi.cs` | 设置弹窗；构建期 `building=true`（否则 Slider 0 回调清零音量）；9-slice `pixelsPerUnitMultiplier=100k`；胶囊三段拼；锚点定位不用 LayoutGroup |
-| `CgGallery.cs` | 图鉴 UI；`webPublic/gallery.json` 优先；点击 → loading + 分帧预载 → StartScript；打开时暂停 Runner/AudioListener；edit-mode 保留同步直通路；Play 置 PendingAutoStart |
+| `CgGallery.cs` | 图鉴 UI；`webPublic/gallery.json` 优先；点击 → loading + 分帧预载 → StartScript；打开时暂停 Runner/AudioListener；edit-mode 保留同步直通路；Play 置 PendingAutoStart；2026-11-22 起**选人不再自动重定位**条带（Select 去 ScrollToSelected，预取 = 视口窗口 + 选中卡索引直接入队双路，Trim 逻辑不变） |
 | `CgLoadingUi.cs` | 底部渐变 + UIicon_023 绕 **Y 轴 0↔180° PingPong**（单程 0.8s，不是 Z 轴转圈）；dt 钳 ≤0.05s + 装载步骤前后插 4 帧；Show/Hide 包住预载 ≥0.55s，Hide 在 StartScript 之后 |
 | `AndroidDataImporter.cs` | SAF tree/zip 桥接；禁引用 UnityEditor；DONE 单位随模式；StagedZipPath 与 Java `AndroidFilesDir()` 同源 |
 | `AndroidImportUi.cs` | 导入覆盖层 sortingOrder=10000；`WaitForIntro` / `SetStatus`，进结果页进度清空 |
-| `CgCharaViewerUi.cs` | 角色鉴赏 demo（首页按钮 → 列表选角色 + spine 待机）：复用 CgActors（prefab 自带 "Idle" 会摘表情附件，改用 AVG_Idle）；overlay 画布(1050) 不放全屏底图，背景走 `stage.bgCamera.backgroundColor`；fit = Renderer bounds 反推 transChar 缩放/平移；换角色再 `actors.Load`（内部销毁旧实例）；bundle 不 Unload（SharedBundles 进程缓存，卸载毒化播放器引用）；编辑态手泵一帧让 mesh/bounds 可用 |
+| `CgCharaViewerUi.cs` | 角色鉴赏 demo（首页按钮 → 列表选角色 + spine 待机）：复用 CgActors（prefab 自带 "Idle" 会摘表情附件，改用 AVG_Idle）；overlay 画布(1050) 不放全屏底图，背景走 `stage.bgCamera.backgroundColor`；fit = Renderer bounds 反推 transChar 缩放/平移；换角色再 `actors.Load`（内部销毁旧实例）；bundle 不 Unload（SharedBundles 进程缓存，卸载毒化播放器引用）；编辑态手泵一帧让 mesh/bounds 可用；2026-11-22 加**仿原作看板娘触摸系统**（cb prefab Touch_00/01/02 真值多边形 PNPOLY 分区 → 反应动画 Act_NN/AVG_Hit 兜底播完回 AVG_Idle、随机非 0 表情、语音池 `(charID-9001)*1000` 号段、连点 UI_Home 真值 3s/5 次特殊反应；Interactive 服务器表缺失，分区→Act 映射为推断项） |
 | `CgHomeUi.cs` | 首页 + 设置子页（4 轨音量/F3 帧率/F4 自动点击/F5 CG自动播放/数据包行）；PlayerPrefs 键与 CgSettingsUi 同步；F3/F4/F5 用原版 UI_Option 胶囊（UIbtn_089 蓝 ON / 089a 白 OFF，276×108，border 136/0/136/0）；`PressDataImport` 注入优先；`OnQuitRequested` |
 | `CgConfirmPopup.cs` | 从 SKIP 抽离的可复用确认弹窗供首页退出用（Runner.Dialog 懒建，首页为 null）；sortingOrder=1300；编辑态只置 `QuitRequestedForTest`；Esc 分支先于 Loading.Visible |
 
@@ -43,15 +43,15 @@ Python：`D:\py-uv`（所有第三方库，勿再建 venv）；ffmpeg：`C:\User
 | `Import/CgSavgParser.cs` | **P1** savg 反汇编 → scripts/*.json + avgdata.json；**剧本身份 = savg 资产名**（TextAsset 头部 avgID 与文件名错位）；footer 在 dataVer 段之前截 |
 | `Import/CgPacketTables.cs` | **P3/P4** TextData/CharacterStr/Character_C/Femdom_C/FemdomStr 表解析，与 PC 逐字段 100% |
 | `Import/CgGalleryBuilder.cs` | **P2/P4** op16 扫描 page_scripts + gallery.json v2；`RefreshPaths` 按 File.Exists 复核图片 |
-| `Import/CgDevicePipeline.cs` | 编排：扫族自检 → L2a → P1 → 表 → 图像计划 → P2/P4 → P6 音频名表（LoadFromStream 免整包读入 + 逐包回退 + crc32 64KiB）→ manifest 合并 → P8/P9 GPU 导出 → P7 UI → report/state；P3 只落 TextLang="sc"；`RunWrapped`+`Flatten` 手泵嵌套协程 |
-| `Import/CgUiSpriteExporter.cs` | **P7 种子复制**（uis 图集是内嵌对象，运行时 API 拿不到）：PC 导出产物内置 Resources/UiSeed → 复制到 dataRoot/ui 与 gallery/ui；uis 升版 = 重跑 PC 四脚本 + 换种子 |
+| `Import/CgDevicePipeline.cs` | 编排：扫族自检 → L2a → P1 → 表 → 图像计划 → P2/P4 → P6 音频名表（LoadFromStream 免整包读入 + 逐包回退 + crc32 64KiB）→ manifest 合并 → P8/P9 GPU 导出 → P7 UI → report/state；P3 只落 TextLang="sc" 且**对白表恒重写不设锚点**（2026-11-22：旧版"sc.json 存在即跳过"导致增量更新新台词落空，实机"〔未收录文本 175xxx〕"）；S3/S4 bin 字典 OrdinalIgnoreCase（编辑器 BuildPipeline 自建包容器键恒小写、真机 Addressables 键保真大小写）；`RunWrapped`+`Flatten` 手泵嵌套协程 |
+| `Import/CgUiSpriteExporter.cs` | **P7 种子复制**（uis 图集是内嵌对象，运行时 API 拿不到）：PC 导出产物内置 Resources/UiSeed → 复制到 dataRoot/ui 与 gallery/ui；uis 升版 = 重跑 PC 四脚本 + 换种子；2026-11-22 起改**逐文件幂等**（同名同长度跳过）——老数据根锚 JSON 在也照样补新种子文件（修复实机 on/off 胶囊白板） |
 
 ### Editor 工具（均为 `-executeMethod` 入口，exit 0 = 全过）
 
-`CgPlayerCli`（跑剧本/抓帧/showcase 视频）、`CgPlayerProbe`（259 项 per-op）、`CgGallerySmoke`（角色/槽/筛选/布局/点击）、
-`CgUpdateUnpackerSmoke`（30）、`CgUpdateIndexerSmoke`（47，含 cg11061 重建回归）、`CgUpdateImportSmoke`（42，自造数据）、
-`CgDevicePipelineSmoke`（全管线对账 PC 产物，77s，ALL PASS）、`CgSettingsSmoke`、`CgDialogSmoke`（57）、`CgHomeSmoke`（含 F3/F4/F5）、
-`CgCharaViewerSmoke`（22）、`CgScreenFitSmoke`（20）、`CgLoadingSmoke`、`CgFfCameraAudit`（8 剧本×8 项 = 64，改快进/相机后必跑）、
+`CgPlayerCli`（跑剧本/抓帧/showcase 视频）、`CgPlayerProbe`（265 项 per-op）、`CgGallerySmoke`（角色/槽/筛选/布局/点击 + 选人不重定位）、
+`CgUpdateUnpackerSmoke`（30）、`CgUpdateIndexerSmoke`（47，含 cg11061 重建回归）、`CgUpdateImportSmoke`（53，自造数据 + 2026-11-22 更新后对白表刷新回归 11 项）、
+`CgDevicePipelineSmoke`（全管线对账 PC 产物，77s，ALL PASS + P7 pill 补齐 10 项）、`CgSettingsSmoke`、`CgDialogSmoke`（57）、`CgHomeSmoke`（含 F3/F4/F5）、
+`CgCharaViewerSmoke`（58 = 既有 36 + 触摸 22）、`CgScreenFitSmoke`（20）、`CgLoadingSmoke`、`CgFfCameraAudit`（8 剧本×8 项 = 64，改快进/相机后必跑）、
 `CgCharaShot`（三相机合成出图 + 像素断言）、`BundleAB`/`TkfmApkBuild`/`SetAndroidPaths`/`DiagNdk*`（探针构建链，已结案）、
 `TkfmPlayerApkBuild`（播放器 APK 构建，IL2CPP/ARM64/GLES3，默认 Development 便于 run-as）。
 
@@ -72,6 +72,17 @@ Python：`D:\py-uv`（所有第三方库，勿再建 venv）；ffmpeg：`C:\User
 
 > 统一重跑（2026-11-15）：编译 + `CgPlayerProbe` **259/259**，9 个冒烟 ALL PASS，`CgScreenFitSmoke` 19/19，8 剧本批跑 exit 0 + spec 55/55 + web↔Unity 40/40。
 > `CgFfCameraAudit` 的 `savg12071-cam-miss-no-worse` FAIL 是 2026-11-13 既有问题（`out/ff_audit_final.log`，同样 `op26@266`），与四任务无关。
+
+### 2026-11-22 四任务速查（详见 `D:/手游文件夹/tkfm/work/tmp/agent_reports/`）
+
+| 任务 | 落点 | 口径 |
+|---|---|---|
+| 更新后对白"〔未收录文本〕" | `CgDevicePipeline.StageStringdata` | P3 对白表**恒重写**（旧版 sc.json 存在即跳过 → 更新新台词落空）；回归 = CgUpdateImportSmoke E 段 11 项（基线导入→带新 TextData 的更新包→断言 sc.json 含新条目） |
+| 设置页 on/off 胶囊白板 | `CgUiSpriteExporter` + `Resources/UiSeed` | 双因：种子缺 `ui_btn_pill_on/off.png` + skin.json 旧版；P7"锚 JSON 在→整目录跳过"老数据根永远补不进。种子已对齐 PC（32 文件），P7 改逐文件幂等；实机无需重装，下次导入/更新管线自动补齐 |
+| 图鉴选人自动重定位 | `CgGallery.Select` | 删 ScrollToSelected（BuildStrip 打开/切筛选路径保留）；预取窗口按当前视口 + 选中卡索引直接入队；冒烟 `select-no-reposition`，窗口断言 25→26 |
+| 角色鉴赏触摸系统 | `CgCharaViewerUi` | 仿原作看板娘：Touch_00/01/02 prefab 真值多边形分区（PNPOLY，面积升序小分区优先）、反应动画分区优先 Act_11/12/13 → 随机 Act_NN → AVG_Hit 兜底、播完回 AVG_Idle、语音池 `(charID-9001)*1000`、连点 3s/5 次特殊反应（UI_Home 真值常量）；Interactive 服务器表缺失 → 分区→Act 映射等 7 项推断，见 task4 报告 |
+
+> 统一重跑（2026-11-22）：`CgPlayerProbe` **265/265**、`CgUpdateImportSmoke` **53**、`CgDevicePipelineSmoke` 失败 0（text.sc 149688=149688 对账）、`CgGallerySmoke` 52 ALL PASS、`CgCharaViewerSmoke` 58/58、`CgHomeSmoke` 75/75（pill 断言含）、`CgSettingsSmoke` 27/27。
 
 ## 二、常用命令
 
@@ -138,7 +149,7 @@ python D:/手游文件夹/tkfm/work/player/tools/compare_unity_baseline.py   # 3
 
 | 项 | 基线 |
 |---|---|
-| CgPlayerProbe | **259/259**（早期 175/175；含 D24–D28、语音路由、Background(1) 回归） |
+| CgPlayerProbe | **265/265**（2026-11-22 起；早期 259/259 → 175/175；含 D24–D28、语音路由、Background(1) 回归） |
 | CgFfCameraAudit | **64/64**（8 剧本×8 项；`savg12071-cam-miss-no-worse` 为既有 FAIL） |
 | CgDialogSmoke | **57/57**（1242 版式、说话人、三键、日志模态、SKIP 卸载、下拉隐藏 14 项） |
 | 8 剧本无头批跑 | 全部到结尾、0 错误、pc==cmds；`check_script_unity.py` spec **55/55** |
