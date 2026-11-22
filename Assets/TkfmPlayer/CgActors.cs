@@ -230,6 +230,51 @@ namespace TkfmPlayer
 
         public static int FindCbNumber(int charId) => ResolveCb(charId);
 
+        /* ================================================================
+         * 2026-11-22 单角色鉴赏页（CgCharaViewerUi）的两个最小公开只读接口 —— 只探测、
+         * 不改任何既有 private 装载逻辑。出处：
+         *   换装衣架 = UI_ChaInfo/GrpView 的 BtnR1/R2/R3（dump.cs TypeDefIndex 805，
+         *     MAX_CLOTH=3），点击切 cb 预制体变体 cb{cb:D5}_{cloth}（cloth=0/1/2）；
+         *     同一角色的 3 个变体在同一个 cb bundle（playerdata/bundle_index.json 对账：
+         *     253/287 多变体，cb10001 有完整 _0/_1/_2；34 个单变体 cb 全部不在
+         *     gallery.json 212 人名单内）。可用性真值 = 该 prefab 名是否可解析
+         *     （TryResolve 同款 IsAssetExists 语义）。
+         *   暴露度档位 = GSpineCharObj.SetSkin（op19，格式串 "Lv{0}"）；皮肤表对 4 个 cb
+         *     （cb10011/10196/10130/10202，TmpSkinProbe）取证为固定 default/Lv1/Lv2/Lv3
+         *     → 档位 0..3。AvailableSkins 从当前骨架 SkeletonData.Skins 收集实际存在的
+         *     档位（个别变体骨架可能缺档，回放时据此回 0）。
+         * ================================================================ */
+
+        /// <summary>该角色是否存在 cloth 变体 prefab（cb{cb:D5}_{cloth}；换装衣架可用性真值）。
+        /// 幂等：先 EnsureBundles（已装载直接命中 loadedCbFiles，零额外 IO），再查名字索引。</summary>
+        public bool HasClothPrefab(int charId, int cloth)
+        {
+            int cb = ResolveCb(charId);
+            EnsureBundles(new[] { cb });
+            return BundleHasPrefab($"cb{cb:D5}_{cloth}");
+        }
+
+        /// <summary>该骨架实际存在的暴露度档位（0=default、1..3=Lv1..Lv3，升序）。
+        /// actorIdx 越界 / 骨架不可用 = 空表。ExposedList 不实现 IList → 走 Count/Items。</summary>
+        public List<int> AvailableSkins(int actorIdx)
+        {
+            var res = new List<int>();
+            var skins = InRange(actorIdx)?.SAnim?.skeleton?.Data?.Skins;
+            if (skins == null) return res;
+            for (int i = 0; i < skins.Count; i++)
+            {
+                switch (skins.Items[i]?.Name)
+                {
+                    case "default": res.Add(0); break;
+                    case "Lv1": res.Add(1); break;
+                    case "Lv2": res.Add(2); break;
+                    case "Lv3": res.Add(3); break;
+                }
+            }
+            res.Sort();
+            return res;
+        }
+
         // 只装载 cbNums 里列出的 cb bundle（本剧本 actorAy + 兜底 cb00000）
         void EnsureBundles(IEnumerable<int> cbNums)
         {

@@ -1,16 +1,34 @@
 // 角色鉴赏（CgCharaViewerUi）—— 首页「角色鉴赏」按钮的 demo（2026-11-14；
-// 2026-11-22 界面重构：右侧文字列表退场，改为全屏角色网格选人页 + 鉴赏页双状态）。
+// 2026-11-22 界面重构：右侧文字列表退场，改为全屏角色网格选人页 + 鉴赏页双状态；
+// 2026-11-22 任务 B 鉴赏页增强：原样显示 + 换装/暴露度/手动缩放/拖动，见下）。
 //
 // 定位：角色 spine 待机鉴赏页。两个状态在同一画布（sortingOrder=1050）内切换：
 //   1) 网格页（GridRoot，CgCharaGridUi 全屏窗口）：一排 4 个角色缩略图卡、上下滑动，
 //      右上角「筛选与搜索」弹窗（CgGallery 弹窗逻辑的自包含复制）；
-//   2) 鉴赏页（ViewerRoot）：展示选中角色的 cb spine 立绘、播放待机动画（AVG_Idle，loop）。
+//   2) 鉴赏页（ViewerRoot）：展示选中角色的 cb spine 立绘、播放待机动画（AVG_Idle，loop），
+//      右缘衣架换装（BtnR1/R2/R3）+ 束身衣暴露度（BtnCloth）+ 底部缩放条（Zoom 组）。
 // 状态机：Open → 网格页（spine 必须已释放）；点卡 → 鉴赏页（ShowChar 流程）；
 // 鉴赏页返回 → 回网格页（ReleaseSpine 后再进别的角色不泄漏）；网格页返回 →
 // OnCloseRequested（Bootstrap 注入 = Close + 回首页）。
-// 明确不做：缩放、移动、换装、服装暴露度切换、游戏式「全部/已获得/未获得」标签页。
-// 视图内部的「适配到显示区」是装载逻辑而不是用户功能——否则 3202px 的原生立绘
-//（cb10009 setup AABB 高 3202px）会直接溢出屏幕。
+// 明确不做：游戏式「全部/已获得/未获得」标签页、闲置自动 PlayDefaultInteract。
+//
+// /* 2026-11-22 任务 B（单角色鉴赏增强，真值 = dump.cs UI_ChaInfo TypeDefIndex 805） */
+//   - 原样显示：立绘按装载原尺寸显示（localScale 基准 (1,1,1)），**没有 FitSpine 的
+//     自动缩放**——cb 立绘 ≈119% 屏高、底部截断是游戏本相（CgActors.cs 头注释）；
+//     装载后只平移：Renderer bounds 中心 → SpineCenter(0,-52)。
+//   - 换装：右缘竖排 3 衣架钮（= 游戏 BtnR1/R2/R3）切 cb<id>_<cloth>（cloth=0/1/2）。
+//     可用性 = CgActors.HasClothPrefab（缺变体灰+锁不可点）；换装重跑 ShowChar 等价流程
+//     （对齐游戏 CheckDiffCloth：重建触摸分区、回放当前 diff（新骨架缺档回 0）、
+//     保持 zoom、平移复位居中）；换角色 = 全部复位（cloth 保持、diff=0、zoom=1）。
+//   - 暴露度：束身衣钮（= 游戏 BtnCloth）循环 SetCharSkin default→Lv1→Lv2→Lv3→default
+//     （档位 0..3，按钮显数字、>0 提亮；Lv3 马赛克网格由 SetCharSkin 内部 B2 清理）。
+//   - 缩放：底部 ZoomOut − 滑条 − ZoomIn；SPINE_MIN/MAX_SIZE=0.5/2.5、步进
+//     SPINE_SCALE_OFFSET=0.1、默认 1.0；缩放写 transChar.localScale=(z,z,1)。
+//   - 拖动：TouchArea 按下→位移 >10 画布像素判定拖动（抑制本次点击触摸反应），
+//     实时平移 transChar 并按游戏 DRAG_MIN/MAX 真值钳制——口径为「相对居中基线的偏移
+//     包络」（±860/−870..+2070 游戏 UI 像素；localPosition 就是游戏 UI 像素值，画布像素
+//     位移 ÷UiK 换算。不用绝对值钳的原委见 ApplyDrag 注释：原样 scale=1 的居中基线
+//     （cb10001 y≈-1596）本就在 -870 之外，绝对钳会让首次拖动瞬移立绘）。
 //
 // 装载复用 CgActors（游戏 GSpineMgr.CreateSpineChar 的一比一等价物），原因：
 //   bundle 加载（剥 1 字节前缀 + CgStage.SharedBundles 进程缓存）、prefab 缺失兜底
@@ -66,13 +84,15 @@
  * inactive + GridRoot 自身 Image 挡射线 → 点卡绝不触发触摸分区；viewer 在前台时
  * Bootstrap HandleForegroundInput 分支④整体吞输入，触摸点击不会透传成剧本推进。
  * ================================================================================ */
-// UI 不依赖 skin.json（demo 从简；网格页的皮肤素材走 gallery/ui 游戏解包图形）。
+// UI 不依赖 skin.json（demo 从简；网格页与鉴赏页操作钮的皮肤素材都走 gallery/ui 游戏解包
+// 图形，LoadTex/LoadedSprite/LoadHeavyFont = CgCharaGridUi 同款；鉴赏页不建 LayoutGroup，
+// 右缘钮组/缩放条全部锚点直排）。
 // 版式：锚点比例定位；网格页的单层 GridLayoutGroup + ContentSizeFitter 在
 // CgCharaGridUi（工程禁嵌套 LayoutGroup —— 首帧只算外层的坑，见 CgHomeUi 头注释）。
 // Headless（boot.Headless）不建画布、全部 no-op（不参入批跑）。
 // edit-mode 冒烟：CgCharaViewerSmoke（网格卡数/4 列 / 分批缩略图 / 筛选弹窗 /
 // 选中装载 / AVG_Idle / 切换销毁 / 未知 id 安全 no-op / 双层返回键 / 关闭释放 /
-// CapturePng 出图）。
+// 触摸交互 / 换装 / 暴露度 / 缩放 / 拖动 / CapturePng 出图）。
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -84,28 +104,55 @@ using UnityEngine.UI;
 
 namespace TkfmPlayer
 {
-    // IPointerClickHandler：只有 TouchArea（ViewerRoot 最底层全透明 Image）的点击会沿
-    // 父链冒泡到这里（顶栏返回按钮自带 Button 先接管）；见 BuildTouchArea 注释。
-    public class CgCharaViewerUi : MonoBehaviour, IPointerClickHandler
+    // IPointerClickHandler / IPointerDownHandler / IDragHandler / IPointerUpHandler：只有
+    // TouchArea（ViewerRoot 最底层全透明 Image）起手的点击/拖动会沿父链路由到这里
+    //（右缘钮组/缩放条的 Button 与 Slider 在更近的层级先接管）；见 BuildTouchArea 注释。
+    public class CgCharaViewerUi : MonoBehaviour, IPointerClickHandler, IPointerDownHandler, IDragHandler, IPointerUpHandler
     {
         // ---- 常量（画布 720×1600 参考系，锚点比例定位；与 CgStage.ViewW/ViewH 口径一致）
         const float ViewW = 720f, ViewH = 1600f;
         const float TopBarH = 104f;                  // 鉴赏页顶栏高（标题 + 返回）
-        const float FitMargin = 0.9f;                // 适配后再留 10% 边距
         // 分帧加载窗口在重活之后的沉降帧数：保证 Show 之后 ≥2 次帧尾渲染才轮到 Hide
         // （引擎事实见 BeginLoad 字段注释；与 CgGallery.OpenSettleFrames 同口径）
         const int SettleFrames = 3;
         // spine 显示区（逻辑单位，UiRoot 画布中心为原点：x∈[-360,360] y∈[-800,800]）
         //   2026-11-22 重构：右侧 236px 列表删除 → 立绘居中（x=0）；
         //   顶栏占顶部 104 → 空区 y ∈ [-800, 696]，中心 -52。
+        //   2026-11-22 任务 B：原样显示（无 FitSpine 缩放），SpineCenter 只作平移落点。
         static readonly Vector3 SpineCenter = new Vector3(0f, -52f, 0f);
-        const float SpineAreaW = 660f, SpineAreaH = 1080f;
         // 配色（近黑紫底 + 淡蓝点缀，与首页背景色系一致）
         static readonly Color BarColor = new Color(0.10f, 0.08f, 0.13f, 0.92f);
         static readonly Color RowColor = new Color(1f, 1f, 1f, 0.08f);
         static readonly Color TextColor = new Color(0.92f, 0.92f, 0.95f, 1f);
         static readonly Color HintColor = new Color(0.62f, 0.62f, 0.70f, 1f);
+        // 右缘钮组配色：普通 / 当前衣架高亮 / 缺变体置灰
+        static readonly Color BtnIdleColor = new Color(1f, 1f, 1f, 0.72f);
+        static readonly Color BtnActiveColor = new Color(1f, 0.95f, 0.80f, 1f);
+        static readonly Color BtnLockColor = new Color(0.45f, 0.45f, 0.52f, 0.85f);
         const string BgCameraBackColor = "#1A1521";   // Open 时 bgCamera 的背景（近黑紫，与首页同系）
+
+        /* ---- 鉴赏页操作真值（dump.cs UI_ChaInfo TypeDefIndex 805；拖动边界为游戏 UI 像素，
+         * 与 transChar.localPosition 同一空间，见 CgActors.cs 坐标系注释） */
+        const float SpineMinSize = 0.5f;       // SPINE_MIN_SIZE
+        const float SpineMaxSize = 2.5f;       // SPINE_MAX_SIZE
+        const float SpineScaleOffset = 0.1f;   // SPINE_SCALE_OFFSET（ZoomIn/Out 步进）
+        const float DragMinX = -860f;          // DRAG_MIN_X
+        const float DragMaxX = 860f;           // DRAG_MAX_X
+        const float DragMinY = -870f;          // DRAG_MIN_Y
+        const float DragMaxY = 2070f;          // DRAG_MAX_Y
+        const float DragThresholdCanvas = 10f; // 位移阈值（画布像素）：>10 判定拖动并抑制点击
+
+        // ---- 右缘钮组 / 底部缩放条几何（游戏 1242×2688 真值 × 宽比 0.58 ≈ 720 画布，
+        //      任务允许 ±20px 微调；右缘竖排 / 底部横条结构不变）
+        const float SideMarginX = 18f;         // 右缘钮右边缘内缩
+        const float HangerW = 116f, HangerH = 70f;     // BtnR1/R2/R3 200×120
+        const float ClothW = 81f, ClothH = 81f;        // BtnCloth 140×140
+        const float HangerY0 = 270f, HangerGap = 110f; // 衣架 y=+270/+160/+50
+        const float ClothY = -70f;                     // 束身衣 y=-90→-70
+        const float ZoomY = -740f;                     // 缩放条 y（底部居中）
+        const float ZoomBtnX = 232f;                   // ZoomOut/In x=±400（±232）
+        const float ZoomBtnSize = 63f;                 // ZoomIn/Out 108×108
+        const float SliderW = 350f, SliderH = 36f;     // Slider 600×60
         // ---- 触摸手感常量（UI_Home 真值：dump.cs TypeDefIndex 1172）
         const float TouchSpecialWindowSec = 3f;       // SPINE_CLICK_TIME：连点窗口
         const int TouchSpecialCount = 5;              // SPINE_CLICK_COUNT：触发特殊反应的连点数
@@ -169,6 +216,55 @@ namespace TkfmPlayer
         /// <summary>Bootstrap 注入的「关闭并回首页」回调（viewer.Close + Home.Show）。
         /// null 时 PressBack 只 Close。</summary>
         public Action OnCloseRequested;
+
+        // ---- 换装 / 暴露度 / 缩放 / 拖动（2026-11-22 任务 B；冒烟与诊断只读钩子 + 测试驱动）
+        /// <summary>当前 cloth 变体（0..2；换角色保持、新角色缺该变体回 0）。</summary>
+        public int CurrentCloth => currentCloth;
+        /// <summary>暴露度档位（0=default、1..3=Lv1..Lv3；换角色复位 0）。</summary>
+        public int CurrentDiff => currentDiff;
+        /// <summary>手动缩放（UI_ChaInfo SPINE_MIN/MAX_SIZE 钳制；基准 1 = 原样）。</summary>
+        public float ZoomFactor => zoomFactor;
+        /// <summary>当前角色的可用衣架数（cb&lt;id&gt;_0/_1/_2 中实际存在的变体数）。</summary>
+        public int ClothCount { get { int n = 0; for (int i = 0; i < 3; i++) if (hangerAvail[i]) n++; return n; } }
+        /// <summary>当前骨架实际存在的暴露度档位数（cb10001 取证 4）。</summary>
+        public int AvailableDiffCount => SpineLoaded ? (actors != null ? actors.AvailableSkins(10).Count : 0) : 0;
+        /// <summary>底部缩放滑条（冒烟双向同步断言：拖滑条 → ZoomFactor）。</summary>
+        public UnityEngine.UI.Slider ZoomSlider => zoomSlider;
+        /// <summary>衣架可用性（false = 缺变体，UI 已置灰加锁不可点）。</summary>
+        public bool HangerAvailable(int cloth) => cloth >= 0 && cloth < 3 && hangerAvail[cloth];
+        /// <summary>任意角色的 cloth 变体探测（CgActors.HasClothPrefab 转发；viewer 未装载
+        /// 也可用，会惰性建 actors 并装载该角色 bundle 容器——冒烟只用于少量候选）。</summary>
+        public bool HasClothPrefab(int charId, int cloth)
+        {
+            if (IsHeadless) return false;
+            if (actors == null)
+            {
+                if (stage == null || stage.UiRoot == null) return false;
+                actors = new CgActors(stage, stage.UiRoot) { LogFn = s => Debug.Log("[TKFM] [chara] " + s) };
+            }
+            return actors.HasClothPrefab(charId, cloth);
+        }
+        /// <summary>角色表第 i 行的 id（冒烟探测用；越界 = -1）。</summary>
+        public int CharIdAt(int i) => i >= 0 && i < chars.Count ? chars[i].id : -1;
+
+        /// <summary>冒烟/外部驱动：直接设缩放（钳制 + 应用 + 滑条同步，与 ± 按钮同一路径）。</summary>
+        public void SetZoomForTest(float z) => SetZoom(z);
+
+        /// <summary>edit-mode 冒烟驱动：直接走内部拖动逻辑（OnDrag 同一条 ApplyDrag：
+        /// 画布像素位移 ÷UiK → localPosition 增量 + 游戏真值钳制），并把 dragSuppressClick
+        /// 置真 = 拖后一次点击被抑制（真实 OnDrag 同口径）。edit-mode 无 Input，无法走
+        /// ExecuteEvents，故由冒烟直调。</summary>
+        public void DragSpineForTest(float dxCanvas, float dyCanvas)
+        {
+            if (!SpineLoaded || spineTrans == null) return;
+            dragSuppressClick = true;
+            dragActive = true;
+            ApplyDrag(spineTrans.localPosition, new Vector2(dxCanvas, dyCanvas));
+        }
+
+        /// <summary>冒烟驱动：TouchArea 点击的落点处理（OnPointerClick 命中后的同一路径，
+        /// 含拖动抑制检查；edit-mode 无 Input 无法走 ExecuteEvents）。</summary>
+        public void TouchAreaClickForTest(float uiX, float uiY) => HandleTouchAreaClick(uiX, uiY);
 
         /// <summary>加载窗口用的 CgLoadingUi 引用。默认读 Bootstrap 的公有 Loading 属性
         /// （Start 里于本类之前已 Create，零 Bootstrap 改动）；setter 供 edit-mode 冒烟
@@ -322,6 +418,34 @@ namespace TkfmPlayer
         double touchClock;                      // 触摸时钟：Play 由 Update 喂、edit-mode 由 PumpTouchFrame 喂
         readonly Dictionary<int, List<int>> voicePoolCache = new Dictionary<int, List<int>>();
 
+        // ---- 换装 / 暴露度 / 缩放 / 拖动内部状态（2026-11-22 任务 B）
+        int currentCloth;                       // 当前 cloth 变体（0..2）
+        int currentDiff;                        // 暴露度档位（0..3）
+        float zoomFactor = 1f;                  // 手动缩放（基准 1=原样）
+        readonly bool[] hangerAvail = new bool[3];
+        readonly Button[] hangerButtons = new Button[3];
+        readonly Image[] hangerBgImgs = new Image[3];
+        readonly Image[] hangerLockImgs = new Image[3];
+        Button clothButton;
+        Image clothBtnImg;
+        Text clothLvText;
+        UnityEngine.UI.Slider zoomSlider;
+        bool zoomSliderSyncing;                 // ApplyZoom→SyncZoomSlider 的回环抑制
+        // 拖动：按下记录起点，位移 >DragThresholdCanvas 判定拖动并抑制本次点击触摸反应
+        bool dragPressActive;
+        Vector2 dragPressCanvas;                // 按下起点（画布坐标）
+        Vector3 dragSpineStart;                 // 按下时 transChar.localPosition（游戏 UI 像素）
+        bool dragActive;
+        bool dragSuppressClick;
+        Vector3 dragBaseline;                   // 居中基线（最近一次 PositionSpine 后的
+                                                // localPosition；钳制 = 相对它的偏移包络）
+        // gallery/ui 素材（LoadTex/LoadedSprite = CgCharaGridUi 同款，本页自包含一份）
+        string galleryRoot;
+        Font heavyFont;
+        readonly Dictionary<string, Texture2D> uiTexCache = new Dictionary<string, Texture2D>();
+        readonly Dictionary<string, Sprite> uiSpriteCache = new Dictionary<string, Sprite>();
+        readonly Dictionary<string, Vector4> uiBorders = new Dictionary<string, Vector4>();
+
         public static CgCharaViewerUi Create(CgPlayerBootstrap boot, CgData d, CgStage st, Font f)
         {
             var go = new GameObject("CgCharaViewerUi");
@@ -345,7 +469,8 @@ namespace TkfmPlayer
 
         // 数据源与 CgGallery.LoadData 同口径：webPublic 优先、dataRoot 兜底找 gallery.json。
         // 本页（鉴赏）只取 id/name；缩略图等完整字段由网格页 CgCharaGridUi 自行加载
-        //（212 张 256×512 分批解码，见其 P1 注释）。
+        //（212 张 256×512 分批解码，见其 P1 注释）。galleryRoot 留存给鉴赏页操作钮素材
+        //（gallery/ui/，见 LoadTex）。
         void LoadChars()
         {
             string rootDir = null;
@@ -359,6 +484,7 @@ namespace TkfmPlayer
                 Debug.LogWarning("[TKFM] [chara] 找不到 gallery.json（先跑 work/tools/build_gallery.py），角色表为空");
                 return;
             }
+            galleryRoot = rootDir;
             var jo = JObject.Parse(File.ReadAllText(Path.Combine(rootDir, "gallery.json")));
             foreach (var c in jo["chars"] as JArray ?? new JArray())
             {
@@ -370,6 +496,7 @@ namespace TkfmPlayer
                 if (it.id > 0) chars.Add(it);
             }
             Debug.Log($"[TKFM] [chara] 角色表 {chars.Count} 人 · root={rootDir}");
+            LoadUiBorders();
         }
 
         // ================================================================ 构建
@@ -395,8 +522,10 @@ namespace TkfmPlayer
             BuildGridWindow();
         }
 
-        // 鉴赏页根节点：TouchArea（最底层）+ 顶栏 + 角色名 + 提示。网格页打开时本根整体
-        // inactive（spine 已释放，TouchArea 自然收不到射线）。
+        // 鉴赏页根节点：TouchArea（最底层）+ 顶栏 + 角色名 + 提示 + 右缘钮组 + 底部缩放条。
+        // 网格页打开时本根整体 inactive（spine 已释放，TouchArea 自然收不到射线）。
+        // 右缘钮组/缩放条建在 TouchArea 之后（sibling 更高）→ 射线优先命中按钮，
+        // 按钮上的按下/拖动不会进 TouchArea 的触摸/拖动路径。
         void BuildViewerRoot()
         {
             viewerRootGo = new GameObject("ViewerRoot", typeof(RectTransform));
@@ -405,6 +534,8 @@ namespace TkfmPlayer
             BuildTouchArea();
             BuildTopBar();
             BuildSpineArea();
+            BuildSideControls();
+            BuildZoomBar();
         }
 
         // 触摸区：ViewerRoot 最底层的全透明 Image（先建 = sibling 0，顶栏后建压在上面，
@@ -423,18 +554,102 @@ namespace TkfmPlayer
             touchAreaImg.raycastTarget = true;
         }
 
-        // TouchArea 的点击转 TouchReactAt（overlay 画布无 worldCamera → pressEventCamera=null，
-        // localPoint 就是参考系 720×1600 的画布坐标，y 向上、原点居中）。严格只认射线命中
-        // TouchArea 本体的点击：TopBar 等无 Button 的 UI 不冒泡成角色触摸（"点 UI 不穿透"）。
+        // TouchArea 的点击转 HandleTouchAreaClick（overlay 画布无 worldCamera →
+        // pressEventCamera=null，localPoint 就是参考系 720×1600 的画布坐标，y 向上、原点居中）。
+        // 严格只认射线命中 TouchArea 本体的点击：TopBar 等无 Button 的 UI 不冒泡成角色触摸
+        //（"点 UI 不穿透"）。拖动过（dragSuppressClick）则吞掉这一次点击（见下）。
         void IPointerClickHandler.OnPointerClick(PointerEventData e)
         {
             if (canvasGo == null || touchAreaImg == null) return;
             var hit = e.pointerCurrentRaycast.gameObject;
             if (hit == null || hit.transform != touchAreaImg.transform) return;
-            var rt = canvasGo.transform as RectTransform;
-            if (rt == null) return;
-            if (RectTransformUtility.ScreenPointToLocalPointInRectangle(rt, e.position, e.pressEventCamera, out var lp))
-                TouchReactAt(lp.x, lp.y);
+            if (CanvasPointOf(e.position, e.pressEventCamera, out var lp))
+                HandleTouchAreaClick(lp.x, lp.y);
+        }
+
+        // 屏幕坐标 → 画布坐标（720×1600 参考系）。点击/按下/拖动共用。
+        bool CanvasPointOf(Vector2 screenPos, Camera pressEventCamera, out Vector2 lp)
+        {
+            lp = default;
+            var rt = canvasGo != null ? canvasGo.transform as RectTransform : null;
+            if (rt == null) return false;
+            return RectTransformUtility.ScreenPointToLocalPointInRectangle(rt, screenPos, pressEventCamera, out lp);
+        }
+
+        // TouchArea 点击的落点处理（OnPointerClick 命中后路径 + 冒烟 TouchAreaClickForTest
+        // 共用）：拖动过则抑制**一次**点击的触摸反应（游戏 DragMainPic 口径：拖动不是点击），
+        // 抑制标记在此消费、下一次点击恢复正常。
+        void HandleTouchAreaClick(float uiX, float uiY)
+        {
+            if (dragSuppressClick) { dragSuppressClick = false; return; }
+            TouchReactAt(uiX, uiY);
+        }
+
+        // ---- 手动拖动（2026-11-22 任务 B）：TouchArea 按下→移动→抬起与点击共存。
+        // 按下记录起点（画布坐标 + transChar 当时的 localPosition）；累计位移超过
+        // DragThresholdCanvas（10 画布像素）判定为拖动 → 抑制本次点击的触摸反应，
+        // 并以「按起点 + 画布像素位移 ÷UiK」实时平移 + 游戏真值钳制（见 ApplyDrag）。
+        // 既有触摸反应系统一行未改：TouchReactAt/PlayReact/连点照旧，只是拖过的点击
+        // 在 HandleTouchAreaClick 处被吞。
+        void IPointerDownHandler.OnPointerDown(PointerEventData e)
+        {
+            dragPressActive = false;
+            if (canvasGo == null || touchAreaImg == null || !SpineLoaded || spineTrans == null) return;
+            var hit = e.pointerCurrentRaycast.gameObject;
+            if (hit == null || hit.transform != touchAreaImg.transform) return;   // 按 UI 上不受理
+            if (!CanvasPointOf(e.position, e.pressEventCamera, out var lp)) return;
+            dragPressActive = true;
+            dragPressCanvas = lp;
+            dragSpineStart = spineTrans.localPosition;
+            dragActive = false;
+            dragSuppressClick = false;
+        }
+
+        void IDragHandler.OnDrag(PointerEventData e)
+        {
+            if (!dragPressActive || !SpineLoaded || spineTrans == null) return;
+            if (!CanvasPointOf(e.position, e.pressEventCamera, out var lp)) return;
+            var total = lp - dragPressCanvas;
+            if (!dragActive)
+            {
+                if (total.magnitude <= DragThresholdCanvas) return;
+                dragActive = true;
+                dragSuppressClick = true;     // 本次按下的点击将被抑制（只吞一次）
+            }
+            ApplyDrag(dragSpineStart, total);
+        }
+
+        void IPointerUpHandler.OnPointerUp(PointerEventData e) => dragPressActive = false;
+
+        // 拖动核心（OnDrag 与 DragSpineForTest 共用）。坐标系事实（CgActors.cs 头注释）：
+        // transChar.localPosition 直接就是游戏 UI 像素值（父节点 mActorParentTrans 带
+        // UiK=1600/2688≈0.595 桥接缩放），所以指针位移（画布像素）÷UiK = localPosition
+        // 增量（×2688/1600）。
+        // 钳制口径（2026-11-22 实测校准，与任务书「直接钳 localPosition」的偏差与原因）：
+        // DRAG_MIN/MAX 是 UI_ChaInfo 的真值边界，但游戏 ChaInfo 视图自带 SPINE_DEFAULT_SCALE
+        // 缩放，其居中 localPosition 落在边界内；本页原样显示（scale=1）的居中基线实测
+        // cb10001 y≈-1596（骨架原点在脚部），已在 -870 之外 —— 若按绝对值钳 localPosition，
+        // 首次向下拖动会把居中立绘瞬移 432 画布像素（跳变）。且 UI_ChaInfo 的 mDragPos 本就
+        // 是独立累加字段（0x364），偏移语义有据。故把真值边界用作「相对居中基线的拖动偏移」
+        // 包络：offset = localPos - dragBaseline ∈ [DRAG_MIN..DRAG_MAX]，落点 = 基线 + 偏移。
+        // 横向与向上拖动的落点与绝对值钳制一致（基线在界内或边界足够远）；仅向下方向以
+        // 基线为原点延伸 -870（冒烟 drag-clamp-y-min 按偏移断言，AGENTS.md 已记口径）。
+        void ApplyDrag(Vector3 startPos, Vector2 canvasDelta)
+        {
+            if (spineTrans == null) return;
+            float gx = startPos.x + canvasDelta.x / CgActors.UiK;
+            float gy = startPos.y + canvasDelta.y / CgActors.UiK;
+            float ox = Mathf.Clamp(gx - dragBaseline.x, DragMinX, DragMaxX);
+            float oy = Mathf.Clamp(gy - dragBaseline.y, DragMinY, DragMaxY);
+            spineTrans.localPosition = new Vector3(dragBaseline.x + ox, dragBaseline.y + oy, startPos.z);
+        }
+
+        // 换角色 / 换装 / 关页时的拖动瞬态复位（按下起点/抑制标记不跨装载保留）
+        void ResetDragState()
+        {
+            dragPressActive = false;
+            dragActive = false;
+            dragSuppressClick = false;
         }
 
         void BuildTopBar()
@@ -496,6 +711,129 @@ namespace TkfmPlayer
             Anchor((RectTransform)hintLabel.transform,
                    new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f),
                    new Vector2(ViewW, 80), SpineCenter);
+        }
+
+        // 右缘竖排钮组（游戏 UI_ChaInfo/GrpView 序列化真值 1242×2688：BtnR1/R2/R3 200×120
+        // 右缘 y=450/270/90，Icon=UIbtn_056 衣架 110×80 + 数字 Text + 锁 UIicon_027 86×102；
+        // BtnCloth 140×140 其下 y=-90，Icon=UIbtn_057 110×110。×0.58 换算到 720 画布并按
+        // 播放器版式微调：右缘内缩 18、衣架 y=270/160/50、束身衣 y=-70，±20px 允许）。
+        // 每个衣架 = 9-slice 底（dlg_btn_dark）+ 衣架图标 + 编号 + 锁标（缺变体时显示）。
+        void BuildSideControls()
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                var go = SlicedButton($"BtnHanger{i + 1}", viewerRootGo.transform,
+                                      new Vector2(HangerW, HangerH));
+                var rt = (RectTransform)go.transform;
+                Anchor(rt, new Vector2(1, 0.5f), new Vector2(1, 0.5f), new Vector2(1, 0.5f),
+                       new Vector2(HangerW, HangerH),
+                       new Vector2(-(SideMarginX + HangerW / 2f), HangerY0 - i * HangerGap));
+                int cloth = i;
+                var btn = go.GetComponent<Button>();
+                btn.onClick.AddListener(() => PressHanger(cloth));
+                hangerButtons[i] = btn;
+                hangerBgImgs[i] = go.GetComponent<Image>();
+                var icon = UiIcon("Icon", go.transform, "gallery/ui/hanger.png");
+                Stretch((RectTransform)icon.transform);
+                icon.preserveAspect = true;
+                var num = NewText("Num", go.transform, LoadHeavyFont(), 24, TextColor, TextAnchor.UpperRight);
+                num.text = (i + 1).ToString();
+                Anchor((RectTransform)num.transform,
+                       new Vector2(1, 1), new Vector2(1, 1), new Vector2(1, 1),
+                       new Vector2(34, 30), new Vector2(-8, -4));
+                var lockImg = UiIcon("Lock", go.transform, "gallery/ui/lock_icon.png",
+                                     new Vector2(40f, 48f));
+                hangerLockImgs[i] = lockImg;
+                lockImg.gameObject.SetActive(false);   // 显隐由 SyncViewerControls 管理
+            }
+            // 束身衣（暴露度档位循环，游戏 BtnCloth）
+            var cgo = SlicedButton("BtnCloth", viewerRootGo.transform, new Vector2(ClothW, ClothH));
+            var crt = (RectTransform)cgo.transform;
+            Anchor(crt, new Vector2(1, 0.5f), new Vector2(1, 0.5f), new Vector2(1, 0.5f),
+                   new Vector2(ClothW, ClothH),
+                   new Vector2(-(SideMarginX + ClothW / 2f), ClothY));
+            clothButton = cgo.GetComponent<Button>();
+            clothBtnImg = cgo.GetComponent<Image>();
+            clothButton.onClick.AddListener(PressClothBtn);
+            var cicon = UiIcon("Icon", cgo.transform, "gallery/ui/cloth_icon.png");
+            Stretch((RectTransform)cicon.transform);
+            cicon.preserveAspect = true;
+            clothLvText = NewText("Lv", cgo.transform, LoadHeavyFont(), 30, TextColor, TextAnchor.MiddleCenter);
+            clothLvText.text = "0";
+            Anchor((RectTransform)clothLvText.transform,
+                   new Vector2(0.5f, 0f), new Vector2(0.5f, 0f), new Vector2(0.5f, 0.5f),
+                   new Vector2(44, 36), new Vector2(0, 3));
+        }
+
+        // 底部缩放条（游戏 Zoom 组：Slider 600×60 轨道/Fill=UIbak_001、Handle=UIbak_026 +
+        // ZoomOut x=-400 / ZoomIn x=+400 108×108，Icon=UIbtn_026a/026 76×74。×0.58 换算：
+        // 滑条 350×36、± 钮 63 @ ±232、y≈-740 底部居中；UIbak_001 不在 gallery/ui，
+        // 轨道/Fill 用半透明色块替代）。
+        void BuildZoomBar()
+        {
+            var sgo = new GameObject("ZoomSlider", typeof(RectTransform), typeof(UnityEngine.UI.Slider));
+            sgo.transform.SetParent(viewerRootGo.transform, false);
+            var srt = (RectTransform)sgo.transform;
+            AnchorBottomCenter(srt, new Vector2(SliderW, SliderH), new Vector2(0f, ZoomY));
+            zoomSlider = sgo.GetComponent<UnityEngine.UI.Slider>();
+            zoomSlider.minValue = SpineMinSize;
+            zoomSlider.maxValue = SpineMaxSize;
+            zoomSlider.value = 1f;                 // 默认 1 = 原样（listener 尚未挂，无回环）
+            var bg = new GameObject("Background", typeof(RectTransform), typeof(Image));
+            bg.transform.SetParent(sgo.transform, false);
+            Stretch((RectTransform)bg.transform);
+            var bgImg = bg.GetComponent<Image>();
+            bgImg.color = new Color(0f, 0f, 0f, 0.45f);
+            bgImg.raycastTarget = false;
+            var fa = new GameObject("Fill Area", typeof(RectTransform));
+            fa.transform.SetParent(sgo.transform, false);
+            var fart = (RectTransform)fa.transform;
+            fart.anchorMin = Vector2.zero; fart.anchorMax = Vector2.one;
+            fart.offsetMin = new Vector2(8, 5); fart.offsetMax = new Vector2(-8, -5);
+            var fill = new GameObject("Fill", typeof(RectTransform), typeof(Image));
+            fill.transform.SetParent(fa.transform, false);
+            Stretch((RectTransform)fill.transform);
+            var fillImg = fill.GetComponent<Image>();
+            fillImg.color = new Color(0.55f, 0.72f, 0.92f, 0.85f);
+            fillImg.raycastTarget = false;
+            var hsa = new GameObject("Handle Slide Area", typeof(RectTransform));
+            hsa.transform.SetParent(sgo.transform, false);
+            var hrt = (RectTransform)hsa.transform;
+            hrt.anchorMin = Vector2.zero; hrt.anchorMax = Vector2.one;
+            hrt.offsetMin = new Vector2(14, 0); hrt.offsetMax = new Vector2(-14, 0);
+            var handle = new GameObject("Handle", typeof(RectTransform), typeof(Image));
+            handle.transform.SetParent(hsa.transform, false);
+            var hdrt = (RectTransform)handle.transform;
+            hdrt.sizeDelta = new Vector2(40, 40);
+            hdrt.anchorMin = new Vector2(0f, 0f); hdrt.anchorMax = new Vector2(0f, 1f);
+            var hImg = handle.GetComponent<Image>();
+            var hTex = LoadTex("gallery/ui/slider_handle.png");
+            if (hTex != null)
+                hImg.sprite = Sprite.Create(hTex, new Rect(0, 0, hTex.width, hTex.height),
+                                            new Vector2(0.5f, 0.5f));
+            hImg.raycastTarget = true;
+            zoomSlider.targetGraphic = hImg;
+            zoomSlider.handleRect = hdrt;
+            zoomSlider.fillRect = (RectTransform)fill.transform;
+            zoomSlider.direction = UnityEngine.UI.Slider.Direction.LeftToRight;
+            zoomSlider.onValueChanged.AddListener(OnZoomSliderChanged);
+
+            foreach (var (name, dir, rel) in new[]
+                     { ("BtnZoomOut", -1f, "gallery/ui/zoom_out.png"),
+                       ("BtnZoomIn", 1f, "gallery/ui/zoom_in.png") })
+            {
+                var go = SlicedButton(name, viewerRootGo.transform, new Vector2(ZoomBtnSize, ZoomBtnSize));
+                AnchorBottomCenter((RectTransform)go.transform,
+                                   new Vector2(ZoomBtnSize, ZoomBtnSize),
+                                   new Vector2(dir * ZoomBtnX, ZoomY));
+                var zbtn = go.GetComponent<Button>();
+                if (dir < 0) zbtn.onClick.AddListener(PressZoomMinus);
+                else zbtn.onClick.AddListener(PressZoomPlus);   // 方法组→UnityAction 隐式转换（三元不行）
+                var icon = UiIcon("Icon", go.transform, rel);
+                Stretch((RectTransform)icon.transform);
+                icon.preserveAspect = true;
+                icon.raycastTarget = false;
+            }
         }
 
         // ================================================================ 显隐与双状态机
@@ -630,7 +968,7 @@ namespace TkfmPlayer
             BeginLoad(ScopeLoading(), ShowCharWork(id, index));
         }
 
-        // 装载步骤迭代器：首段是同步阻塞的重活（Load + FitSpine + 状态一次置好），
+        // 装载步骤迭代器：首段是同步阻塞的重活（Load + 定位 + 状态一次置好），
         // 之后的沉降帧 yield return null = 运行时分帧点 / 同步直通时被忽略。
         IEnumerator ShowCharWork(int id, int index)
         {
@@ -645,7 +983,13 @@ namespace TkfmPlayer
                 }
                 actors = new CgActors(stage, stage.UiRoot) { LogFn = s => Debug.Log("[TKFM] [chara] " + s) };
             }
-            actors.Load(new[] { new[] { id, 0 } });   // 重活 ①：内部先 ReleaseAll，再反序列化 cb prefab / 2048² 贴图（同步阻塞帧）
+            // 换角色 = 全部复位（任务 B 口径）：zoom=1、diff=0、平移居中；cloth 保持当前，
+            // 但新角色缺该变体时回 0（否则 ResolveAssetName 落 cb00000 兜底立绘，更糟）。
+            ResetDragState();
+            if (!actors.HasClothPrefab(id, currentCloth)) currentCloth = 0;
+            zoomFactor = 1f;
+            currentDiff = 0;
+            actors.Load(new[] { new[] { id, currentCloth } });   // 重活 ①：内部先 ReleaseAll，再反序列化 cb prefab / 2048² 贴图（同步阻塞帧）
             actor = actors.list.Count > 0 ? actors.list[0] : null;
             if (actor == null || actor.Root == null)
             {
@@ -659,22 +1003,24 @@ namespace TkfmPlayer
 
             // 重活 ① 之后立刻插帧边界：这个阻塞帧的墙钟耗时体现在「下一帧」的
             // unscaledDeltaTime 上 → 那一帧 CgLoadingUi.Update() 的 TickScope 一次跨过 0.3s
-            // → Show() → 帧尾上屏。后续 FitSpine/沉降帧于是跑在「loading 已可见」的帧里，
+            // → Show() → 帧尾上屏。后续定位/沉降帧于是跑在「loading 已可见」的帧里，
             // 而不是同帧 Show+Hide（这才是旧单帧块 loading 根本不显示的根因）。
             LastLoadFrameYields++;
             yield return null;
 
-            actor.Root.SetActive(true);   // 重活 ②（较轻）：适配 / mesh 生成
+            actor.Root.SetActive(true);   // 重活 ②（较轻）：定位 / mesh 生成
             spineTrans = actor.transChar;
             PumpOneFrame(actor);          // 编辑态没有 PlayerLoop：手动泵一帧生成 mesh（见头注释）
-            FitSpine(actor);
+            ApplyZoom();                  // zoom=1 → localScale=(1,1,1)（原样显示口径）
+            PositionSpine(actor);         // 只平移：Renderer bounds 中心 → SpineCenter
             SelectedId = id;
             SelectedIndex = index;
             SpineLoaded = true;
             SpineAnimationName = actor.SAnim != null && actor.SAnim.state != null
                 ? (actor.SAnim.state.GetCurrent(0)?.Animation?.Name ?? "") : "";
             ResetTouchState();            // 换角色：连点窗口/反应状态/分区全部重来
-            RebuildTouchZones();          // 收集 prefab 真值 Touch_NN 多边形（fit 后坐标随 transChar）
+            RebuildTouchZones();          // 收集 prefab 真值 Touch_NN 多边形（定位后坐标随 transChar）
+            SyncViewerControls();         // 衣架可用性/高亮、束身衣档位、缩放滑条
             SyncSelectionUi();
 
             // 沉降帧：保证 Show 之后 ≥2 次帧尾渲染才轮到 finally 的 EndScope→Hide。
@@ -696,28 +1042,30 @@ namespace TkfmPlayer
             a.SAnim.LateUpdate();
         }
 
-        // 适配：目标区 SpineAreaW×SpineAreaH（世界单位=逻辑像素），按 Renderer bounds 反推
-        // localScale 并把 bounds 中心平移到 SpineCenter。bounds 拿不到（异常/空 mesh）时
-        // 保持装载原样并告警，不抛——demo 宁可显示原始尺寸也不崩。
-        void FitSpine(CgActor a)
+        // 原样显示定位（2026-11-22 任务 B，替代 FitSpine）：**不做任何缩放**——立绘按装载
+        // 原尺寸显示（localScale 保持装载真值 (1,1,1)；cb 立绘 ≈119% 屏高、底部截断是游戏
+        // 本相，见 CgActors.cs 头注释），只把 Renderer bounds 中心平移到 SpineCenter，
+        // 把屏外装载点 (2000,0) 拉回屏内。bounds 拿不到（异常/空 mesh）时保持装载原样并
+        // 告警，不抛——宁可显示原始位置也不崩。
+        // 单位换算：bounds 是世界单位（UiRoot 下 1 世界单位 = 1 画布像素），而
+        // transChar.localPosition 是游戏 UI 像素（父节点 mActorParentTrans 带 UiK=1600/2688
+        // 桥接缩放）。这里沿用旧 FitSpine 的「世界空间直加 delta」手法（父链
+        // UiRoot→mActorParentTrans 无旋转，见 CgActors ctor），对任意父缩放都正确，
+        // 免去显式 ÷UiK 换算。
+        void PositionSpine(CgActor a)
         {
             if (a?.transChar == null) return;
             var b = UnionBounds(a.Root);
             if (!b.HasValue)
             {
-                Debug.LogWarning($"[TKFM] [chara] {a.assetName} bounds 不可用，跳过适配（原始 setup 尺寸）");
+                Debug.LogWarning($"[TKFM] [chara] {a.assetName} bounds 不可用，保持装载原样（屏外 (2000,0)）");
                 return;
             }
             var bb = b.Value;
-            float s = Mathf.Min(SpineAreaW / Mathf.Max(1f, bb.size.x),
-                                SpineAreaH / Mathf.Max(1f, bb.size.y)) * FitMargin;
-            a.transChar.localScale = new Vector3(s, s, 1f);
-            // 缩放绕 transChar 原点进行，bounds 中心随之移动 —— 缩放后重取一次再平移。
-            // 世界空间直加 delta（父链 UiRoot→mActorParentTrans 无旋转，见 CgActors ctor）。
-            var b2 = UnionBounds(a.Root) ?? bb;
-            var delta = new Vector3(SpineCenter.x - b2.center.x, SpineCenter.y - b2.center.y, 0f);
+            var delta = new Vector3(SpineCenter.x - bb.center.x, SpineCenter.y - bb.center.y, 0f);
             a.transChar.position += delta;
-            Debug.Log($"[TKFM] [chara] fit {a.assetName} bounds={bb.size.x:F0}×{bb.size.y:F0} scale={s:F3} center=({b2.center.x:F0},{b2.center.y:F0})->({SpineCenter.x:F0},{SpineCenter.y:F0})");
+            dragBaseline = a.transChar.localPosition;   // 拖动钳制的居中基线（见 ApplyDrag 注释）
+            Debug.Log($"[TKFM] [chara] place {a.assetName} bounds={bb.size.x:F0}×{bb.size.y:F0} center=({bb.center.x:F0},{bb.center.y:F0})->({SpineCenter.x:F0},{SpineCenter.y:F0}) scale={a.transChar.localScale.x:F2} baseline=({dragBaseline.x:F0},{dragBaseline.y:F0})");
         }
 
         static Bounds? UnionBounds(GameObject root)
@@ -749,6 +1097,8 @@ namespace TkfmPlayer
                 SelectedIndex = -1;
             }
             ResetTouchState();
+            ResetDragState();
+            SyncViewerControls();      // 未装载：衣架全部置灰加锁、束身衣/滑条回到空态
             SyncSelectionUi();
         }
 
@@ -773,6 +1123,152 @@ namespace TkfmPlayer
             if (nameLabel != null)
                 nameLabel.text = SelectedIndex >= 0 && SelectedIndex < chars.Count ? chars[SelectedIndex].name : "";
             if (hintLabel != null) hintLabel.gameObject.SetActive(SelectedIndex < 0);
+        }
+
+        // ================================================================ 换装 / 暴露度 / 缩放
+        // 真值 = dump.cs UI_ChaInfo（TypeDefIndex 805）：BtnR1/R2/R3 三衣架（MAX_CLOTH=3）、
+        // BtnCloth 束身衣循环皮肤、SPINE_MIN/MAX_SIZE 与 SPINE_SCALE_OFFSET、DRAG_MIN/MAX。
+        // 换装语义对齐游戏 CheckDiffCloth：重跑 ShowChar 等价流程（重建触摸分区、回放当前
+        // diff、保持 zoom、平移复位居中）。
+
+        /// <summary>衣架按钮入口（BtnHanger1/2/3 → cloth=0/1/2）。缺变体 / 未装载 / 同款 =
+        /// no-op（按钮已 interactable=false，这里再守一层供冒烟直调）。</summary>
+        public void PressHanger(int cloth)
+        {
+            if (IsHeadless || !SpineLoaded || cloth < 0 || cloth > 2) return;
+            if (cloth == currentCloth) return;
+            if (!hangerAvail[cloth] || !actors.HasClothPrefab(SelectedId, cloth)) return;   // 缺变体不可点
+            BeginLoad(ScopeLoading(), ChangeClothWork(cloth));
+        }
+
+        // 换 cloth 重跑 ShowChar 等价流程（对齐游戏 CheckDiffCloth）：重装同一角色新变体
+        //（CgActors.Load 内部 ReleaseAll 销毁旧实例；3 个 cloth 预制体同 bundle，走
+        // SharedBundles 进程缓存零额外 IO，只多一次 prefab 实例化）→ 居中定位 → 重建触摸
+        // 分区 → 回放当前 diff（新骨架缺该档则回 0）→ 保持 zoom、平移复位为居中。
+        IEnumerator ChangeClothWork(int cloth)
+        {
+            int id = SelectedId;           // SelectedIndex 不变（同角色换装）
+            ResetDragState();
+            actors.Load(new[] { new[] { id, cloth } });   // 重活：反序列化新变体 prefab / 贴图
+            actor = actors.list.Count > 0 ? actors.list[0] : null;
+            if (actor == null || actor.Root == null)
+            {
+                // 理论上到不了（按钮已按可用性置灰 + PressHanger 双守）；保守回网格
+                Debug.LogWarning($"[TKFM] [chara] 换装失败：{id} cloth={cloth}");
+                SpineLoaded = false;
+                SpineAnimationName = "";
+                spineTrans = null;
+                BackToGrid();
+                yield break;
+            }
+            LastLoadFrameYields++;
+            yield return null;
+
+            actor.Root.SetActive(true);
+            spineTrans = actor.transChar;
+            PumpOneFrame(actor);
+            currentCloth = cloth;
+            SpineLoaded = true;
+            SpineAnimationName = actor.SAnim != null && actor.SAnim.state != null
+                ? (actor.SAnim.state.GetCurrent(0)?.Animation?.Name ?? "") : "";
+            ResetTouchState();                    // 新骨架：连点窗口/反应状态/分区全部重来
+            RebuildTouchZones();
+            // 回放当前 diff（CheckDiffCloth 口径）：新骨架缺该档 → 回 0；0=default 装载即默认
+            if (!actors.AvailableSkins(10).Contains(currentDiff)) currentDiff = 0;
+            if (currentDiff > 0) actors.SetCharSkin(10, currentDiff);   // 内部已重跑 censor 清理 B2
+            ApplyZoom();                          // 保持当前 zoom（localScale=(z,z,1)）
+            PositionSpine(actor);                 // 平移复位居中（按当前缩放后的 bounds）
+            SyncViewerControls();
+            for (int i = 0; i < SettleFrames; i++)
+            {
+                LastLoadFrameYields++;
+                yield return null;
+            }
+        }
+
+        /// <summary>束身衣按钮入口（BtnCloth）：暴露度档位循环 default→Lv1→Lv2→Lv3→default。
+        /// 循环只在当前骨架**实际存在**的档位里推进（AvailableSkins 升序，缺失档自动跳过）。</summary>
+        public void PressClothBtn()
+        {
+            if (IsHeadless || !SpineLoaded || actors == null) return;
+            var avail = actors.AvailableSkins(10);
+            if (avail.Count == 0) return;
+            int at = avail.IndexOf(currentDiff);
+            SetDiff(avail[(at + 1) % avail.Count]);   // at<0（当前档缺失）→ 从首档开始
+        }
+
+        void SetDiff(int diff)
+        {
+            currentDiff = Mathf.Clamp(diff, 0, 3);
+            if (SpineLoaded && actors != null)
+                actors.SetCharSkin(10, currentDiff);  // 0→default（内部已重跑 censor 清理 B2）
+            UpdateClothBtnUi();
+        }
+
+        // 右缘钮组状态同步：衣架可用性（缺变体=灰+锁+不可点）、当前衣架高亮、束身衣档位、
+        // 缩放滑条。装载/换装/换角色/关页后调用。
+        void SyncViewerControls()
+        {
+            bool loaded = SpineLoaded && actor != null && SelectedId > 0 && actors != null;
+            for (int i = 0; i < 3; i++)
+            {
+                hangerAvail[i] = loaded && actors.HasClothPrefab(SelectedId, i);
+                if (hangerButtons[i] != null) hangerButtons[i].interactable = hangerAvail[i];
+                if (hangerBgImgs[i] != null)
+                {
+                    hangerBgImgs[i].color = !hangerAvail[i] ? BtnLockColor
+                        : currentCloth == i ? BtnActiveColor : BtnIdleColor;
+                }
+                if (hangerLockImgs[i] != null) hangerLockImgs[i].gameObject.SetActive(!hangerAvail[i]);
+            }
+            UpdateClothBtnUi();
+            SyncZoomSlider();
+        }
+
+        // 束身衣按钮：档位数字（0/1/2/3）+ 档位>0 提亮
+        void UpdateClothBtnUi()
+        {
+            bool loaded = SpineLoaded && actor != null;
+            if (clothLvText != null) clothLvText.text = loaded ? currentDiff.ToString() : "";
+            if (clothBtnImg != null) clothBtnImg.color = loaded && currentDiff > 0 ? Color.white : BtnIdleColor;
+        }
+
+        // ---- 手动缩放（UI_ChaInfo Zoom 组：ZoomPlus/ZoomMinus ± SPINE_SCALE_OFFSET 并钳制、
+        // DragZoomSlider setValue 后更新缩放；播放器等价 = localScale=(z,z,1)，基准 1=原样）
+        void SetZoom(float z)
+        {
+            zoomFactor = Mathf.Clamp(z, SpineMinSize, SpineMaxSize);
+            ApplyZoom();
+        }
+
+        void PressZoomPlus() => SetZoom(zoomFactor + SpineScaleOffset);
+        void PressZoomMinus() => SetZoom(zoomFactor - SpineScaleOffset);
+
+        // 缩放落点：只写 localScale 不平移（与游戏一致，缩放绕 transChar 原点进行），
+        // 滑条随之同步（双向：滑条 onValueChanged → zoomFactor → ApplyZoom → 同值回写无环）。
+        void ApplyZoom()
+        {
+            zoomFactor = Mathf.Clamp(zoomFactor, SpineMinSize, SpineMaxSize);
+            if (spineTrans != null)
+                spineTrans.localScale = new Vector3(zoomFactor, zoomFactor, 1f);
+            SyncZoomSlider();
+        }
+
+        void SyncZoomSlider()
+        {
+            if (zoomSlider == null || zoomSliderSyncing) return;
+            zoomSliderSyncing = true;
+            zoomSlider.value = zoomFactor;
+            zoomSliderSyncing = false;
+        }
+
+        // 滑条回调（用户拖动 / 冒烟 Slider.value 赋值同路）：setValue 后更新缩放
+        void OnZoomSliderChanged(float v)
+        {
+            if (zoomSliderSyncing) return;
+            zoomFactor = Mathf.Clamp(v, SpineMinSize, SpineMaxSize);
+            if (spineTrans != null)
+                spineTrans.localScale = new Vector3(zoomFactor, zoomFactor, 1f);
         }
 
         // ================================================================ 触摸交互
@@ -1134,6 +1630,105 @@ namespace TkfmPlayer
         }
 
         // ================================================================ 工具
+        // ---- gallery/ui 素材（鉴赏页操作钮用；LoadTex/LoadedSprite/LoadHeavyFont =
+        // CgCharaGridUi 同款自包含复制，galleryRoot 相对路径，编辑态/运行时同路）
+        // 9-slice 边距：gallery/ui/ui.json 的 borders（Unity 语义 (l,b,r,t)），dlg_btn_dark
+        // 兜底 (30,30,30,30)。本页只用这一个 9-slice 键（CgCharaGridUi.LoadDlgBorders 同读法）。
+        void LoadUiBorders()
+        {
+            uiBorders["dlg_btn_dark"] = new Vector4(30, 30, 30, 30);
+            if (galleryRoot == null) return;
+            var p = Path.Combine(galleryRoot, "gallery/ui/ui.json");
+            if (!File.Exists(p)) return;
+            try
+            {
+                var jo = JObject.Parse(File.ReadAllText(p));
+                if (jo["borders"]?["dlg_btn_dark"] is JArray a && a.Count == 4)
+                    uiBorders["dlg_btn_dark"] = new Vector4((float)a[0], (float)a[1], (float)a[2], (float)a[3]);
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[TKFM] [chara] ui.json 解析失败，按钮 9-slice 用默认边距: " + e.Message);
+            }
+        }
+
+        Texture2D LoadTex(string rel)
+        {
+            if (string.IsNullOrEmpty(rel) || galleryRoot == null) return null;
+            if (uiTexCache.TryGetValue(rel, out var cached)) return cached;
+            string p = Path.Combine(galleryRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(p)) { uiTexCache[rel] = null; return null; }
+            var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+            if (!tex.LoadImage(File.ReadAllBytes(p)))
+            {
+                DestroyNow(tex);
+                uiTexCache[rel] = null;
+                return null;
+            }
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+            uiTexCache[rel] = tex;
+            return tex;
+        }
+
+        // gallery/ui/<key>.png → 带边距 Sprite（9-slice；ui.json 的 borders）
+        Sprite LoadedSprite(string key)
+        {
+            if (uiSpriteCache.TryGetValue(key, out var s) && s != null) return s;
+            var tex = LoadTex("gallery/ui/" + key + ".png");
+            if (tex == null) return null;
+            uiBorders.TryGetValue(key, out var border);
+            var sp = Sprite.Create(tex, new Rect(0, 0, tex.width, tex.height),
+                new Vector2(0.5f, 0.5f), 100f, 0, SpriteMeshType.FullRect, border);
+            uiSpriteCache[key] = sp;
+            return sp;
+        }
+
+        // 9-slice 底 + Button 的按钮（数字/图标由调用方加子节点）
+        GameObject SlicedButton(string name, Transform parent, Vector2 size)
+        {
+            var go = new GameObject(name, typeof(RectTransform), typeof(Image), typeof(Button));
+            go.transform.SetParent(parent, false);
+            var rt = (RectTransform)go.transform;
+            rt.sizeDelta = size;
+            var img = go.GetComponent<Image>();
+            var sp = LoadedSprite("dlg_btn_dark");
+            if (sp != null) { img.sprite = sp; img.type = Image.Type.Sliced; }
+            img.color = BtnIdleColor;
+            img.raycastTarget = true;
+            var btn = go.GetComponent<Button>();
+            btn.targetGraphic = img;
+            return go;
+        }
+
+        // 图标子节点（整图 Sprite；尺寸由调用方给，缺省铺满父钮）
+        Image UiIcon(string name, Transform parent, string rel, Vector2? size = null)
+        {
+            var go = new GameObject(name, typeof(RectTransform), typeof(Image));
+            go.transform.SetParent(parent, false);
+            var img = go.GetComponent<Image>();
+            var tex = LoadTex(rel);
+            if (tex != null)
+                img.sprite = Sprite.Create(tex, new Rect(0, 0, tex.width, tex.height),
+                                           new Vector2(0.5f, 0.5f));
+            img.raycastTarget = false;
+            if (size.HasValue) ((RectTransform)go.transform).sizeDelta = size.Value;
+            return img;
+        }
+
+        // 画布坐标（中心原点）→ 挂在父节点底中锚点（ViewerRoot 全屏：底中 = (0,-800)）
+        static void AnchorBottomCenter(RectTransform rt, Vector2 size, Vector2 canvasPos)
+        {
+            Anchor(rt, new Vector2(0.5f, 0f), new Vector2(0.5f, 0f), new Vector2(0.5f, 0.5f),
+                   size, new Vector2(canvasPos.x, canvasPos.y + ViewH / 2f));
+        }
+
+        Font LoadHeavyFont()
+        {
+            if (heavyFont == null) heavyFont = Resources.Load<Font>("Fonts/SourceHanSerifCN-Heavy");
+            return heavyFont != null ? heavyFont : font;
+        }
+
         GameObject Panel(string name, Transform parent, Color color)
         {
             var go = new GameObject(name, typeof(RectTransform), typeof(Image));
@@ -1185,6 +1780,10 @@ namespace TkfmPlayer
             if (grid != null) DestroyNow(grid.gameObject);   // 组件 GO 上有缩略图/弹窗纹理缓存
             grid = null;
             if (canvasGo != null) DestroyNow(canvasGo);
+            foreach (var s in uiSpriteCache.Values) if (s != null) DestroyNow(s);   // 先 Sprite 后 Texture
+            uiSpriteCache.Clear();
+            foreach (var t in uiTexCache.Values) if (t != null) DestroyNow(t);
+            uiTexCache.Clear();
         }
     }
 }

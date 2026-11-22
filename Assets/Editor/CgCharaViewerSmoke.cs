@@ -13,6 +13,16 @@
 // 切换 + 播完回 AVG_Idle（AVG_Hit 兜底 / Act_11..12 分区优先）、语音缺失静默跳过（10023 空池）、
 // 连点 5 次特殊反应（Act_12）、TouchArea 底层、关页触摸复位；动画推进 PumpTouchFrame 手泵。
 // （命中点随重构后的立绘居中调整：SpineCenter (-118,-52) → (0,-52)。）
+// 【2026-11-22 任务 B 鉴赏页增强】旧 fit 口径作废改原样显示口径：
+//   select0-fitted-scale → select0-scale-asloaded（zoom=1 时 localScale=(1,1,1)）；
+//   select0-repositioned → select0-bounds-centered（Renderer bounds 中心 ≈ SpineCenter(0,-52)
+//   的世界口径）；switch-fitted → switch-scale-reset（换角色 zoom 复位 1）。
+//   新增 §14 换装（cb10001 三变体 / 真实 BtnHanger2 按钮 / zoom 保持 / 居中复位 / 触摸分区
+//   重建 / diff 回放 / 单变体探测 + PressHanger 守卫）、§15 暴露度（AvailableDiffCount=4、
+//   循环 0→1→2→3→0 皮肤名 default/Lv1/Lv2/Lv3、真实 BtnCloth 按钮）、§16 缩放（钳 0.5/2.5、
+//   ± 步进 0.1、滑条双向同步）、§17 拖动（游戏 DRAG 边界钳制 ±860/−870..+2070、拖动抑制
+//   一次点击触摸反应）。注：gallery 212 人全是多变体（bundle_index 对账 0/212 单变体在册）
+//   → 衣架置灰路径以探测断言（cb10943 无 _1/_2）+ PressHanger 守卫 no-op 覆盖。
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -94,7 +104,8 @@ public static class CgCharaViewerSmoke
                   $"tex={viewer.Grid.ThumbTexCount} cards={viewer.Grid.CardsWithTexture}");
 
             // ---- 3) 点卡进鉴赏（SelectIndex(0) = 10001 魔王巴尔）：装载 cb10001_0、AVG_Idle、
-            //         适配完成；网格隐藏、鉴赏页在前台
+            //         原样显示（zoom=1 时 localScale=(1,1,1)、bounds 中心≈SpineCenter）；
+            //         网格隐藏、鉴赏页在前台
             viewer.SelectIndex(0);
             Check("select0-loaded", viewer.SpineLoaded && viewer.SpineRoot != null
                   && viewer.SelectedId > 0,
@@ -103,14 +114,24 @@ public static class CgCharaViewerSmoke
                   $"{viewer.GridVisible}/{viewer.InViewerState}");
             Check("select0-anim-avg-idle", viewer.SpineAnimationName == "AVG_Idle",
                   viewer.SpineAnimationName + "（真值 CHAR_IDLE_NAME；Idle 会摘表情附件）");
+            /* 【2026-11-22 任务 B 原样显示口径】旧 select0-fitted-scale（fit 后 0<x<=2）作废：
+             * 立绘按装载原尺寸显示，无 FitSpine 缩放 → zoom=1 时 localScale 恒 (1,1,1)。 */
             var sc = viewer.SpineLocalScale;
-            Check("select0-fitted-scale", sc.x > 0f && sc.x <= 2f && Mathf.Abs(sc.x - sc.y) < 1e-4f
-                  && Mathf.Abs(sc.z - 1f) < 1e-4f,
-                  $"{sc.x:F3}/{sc.y:F3}/{sc.z:F1}");
-            var pos = viewer.SpineLocalPosition;
-            Check("select0-repositioned", Mathf.Abs(pos.x - 2000f) > 1f
-                  && Mathf.Abs(pos.x) <= 360f && Mathf.Abs(pos.y) <= 800f,
-                  $"({pos.x:F0},{pos.y:F0})（装载默认在屏外 (2000,0)）");
+            Check("select0-scale-asloaded", Mathf.Abs(sc.x - 1f) < 1e-4f && Mathf.Abs(sc.y - 1f) < 1e-4f
+                  && Mathf.Abs(sc.z - 1f) < 1e-4f && Mathf.Abs(viewer.ZoomFactor - 1f) < 1e-4f,
+                  $"{sc.x:F3}/{sc.y:F3}/{sc.z:F1} zoom={viewer.ZoomFactor:F2}（原样：基准 1=装载原尺寸）");
+            /* 旧 select0-repositioned（localPosition 拉回 ±360/±800 画布口径）作废：定位只
+             * 平移不缩放，断言改为世界口径 —— Renderer bounds 中心 ≈ SpineCenter(0,-52)。 */
+            var selBounds = UnionBoundsOf(viewer.SpineRoot);
+            Check("select0-bounds-centered", selBounds.HasValue
+                  && Mathf.Abs(selBounds.Value.center.x) < 1f
+                  && Mathf.Abs(selBounds.Value.center.y + 52f) < 1f,
+                  selBounds.HasValue
+                      ? $"({selBounds.Value.center.x:F1},{selBounds.Value.center.y:F1}) ≈ (0,-52)"
+                      : "bounds 不可用");
+            /* 注：不再断言居中 localPosition 落在游戏 DRAG 绝对边界内——原样 scale=1 的
+             * 居中基线（cb10001 实测 y≈-1596，骨架原点在脚部）本就在 -870 之外，拖动钳制
+             * 因此按「相对居中基线的偏移包络」实现（见 CgCharaViewerUi.ApplyDrag 注释）。 */
             Check("select0-label", viewer.SelectedLabel.Length > 0, viewer.SelectedLabel);
 
             // ---- 4) 鉴赏页内切换到第 1 个角色：旧实例销毁（CgActors.Load 内部 ReleaseAll）、新实例装载
@@ -122,8 +143,11 @@ public static class CgCharaViewerSmoke
                   && viewer.SelectedId != prevId,
                   $"{viewer.SpineLoaded}/{prevId}->{viewer.SelectedId}");
             Check("switch-anim", viewer.SpineAnimationName == "AVG_Idle", viewer.SpineAnimationName);
+            /* 旧 switch-fitted（fit 缩放范围断言）作废：换角色 = 全部复位 → zoom=1、
+             * localScale 回 (1,1,1)。 */
             var sc2 = viewer.SpineLocalScale;
-            Check("switch-fitted", sc2.x > 0f && sc2.x <= 2f, $"{sc2.x:F3}");
+            Check("switch-scale-reset", Mathf.Abs(sc2.x - 1f) < 1e-4f && Mathf.Abs(viewer.ZoomFactor - 1f) < 1e-4f,
+                  $"{sc2.x:F3} zoom={viewer.ZoomFactor:F2}（换角色复位）");
 
             // ---- 5) 未知 id：安全 no-op（当前选中不被破坏）
             int curId = viewer.SelectedId;
@@ -313,11 +337,15 @@ public static class CgCharaViewerSmoke
             Check("t-zones-from-prefab", viewer.TouchZonesFromPrefab && viewer.TouchZoneCount == 3,
                   $"{viewer.TouchZonesFromPrefab}/{viewer.TouchZoneCount}（prefab 真值 Touch_00/01/02）");
 
-            // 命中/未命中：fit 后立绘中心 = (0,-52)（SpineCenter），命中某分区；屏角远点未命中
+            // 命中/未命中：原样显示下立绘中心 = (0,-52)（SpineCenter），命中某分区；
+            // 未命中点取 Touch 多边形世界 AABB 外（原样尺寸立绘远大于 fit 时代，屏角点
+            // (-350,-790) 已可能落在骨架内，改用 collider 包围盒外推点保证确定性未命中）
             int zoneCenter = viewer.TouchZoneAt(0f, -52f);
             Check("t-zone-hit-center", zoneCenter >= 0 && zoneCenter <= 2, zoneCenter.ToString());
-            int zoneMiss = viewer.TouchZoneAt(-350f, -790f);
-            Check("t-zone-miss-corner", zoneMiss == -1, zoneMiss.ToString());
+            var colB = UnionColliderBounds(viewer.SpineRoot);
+            int zoneMiss = colB.HasValue ? viewer.TouchZoneAt(colB.Value.max.x + 30f, colB.Value.center.y) : -1;
+            Check("t-zone-miss-outside-bounds", zoneMiss == -1,
+                  $"{zoneMiss}（Touch 多边形 AABB x={colB?.max.x:F0} 外 30px）");
 
             // 反应：命中 → cb10001 无 Act_NN → AVG_Hit；ReactBusy；track0 当前动画确实切换
             bool reacted = viewer.TouchReactAt(0f, -52f);
@@ -401,6 +429,171 @@ public static class CgCharaViewerSmoke
                   && !viewer.TouchZonesFromPrefab,
                   $"{viewer.TouchZoneCount}/{viewer.ReactBusy}/{viewer.TouchZonesFromPrefab}");
 
+            /* ---- 14) 换装（2026-11-22 任务 B）：右缘衣架 BtnR1/R2/R3 → cb<id>_<cloth>。
+             * cb10001（魔王巴尔）三变体齐全（bundle_index 对账）→ HasClothPrefab 探测均真、
+             * ClothCount=3；真实 BtnHanger2 按钮点击 → assetName=="cb10001_1"、AVG_Idle、
+             * zoom 保持、居中复位、触摸分区重建、diff 回放；单变体角色探测 + 守卫。 */
+            viewer.Open();
+            Check("cloth-reopen", viewer.Visible && viewer.GridVisible && !viewer.SpineLoaded,
+                  $"{viewer.Visible}/{viewer.GridVisible}/{viewer.SpineLoaded}");
+            viewer.SelectIndex(0);              // 10001 魔王巴尔：cb10001 有完整 _0/_1/_2
+            Check("cloth-select-10001", viewer.SpineLoaded && viewer.SelectedId == 10001
+                  && viewer.SpineRoot != null && viewer.SpineRoot.name == "cb10001_0"
+                  && viewer.CurrentCloth == 0,
+                  $"{viewer.SelectedId}/{viewer.SpineRoot?.name}/cloth={viewer.CurrentCloth}");
+            Check("cloth-probe-full", viewer.HasClothPrefab(10001, 0) && viewer.HasClothPrefab(10001, 1)
+                  && viewer.HasClothPrefab(10001, 2),
+                  $"0/1/2 = {viewer.HasClothPrefab(10001, 0)}/{viewer.HasClothPrefab(10001, 1)}/{viewer.HasClothPrefab(10001, 2)}");
+            Check("cloth-count-3", viewer.ClothCount == 3, viewer.ClothCount.ToString());
+            Check("cloth-hangers-enabled", viewer.HangerAvailable(0) && viewer.HangerAvailable(1)
+                  && viewer.HangerAvailable(2),
+                  $"{viewer.HangerAvailable(0)}/{viewer.HangerAvailable(1)}/{viewer.HangerAvailable(2)}");
+            var h1Go = GameObject.Find("BtnHanger1");
+            var h1Btn = h1Go != null ? h1Go.GetComponent<UnityEngine.UI.Button>() : null;
+            Check("cloth-hanger-btn-real", h1Btn != null && h1Btn.interactable,
+                  h1Go != null ? h1Go.name : "null");
+            // 预置状态供换装衔接断言：zoom=1.5 + diff=2（Lv2），换装后应保持/回放
+            viewer.SetZoomForTest(1.5f);
+            viewer.PressClothBtn();
+            viewer.PressClothBtn();
+            Check("cloth-prediff-2", viewer.CurrentDiff == 2
+                  && (viewer.SpineSAnim?.skeleton?.Skin?.Name ?? "") == "Lv2",
+                  $"diff={viewer.CurrentDiff} skin={viewer.SpineSAnim?.skeleton?.Skin?.Name}");
+            var hanger2Go = GameObject.Find("BtnHanger2");
+            var hanger2Btn = hanger2Go != null ? hanger2Go.GetComponent<UnityEngine.UI.Button>() : null;
+            Check("cloth-hanger2-btn", hanger2Btn != null && hanger2Btn.interactable,
+                  hanger2Go != null ? hanger2Go.name : "null");
+            if (hanger2Btn != null) hanger2Btn.onClick.Invoke();   // 真实按钮路径 → cloth=1
+            Check("cloth-switch-asset", viewer.SpineLoaded && viewer.CurrentCloth == 1
+                  && viewer.SpineRoot != null && viewer.SpineRoot.name == "cb10001_1",
+                  $"{viewer.SpineRoot?.name}/cloth={viewer.CurrentCloth}");
+            Check("cloth-switch-anim", viewer.SpineAnimationName == "AVG_Idle", viewer.SpineAnimationName);
+            Check("cloth-switch-zoom-kept", Mathf.Abs(viewer.ZoomFactor - 1.5f) < 1e-4f
+                  && Mathf.Abs(viewer.SpineLocalScale.x - 1.5f) < 1e-4f,
+                  $"zoom={viewer.ZoomFactor:F2} scale={viewer.SpineLocalScale.x:F2}（CheckDiffCloth：保持 zoom）");
+            var clothBounds = UnionBoundsOf(viewer.SpineRoot);
+            Check("cloth-switch-recentered", clothBounds.HasValue
+                  && Mathf.Abs(clothBounds.Value.center.x) < 1f
+                  && Mathf.Abs(clothBounds.Value.center.y + 52f) < 1f,
+                  clothBounds.HasValue
+                      ? $"({clothBounds.Value.center.x:F1},{clothBounds.Value.center.y:F1}) ≈ (0,-52)"
+                      : "bounds 不可用");
+            Check("cloth-switch-touch-rebuilt", viewer.TouchZoneCount == 3 && viewer.TouchZonesFromPrefab,
+                  $"{viewer.TouchZoneCount}/{viewer.TouchZonesFromPrefab}");
+            Check("cloth-switch-diff-replayed", viewer.CurrentDiff == 2
+                  && viewer.CurrentDiff < Mathf.Max(1, viewer.AvailableDiffCount)
+                  && (viewer.SpineSAnim?.skeleton?.Skin?.Name ?? "") == "Lv2",
+                  $"diff={viewer.CurrentDiff} skin={viewer.SpineSAnim?.skeleton?.Skin?.Name} avail={viewer.AvailableDiffCount}（回放不越界）");
+            // 单变体角色：bundle_index 对账 cb10943/10938/20061 无 _1/_2（gallery 212 人全是
+            // 多变体，置灰场景用非图鉴 id 探测）；PressHanger 守卫（越界/不可用）= no-op
+            Check("cloth-probe-plain", !viewer.HasClothPrefab(10943, 1) && !viewer.HasClothPrefab(10943, 2)
+                  && viewer.HasClothPrefab(10943, 0),
+                  $"cb10943 _0={viewer.HasClothPrefab(10943, 0)} _1={viewer.HasClothPrefab(10943, 1)} _2={viewer.HasClothPrefab(10943, 2)}");
+            int clothBefore = viewer.CurrentCloth;
+            viewer.PressHanger(5);                       // 越界守卫
+            viewer.PressHanger(-1);                      // 越界守卫
+            viewer.PressHanger(viewer.CurrentCloth);     // 同款 no-op
+            Check("cloth-press-guard-noop", viewer.CurrentCloth == clothBefore,
+                  $"cloth={viewer.CurrentCloth}（越界/同款 no-op）");
+            var hangerLockGo = GameObject.Find("Lock");  // 当前角色三衣架全可用 → 锁标隐藏
+            Check("cloth-lock-hidden-when-full", hangerLockGo == null,
+                  hangerLockGo != null ? "Lock 应不显示" : "无锁标");
+
+            /* ---- 15) 暴露度（束身衣 BtnCloth → SetCharSkin 0..3 = default/Lv1/Lv2/Lv3）：
+             * AvailableDiffCount（cb10001 取证 4）、循环推进与回卷、真实按钮路径、档位数字。 */
+            Check("diff-avail-4", viewer.AvailableDiffCount == 4, viewer.AvailableDiffCount.ToString());
+            Func<string> skinName = () => viewer.SpineSAnim?.skeleton?.Skin?.Name ?? "";
+            viewer.PressClothBtn();                      // 2→3
+            Check("diff-cycle-3", viewer.CurrentDiff == 3 && skinName() == "Lv3",
+                  $"{viewer.CurrentDiff}/{skinName()}");
+            viewer.PressClothBtn();                      // 3→0（回卷 default）
+            Check("diff-cycle-wrap0", viewer.CurrentDiff == 0 && skinName() == "default",
+                  $"{viewer.CurrentDiff}/{skinName()}");
+            viewer.PressClothBtn();                      // 0→1
+            Check("diff-cycle-1", viewer.CurrentDiff == 1 && skinName() == "Lv1",
+                  $"{viewer.CurrentDiff}/{skinName()}");
+            var clothBtnGo = GameObject.Find("BtnCloth");
+            var clothBtnBtn = clothBtnGo != null ? clothBtnGo.GetComponent<UnityEngine.UI.Button>() : null;
+            Check("diff-btn-real", clothBtnBtn != null, clothBtnGo != null ? clothBtnGo.name : "null");
+            if (clothBtnBtn != null) clothBtnBtn.onClick.Invoke();   // 真实按钮路径 1→2
+            Check("diff-btn-2", viewer.CurrentDiff == 2 && skinName() == "Lv2",
+                  $"{viewer.CurrentDiff}/{skinName()}");
+
+            /* ---- 16) 缩放（UI_ChaInfo 真值：SPINE_MIN/MAX_SIZE=0.5/2.5、步进
+             * SPINE_SCALE_OFFSET=0.1、默认 1.0；滑条与 ± 按钮双向同步）。 */
+            viewer.SetZoomForTest(3f);
+            Check("zoom-clamp-max", Mathf.Abs(viewer.ZoomFactor - 2.5f) < 1e-4f
+                  && Mathf.Abs(viewer.ZoomSlider.value - 2.5f) < 1e-4f
+                  && Mathf.Abs(viewer.SpineLocalScale.x - 2.5f) < 1e-4f
+                  && Mathf.Abs(viewer.SpineLocalScale.z - 1f) < 1e-4f,
+                  $"zoom={viewer.ZoomFactor:F2} slider={viewer.ZoomSlider.value:F2} scale={viewer.SpineLocalScale.x:F2}");
+            var zoomOutGo = GameObject.Find("BtnZoomOut");
+            var zoomOutBtn = zoomOutGo != null ? zoomOutGo.GetComponent<UnityEngine.UI.Button>() : null;
+            Check("zoom-out-btn", zoomOutBtn != null, zoomOutGo != null ? zoomOutGo.name : "null");
+            if (zoomOutBtn != null) zoomOutBtn.onClick.Invoke();     // 2.5−0.1
+            Check("zoom-minus-step", Mathf.Abs(viewer.ZoomFactor - 2.4f) < 1e-4f
+                  && Mathf.Abs(viewer.ZoomSlider.value - 2.4f) < 1e-4f,
+                  $"zoom={viewer.ZoomFactor:F2} slider={viewer.ZoomSlider.value:F2}");
+            viewer.ZoomSlider.value = 1.7f;              // 拖滑条 → onValueChanged → 缩放
+            Check("zoom-slider-to-factor", Mathf.Abs(viewer.ZoomFactor - 1.7f) < 1e-4f
+                  && Mathf.Abs(viewer.SpineLocalScale.x - 1.7f) < 1e-4f,
+                  $"zoom={viewer.ZoomFactor:F2} scale={viewer.SpineLocalScale.x:F2}");
+            viewer.SetZoomForTest(0.1f);                 // 下限钳制 + 滑条回写
+            Check("zoom-clamp-min", Mathf.Abs(viewer.ZoomFactor - 0.5f) < 1e-4f
+                  && Mathf.Abs(viewer.ZoomSlider.value - 0.5f) < 1e-4f,
+                  $"zoom={viewer.ZoomFactor:F2} slider={viewer.ZoomSlider.value:F2}");
+            var zoomInGo = GameObject.Find("BtnZoomIn");
+            var zoomInBtn = zoomInGo != null ? zoomInGo.GetComponent<UnityEngine.UI.Button>() : null;
+            Check("zoom-in-btn", zoomInBtn != null, zoomInGo != null ? zoomInGo.name : "null");
+            if (zoomInBtn != null) zoomInBtn.onClick.Invoke();       // 0.5+0.1
+            Check("zoom-plus-step", Mathf.Abs(viewer.ZoomFactor - 0.6f) < 1e-4f,
+                  viewer.ZoomFactor.ToString("F2"));
+            viewer.SetZoomForTest(1f);                   // 复位，§17 拖动回到原样口径
+
+            /* ---- 17) 拖动（游戏 DRAG_MIN/MAX 真值 = 相对居中基线的偏移包络 ±860/−870..+2070，
+             * 游戏 UI 像素空间；指针位移 ÷UiK 换算；拖动抑制一次点击的触摸反应）。
+             * 先回到已知居中基线：SetZoomForTest(1) + 换回 cloth=0（ChangeClothWork 在当前
+             * zoom=1 下重定位，baseline = cb10001_0 居中 localPosition ≈ (-82,-1596)）。 */
+            viewer.SetZoomForTest(1f);
+            viewer.PressHanger(0);
+            Check("drag-recenter-cloth0", viewer.CurrentCloth == 0 && viewer.SpineRoot != null
+                  && viewer.SpineRoot.name == "cb10001_0",
+                  $"{viewer.SpineRoot?.name}/cloth={viewer.CurrentCloth}");
+            var dragP0 = viewer.SpineLocalPosition;      // 居中基线
+            viewer.DragSpineForTest(20f, 0f);            // 小位移：20 画布像素 ≈ 33.6 游戏像素
+            var dragP1 = viewer.SpineLocalPosition;
+            Check("drag-small-delta", dragP1.x - dragP0.x > 30f && dragP1.x - dragP0.x < 40f
+                  && Mathf.Abs(dragP1.y - dragP0.y) < 1e-3f,
+                  $"({dragP0.x:F1},{dragP0.y:F1})->({dragP1.x:F1},{dragP1.y:F1})（÷UiK=×{1f / CgActors.UiK:F2}）");
+            // 拖动抑制一次点击：dragSuppressClick 置位 → 第一次点击被吞、再一次正常反应
+            string lastBeforeDrag = viewer.LastReactAnimation;
+            viewer.TouchAreaClickForTest(0f, -52f);
+            Check("drag-suppress-click", !viewer.ReactBusy && viewer.LastReactAnimation == lastBeforeDrag,
+                  $"react={viewer.LastReactAnimation}（拖后首次点击被抑制）");
+            viewer.TouchAreaClickForTest(0f, -52f);
+            Check("drag-suppress-once-fires", viewer.ReactBusy && viewer.LastReactAnimation.Length > 0,
+                  $"react={viewer.LastReactAnimation}（第二次点击恢复正常）");
+            for (int i = 0; i < 1800 && viewer.ReactBusy; i++) viewer.PumpTouchFrame(1f / 60f);
+            // 大位移四向钳制（累链：每次以当前位置为起点；断言 = 相对基线的偏移恰在真值边界）
+            viewer.DragSpineForTest(5000f, 0f);
+            var dragX = viewer.SpineLocalPosition;
+            Check("drag-clamp-x-max", Mathf.Abs(dragX.x - (dragP0.x + 860f)) < 1e-3f
+                  && Mathf.Abs(dragX.y - dragP0.y) < 1e-3f,
+                  $"({dragX.x:F1},{dragX.y:F1}) → 偏移 x=+860（基线 {dragP0.x:F1}）");
+            viewer.DragSpineForTest(0f, -5000f);
+            var dragY = viewer.SpineLocalPosition;
+            Check("drag-clamp-y-min", Mathf.Abs(dragY.y - (dragP0.y - 870f)) < 1e-3f
+                  && Mathf.Abs(dragY.x - (dragP0.x + 860f)) < 1e-3f,
+                  $"({dragY.x:F1},{dragY.y:F1}) → 偏移 y=-870（基线 {dragP0.y:F1}）");
+            viewer.DragSpineForTest(-5000f, 0f);
+            var dragX2 = viewer.SpineLocalPosition;
+            Check("drag-clamp-x-min", Mathf.Abs(dragX2.x - (dragP0.x - 860f)) < 1e-3f,
+                  $"({dragX2.x:F1},{dragX2.y:F1}) → 偏移 x=-860");
+            viewer.DragSpineForTest(0f, 5000f);
+            var dragY2 = viewer.SpineLocalPosition;
+            Check("drag-clamp-y-max", Mathf.Abs(dragY2.y - (dragP0.y + 2070f)) < 1e-3f,
+                  $"({dragY2.x:F1},{dragY2.y:F1}) → 偏移 y=+2070");
+
             if (fails.Count == 0) result["result"] = "PASS";
             else { result["result"] = "FAIL"; result["fails"] = fails; }
         }
@@ -425,5 +618,42 @@ public static class CgCharaViewerSmoke
         Debug.Log($"[chara-smoke] {(fails.Count == 0 ? "ALL PASS" : "FAILED " + fails.Count)} -> {outPath}");
         EditorApplication.Exit(fails.Count == 0 ? 0 : 1);
         return fails.Count;
+    }
+
+    // Renderer bounds 并集（CgCharaViewerUi.UnionBounds 的冒烟侧同款）：原样显示断言用
+    // （bounds 是世界单位，UiRoot 下 1 世界单位 = 1 画布像素，直接与 SpineCenter(0,-52) 比）。
+    static Bounds? UnionBoundsOf(GameObject root)
+    {
+        if (root == null) return null;
+        Bounds acc = default;
+        bool has = false;
+        foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+        {
+            if (r == null || !r.enabled) continue;
+            var b = r.bounds;
+            if (b.size.x <= 0f && b.size.y <= 0f) continue;
+            if (!has) { acc = b; has = true; }
+            else acc.Encapsulate(b);
+        }
+        return has ? acc : (Bounds?)null;
+    }
+
+    // Touch_NN 多边形的世界 AABB 并集：未命中断言用（分区命中测试是多边形 PNPOLY，
+    // 包围盒外推 30px 保证确定性落在所有多边形之外）。
+    static Bounds? UnionColliderBounds(GameObject root)
+    {
+        if (root == null) return null;
+        Bounds acc = default;
+        bool has = false;
+        foreach (var c in root.GetComponentsInChildren<PolygonCollider2D>(true))
+        {
+            if (c == null || !c.enabled || c.points == null || c.points.Length == 0) continue;
+            var b = new Bounds(c.transform.TransformPoint(c.points[0]), Vector3.zero);
+            for (int i = 1; i < c.points.Length; i++)
+                b.Encapsulate(c.transform.TransformPoint(c.points[i]));
+            if (!has) { acc = b; has = true; }
+            else acc.Encapsulate(b);
+        }
+        return has ? acc : (Bounds?)null;
     }
 }
