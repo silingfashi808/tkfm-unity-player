@@ -1,5 +1,5 @@
 {
-  "source": "uis.bundle / UI_Avg (CanvasButton.BtnMenu + CanvasSetting)",
+  "source": "uis.bundle / UI_Avg (CanvasButton.BtnMenu + CanvasSetting) + UI_Option (FpsBox/Common)",
   "sprites": {
     "menu": {
       "file": "ui_btn_menu.png",
@@ -169,6 +169,44 @@
         820.0,
         624.0,
         418.0,
+        108.0
+      ]
+    },
+    "pillOn": {
+      "file": "ui_btn_pill_on.png",
+      "name": "UIbtn_089",
+      "atlas": "UI_Btn2_O_rgb",
+      "w": 276,
+      "h": 108,
+      "border": [
+        136,
+        0,
+        136,
+        0
+      ],
+      "rect": [
+        961.0,
+        642.0,
+        276.0,
+        108.0
+      ]
+    },
+    "pillOff": {
+      "file": "ui_btn_pill_off.png",
+      "name": "UIbtn_089a",
+      "atlas": "UI_Btn2_O_rgb",
+      "w": 276,
+      "h": 108,
+      "border": [
+        136,
+        0,
+        136,
+        0
+      ],
+      "rect": [
+        1763.0,
+        103.0,
+        276.0,
         108.0
       ]
     }

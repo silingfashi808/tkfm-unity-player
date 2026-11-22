@@ -92,6 +92,13 @@ public static class CgDevicePipelineSmoke
                   $"audio={report.AudioMs:F0}ms crc={report.AudioCrcMs:F0}ms slowest={report.AudioSlowest}");
             Check("pipeline.audio-fallback", report.AudioStreamFallbacks == 0,
                   $"fallback={report.AudioStreamFallbacks}（快路径应全走通；nonzero=性能回到旧整包读入口径）");
+            // 【P7 修订回归】种子 ui_btn_pill_on/off（首页 F3/F4/F5 开关）必须落到 dataRoot/ui；
+            // 本 dataRoot 可能带着上一轮跑残留的 26 文件老 ui/ 目录（无 pill、旧 skin.json），
+            // 正好演习"老数据根逐文件补齐"路径。
+            Check("pipeline.ui-pills",
+                  File.Exists(Path.Combine(DataRoot, "ui", "ui_btn_pill_on.png")) &&
+                  File.Exists(Path.Combine(DataRoot, "ui", "ui_btn_pill_off.png")),
+                  "ui_btn_pill_on/off.png 应由 P7 种子复制落到 dataRoot/ui");
 
             ReconcileScripts(Check);
             ReconcileText(Check);
@@ -99,6 +106,7 @@ public static class CgDevicePipelineSmoke
             ReconcileGallery(Check);
             ReconcileManifest(Check);
             ReconcileAudioNames(Check);   // 【P4②审查收口】名表新旧两路径逐包集合相等
+            PillBackfillCase(Check);      // 【P7 修订回归】锚 JSON 在但缺 pill 的老数据根要自动补齐
         }
         catch (Exception e)
         {
@@ -115,6 +123,60 @@ public static class CgDevicePipelineSmoke
     static void Pump(IEnumerator it)
     {
         while (it.MoveNext()) { /* batchmode：yield null 直接继续 */ }
+    }
+
+    // ---------------------------------------------------------- 【P7 修订回归】pill 逐文件回补
+    // 老实机数据根复现：锚 JSON 早已在（老版本首导建成的 ui/ 目录），但种子升版新增的
+    // ui_btn_pill_on/off 在"锚在 → 整目录跳过"旧语义下永远补不进去 → 首页 F3/F4/F5 开关白板。
+    // 构造同款假数据根（三锚齐 + 缺 pill + 旧长度 skin.json + 一个同名同长度应跳过的文件），
+    // 跑 CgUiSpriteExporter.Export 后断言逐文件补齐；第二遍断言走零补写快速路径。
+    static void PillBackfillCase(Action<string, bool, object> check)
+    {
+        var root = Path.Combine(OUT, "pill_case");
+        var uiDir = Path.Combine(root, "ui");
+        var gDir = Path.Combine(root, "gallery", "ui");
+        if (Directory.Exists(root)) Directory.Delete(root, true);
+        Directory.CreateDirectory(uiDir);
+        Directory.CreateDirectory(gDir);
+        // 三锚用占位内容（长度 != 种子值，顺带覆盖"同名不同长度 → 重写"路径）
+        File.WriteAllText(Path.Combine(uiDir, "skin.json"), "{\"stale\":true}");
+        File.WriteAllText(Path.Combine(uiDir, "dialogue_skin.json"), "{\"stale\":true}");
+        File.WriteAllText(Path.Combine(gDir, "ui.json"), "{\"stale\":true}");
+        // 已就位文件：与种子同名同长度（ui_btn_toggle.png），应原样跳过不重写
+        var toggleSeed = Resources.Load<TextAsset>("UiSeed/ui/ui_btn_toggle.png");
+        File.WriteAllBytes(Path.Combine(uiDir, "ui_btn_toggle.png"), toggleSeed.bytes);
+
+        var report = new CgPipelineReport();
+        var logs = new List<string>();
+        Pump(CgUiSpriteExporter.Export(root, report, m => logs.Add(m)));
+        var pillOn = Path.Combine(uiDir, "ui_btn_pill_on.png");
+        var pillOff = Path.Combine(uiDir, "ui_btn_pill_off.png");
+        check("pill.backfilled", File.Exists(pillOn) && File.Exists(pillOff),
+              $"{File.Exists(pillOn)}/{File.Exists(pillOff)}  log={string.Join(" | ", logs)}");
+        var skinSeed = Resources.Load<TextAsset>("UiSeed/ui/skin.json");
+        check("pill.skin-refreshed",
+              File.ReadAllBytes(Path.Combine(uiDir, "skin.json")).SequenceEqual(skinSeed.bytes),
+              "skin.json 应被种子新内容覆盖（同名不同长度）");
+        check("pill.dialogue-refreshed",
+              File.ReadAllBytes(Path.Combine(uiDir, "dialogue_skin.json"))
+                  .SequenceEqual(Resources.Load<TextAsset>("UiSeed/ui/dialogue_skin.json").bytes),
+              "dialogue_skin.json 应被种子内容覆盖");
+        check("pill.galleryui-refreshed",
+              File.ReadAllBytes(Path.Combine(gDir, "ui.json"))
+                  .SequenceEqual(Resources.Load<TextAsset>("UiSeed/gallery_ui/ui.json").bytes),
+              "gallery/ui.json 应被种子内容覆盖");
+        check("pill.toggle-kept",
+              File.ReadAllBytes(Path.Combine(uiDir, "ui_btn_toggle.png")).SequenceEqual(toggleSeed.bytes),
+              "同名同长度文件应原样跳过");
+        check("pill.no-seed-warning", report.Warnings.Count == 0, string.Join(" | ", report.Warnings));
+
+        // 第二遍 = 全就位快速路径：零补写，日志走"已就绪"口径
+        var report2 = new CgPipelineReport();
+        var logs2 = new List<string>();
+        Pump(CgUiSpriteExporter.Export(root, report2, m => logs2.Add(m)));
+        check("pill.fast-path", logs2.Any(m => m.Contains("已就绪") && m.Contains("零补写")),
+              string.Join(" | ", logs2));
+        check("pill.fast-path-no-warning", report2.Warnings.Count == 0, string.Join(" | ", report2.Warnings));
     }
 
     // ---------------------------------------------------------- 数据准备
