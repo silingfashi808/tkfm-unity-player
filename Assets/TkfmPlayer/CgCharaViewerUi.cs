@@ -1,9 +1,14 @@
-// 角色鉴赏（CgCharaViewerUi）—— 首页「角色鉴赏」按钮的 demo（2026-11-14）。
+// 角色鉴赏（CgCharaViewerUi）—— 首页「角色鉴赏」按钮的 demo（2026-11-14；
+// 2026-11-22 界面重构：右侧文字列表退场，改为全屏角色网格选人页 + 鉴赏页双状态）。
 //
-// 定位：最小可用的角色 spine 待机鉴赏页。范围（用户指定）只有两个能力：
-//   1) 右侧角色列表（gallery.json 的 chars，纯文字行）——「列表选角色」；
-//   2) 选中后在画面左侧区域展示该角色的 cb spine 立绘、播放待机动画（AVG_Idle，loop）。
-// 明确不做：缩放、移动、换装、服装暴露度切换、角色筛选、角色图鉴（正式版再议）。
+// 定位：角色 spine 待机鉴赏页。两个状态在同一画布（sortingOrder=1050）内切换：
+//   1) 网格页（GridRoot，CgCharaGridUi 全屏窗口）：一排 4 个角色缩略图卡、上下滑动，
+//      右上角「筛选与搜索」弹窗（CgGallery 弹窗逻辑的自包含复制）；
+//   2) 鉴赏页（ViewerRoot）：展示选中角色的 cb spine 立绘、播放待机动画（AVG_Idle，loop）。
+// 状态机：Open → 网格页（spine 必须已释放）；点卡 → 鉴赏页（ShowChar 流程）；
+// 鉴赏页返回 → 回网格页（ReleaseSpine 后再进别的角色不泄漏）；网格页返回 →
+// OnCloseRequested（Bootstrap 注入 = Close + 回首页）。
+// 明确不做：缩放、移动、换装、服装暴露度切换、游戏式「全部/已获得/未获得」标签页。
 // 视图内部的「适配到显示区」是装载逻辑而不是用户功能——否则 3202px 的原生立绘
 //（cb10009 setup AABB 高 3202px）会直接溢出屏幕。
 //
@@ -23,10 +28,11 @@
 // 图鉴 1000 < 本页 1050 < 首页 1100），而 overlay 永远盖在所有相机之上 —— spine 由
 // CgStage 的 UiCamera（depth=-8，ScreenSpaceCamera 画布 UiCanvas）渲染在本页画布
 // **之下**，所以：
-//   - 本页画布不许放全屏不透明底图（会把 spine 盖死）；
+//   - 鉴赏页（ViewerRoot）不放全屏不透明底图（会把 spine 盖死）；网格页（GridRoot）
+//     全屏底 Image 属预期 —— 该状态 spine 已释放，且需要它挡射线；
 //   - 背景色改走 CgStage.bgCamera.backgroundColor（SolidColor 清屏，Open 时记旧值
 //     换成深色、Close 还原）；FitClearCamera 的黑边不受影响；
-//   - 列表/顶栏只占各自矩形，spine 显示区不放任何 Graphic。
+//   - 顶栏/名字/提示只占各自矩形，spine 显示区不放任何 Graphic。
 // spine 挂点 = CgStage.UiRoot（1 世界单位 = 1 逻辑像素，ViewW×ViewH=720×1600 口径，
 // 见 CgStage.Build 的 D31 注释）；适配计算用 Renderer bounds（世界单位）反推
 // transChar.localScale 与平移量。编辑态没有 PlayerLoop，装载后手动泵一帧
@@ -55,16 +61,18 @@
  *   - 动画驱动：Play 模式 SkeletonAnimation 自更新（animDt 口径，不碰 timeScale）；
  *     edit-mode 冒烟用 PumpTouchFrame(dt) 手泵（同 PumpOneFrame 手法）。
  *
- * 输入接线：画布最底层放一块全透明 raycast Image（TouchArea）吃 spine 显示区的点击
- * （overlay 画布顶层组件先收 → 点顶栏/列表不触发触摸）；viewer 在前台时 Bootstrap
- * HandleForegroundInput 分支④整体吞输入，触摸点击不会透传成剧本推进。
+ * 输入接线：ViewerRoot 最底层放一块全透明 raycast Image（TouchArea）吃 spine 显示区的
+ * 点击（overlay 画布顶层组件先收 → 点顶栏不触发触摸）；网格页时 ViewerRoot 整体
+ * inactive + GridRoot 自身 Image 挡射线 → 点卡绝不触发触摸分区；viewer 在前台时
+ * Bootstrap HandleForegroundInput 分支④整体吞输入，触摸点击不会透传成剧本推进。
  * ================================================================================ */
-// UI 不依赖 skin.json（demo 从简：纯色面板 + 文字按钮；正式版接 CgHomeUi 同款皮肤管线）。
-// 版式：锚点比例定位；唯一一处 LayoutGroup 是列表 content 的单层 VerticalLayoutGroup
-//（工程禁的是嵌套 LayoutGroup —— 首帧只算外层的坑，见 CgHomeUi 头注释）。
+// UI 不依赖 skin.json（demo 从简；网格页的皮肤素材走 gallery/ui 游戏解包图形）。
+// 版式：锚点比例定位；网格页的单层 GridLayoutGroup + ContentSizeFitter 在
+// CgCharaGridUi（工程禁嵌套 LayoutGroup —— 首帧只算外层的坑，见 CgHomeUi 头注释）。
 // Headless（boot.Headless）不建画布、全部 no-op（不参入批跑）。
-// edit-mode 冒烟：CgCharaViewerSmoke（列表条数 / 选中装载 / AVG_Idle / 切换销毁 /
-// 未知 id 安全 no-op / 关闭释放 / CapturePng 出图）。
+// edit-mode 冒烟：CgCharaViewerSmoke（网格卡数/4 列 / 分批缩略图 / 筛选弹窗 /
+// 选中装载 / AVG_Idle / 切换销毁 / 未知 id 安全 no-op / 双层返回键 / 关闭释放 /
+// CapturePng 出图）。
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -76,29 +84,25 @@ using UnityEngine.UI;
 
 namespace TkfmPlayer
 {
-    // IPointerClickHandler：只有 TouchArea（画布最底层全透明 Image）的点击会沿父链
-    // 冒泡到这里（列表行/返回按钮自带 Button 先接管）；见 BuildTouchArea 注释。
+    // IPointerClickHandler：只有 TouchArea（ViewerRoot 最底层全透明 Image）的点击会沿
+    // 父链冒泡到这里（顶栏返回按钮自带 Button 先接管）；见 BuildTouchArea 注释。
     public class CgCharaViewerUi : MonoBehaviour, IPointerClickHandler
     {
         // ---- 常量（画布 720×1600 参考系，锚点比例定位；与 CgStage.ViewW/ViewH 口径一致）
         const float ViewW = 720f, ViewH = 1600f;
-        const float TopBarH = 104f;                  // 顶栏高（标题 + 返回）
-        const float ListW = 236f;                    // 右侧列表面板宽
-        const float RowH = 64f, RowGap = 6f;         // 列表行尺寸
+        const float TopBarH = 104f;                  // 鉴赏页顶栏高（标题 + 返回）
         const float FitMargin = 0.9f;                // 适配后再留 10% 边距
         // 分帧加载窗口在重活之后的沉降帧数：保证 Show 之后 ≥2 次帧尾渲染才轮到 Hide
         // （引擎事实见 BeginLoad 字段注释；与 CgGallery.OpenSettleFrames 同口径）
         const int SettleFrames = 3;
         // spine 显示区（逻辑单位，UiRoot 画布中心为原点：x∈[-360,360] y∈[-800,800]）
-        //   列表占右侧 236 → 空区 x ∈ [-360, 124]，中心 -118；
+        //   2026-11-22 重构：右侧 236px 列表删除 → 立绘居中（x=0）；
         //   顶栏占顶部 104 → 空区 y ∈ [-800, 696]，中心 -52。
-        static readonly Vector3 SpineCenter = new Vector3(-118f, -52f, 0f);
-        const float SpineAreaW = 460f, SpineAreaH = 1080f;
+        static readonly Vector3 SpineCenter = new Vector3(0f, -52f, 0f);
+        const float SpineAreaW = 660f, SpineAreaH = 1080f;
         // 配色（近黑紫底 + 淡蓝点缀，与首页背景色系一致）
         static readonly Color BarColor = new Color(0.10f, 0.08f, 0.13f, 0.92f);
-        static readonly Color ListBgColor = new Color(0.10f, 0.08f, 0.13f, 0.92f);
         static readonly Color RowColor = new Color(1f, 1f, 1f, 0.08f);
-        static readonly Color RowSelColor = new Color(0.180f, 0.729f, 0.973f, 0.42f);
         static readonly Color TextColor = new Color(0.92f, 0.92f, 0.95f, 1f);
         static readonly Color HintColor = new Color(0.62f, 0.62f, 0.70f, 1f);
         const string BgCameraBackColor = "#1A1521";   // Open 时 bgCamera 的背景（近黑紫，与首页同系）
@@ -120,7 +124,6 @@ namespace TkfmPlayer
         public bool Visible => canvasGo != null && canvasGo.activeSelf;
         public bool IsHeadless { get; private set; }
         public int CharCount => chars.Count;
-        public int ListButtonCount => rowImages.Count;
         public int SelectedId { get; private set; } = -1;
         public int SelectedIndex { get; private set; } = -1;
         public string SelectedLabel => nameLabel != null ? nameLabel.text : "";
@@ -130,6 +133,14 @@ namespace TkfmPlayer
         public Spine.Unity.SkeletonAnimation SpineSAnim => actor != null ? actor.SAnim : null;
         public Vector3 SpineLocalScale => spineTrans != null ? spineTrans.localScale : Vector3.zero;
         public Vector3 SpineLocalPosition => spineTrans != null ? spineTrans.localPosition : Vector3.zero;
+
+        // ---- 网格页 / 鉴赏页双状态（2026-11-22 重构）
+        /// <summary>网格窗口（选人页；CgCharaGridUi，含筛选弹窗与分批缩略图）。</summary>
+        public CgCharaGridUi Grid => grid;
+        /// <summary>网格页可见（Open 之后、点卡进鉴赏之前）。</summary>
+        public bool GridVisible => grid != null && grid.Visible;
+        /// <summary>鉴赏页在前台（spine 展示中；网格页 = false）。</summary>
+        public bool InViewerState => viewerRootGo != null && viewerRootGo.activeSelf;
 
         // ---- 触摸交互（冒烟/诊断只读钩子 + 测试驱动入口，见文件头触摸注释）
         /// <summary>当前角色的触摸分区数（prefab 真值 Touch_NN 多边形；未装载 = 0）。</summary>
@@ -151,7 +162,8 @@ namespace TkfmPlayer
         public int VoicePoolCount => SelectedId > 0 && voicePoolCache.TryGetValue(SelectedId, out var p) ? p.Count : 0;
         /// <summary>连点计数（3 秒窗口，达到 5 触发特殊反应后清零）。</summary>
         public int TouchHitCount => touchHitCount;
-        /// <summary>TouchArea 是否在场且位于画布最底层（UI 点击优先于触摸区的口径）。</summary>
+        /// <summary>TouchArea 是否在场且位于其容器（ViewerRoot）最底层（UI 点击优先于
+        /// 触摸区的口径；网格页时 ViewerRoot 整体 inactive，网格 Image 另行挡射线）。</summary>
         public bool TouchAreaBottom => touchAreaImg != null && touchAreaImg.transform.GetSiblingIndex() == 0;
 
         /// <summary>Bootstrap 注入的「关闭并回首页」回调（viewer.Close + Home.Show）。
@@ -283,10 +295,8 @@ namespace TkfmPlayer
         CgActor actor;                      // 当前展示的立绘（CgActors.list[0]）
         Transform spineTrans;
         readonly List<CharItem> chars = new List<CharItem>();
-        readonly List<Image> rowImages = new List<Image>();
-        readonly List<Text> rowTexts = new List<Text>();
-        readonly List<Texture2D> texCache = new List<Texture2D>();
-        GameObject canvasGo, listContentGo;
+        GameObject canvasGo, viewerRootGo;
+        CgCharaGridUi grid;                 // 网格窗口（选人页，见 CgCharaGridUi 头注释）
         Text nameLabel, hintLabel;
         Color prevBgColor;
         bool bgSaved;
@@ -334,7 +344,8 @@ namespace TkfmPlayer
         }
 
         // 数据源与 CgGallery.LoadData 同口径：webPublic 优先、dataRoot 兜底找 gallery.json。
-        // demo 只取 id/name 两个字段（头像 212 张 256×512 一次加载 ~110MB，不做）。
+        // 本页（鉴赏）只取 id/name；缩略图等完整字段由网格页 CgCharaGridUi 自行加载
+        //（212 张 256×512 分批解码，见其 P1 注释）。
         void LoadChars()
         {
             string rootDir = null;
@@ -345,7 +356,7 @@ namespace TkfmPlayer
             }
             if (rootDir == null)
             {
-                Debug.LogWarning("[TKFM] [chara] 找不到 gallery.json（先跑 work/tools/build_gallery.py），列表为空");
+                Debug.LogWarning("[TKFM] [chara] 找不到 gallery.json（先跑 work/tools/build_gallery.py），角色表为空");
                 return;
             }
             var jo = JObject.Parse(File.ReadAllText(Path.Combine(rootDir, "gallery.json")));
@@ -358,7 +369,7 @@ namespace TkfmPlayer
                 };
                 if (it.id > 0) chars.Add(it);
             }
-            Debug.Log($"[TKFM] [chara] 角色列表 {chars.Count} 人 · root={rootDir}");
+            Debug.Log($"[TKFM] [chara] 角色表 {chars.Count} 人 · root={rootDir}");
         }
 
         // ================================================================ 构建
@@ -377,24 +388,35 @@ namespace TkfmPlayer
             if (FindObjectOfType<EventSystem>() == null)
                 new GameObject("CgCharaEventSystem", typeof(EventSystem), typeof(StandaloneInputModule));
 
-            // 注意：不放全屏底图 —— overlay 会盖住 UiCamera 渲染的 spine（见文件头注释），
-            // 背景色由 Open() 写进 CgStage.bgCamera.backgroundColor。
+            // 注意：鉴赏页不放全屏底图 —— overlay 会盖住 UiCamera 渲染的 spine（见文件头
+            // 注释），背景色由 Open() 写进 CgStage.bgCamera.backgroundColor；网格页的全屏
+            // 底 Image 在 GridRoot 里（spine 已释放，盖住不碍事，还挡射线）。
+            BuildViewerRoot();
+            BuildGridWindow();
+        }
+
+        // 鉴赏页根节点：TouchArea（最底层）+ 顶栏 + 角色名 + 提示。网格页打开时本根整体
+        // inactive（spine 已释放，TouchArea 自然收不到射线）。
+        void BuildViewerRoot()
+        {
+            viewerRootGo = new GameObject("ViewerRoot", typeof(RectTransform));
+            viewerRootGo.transform.SetParent(canvasGo.transform, false);
+            Stretch((RectTransform)viewerRootGo.transform);
             BuildTouchArea();
             BuildTopBar();
-            BuildList();
             BuildSpineArea();
         }
 
-        // 触摸区：画布最底层的全透明 Image（先建 = sibling 0，顶栏/列表后建压在上面，
+        // 触摸区：ViewerRoot 最底层的全透明 Image（先建 = sibling 0，顶栏后建压在上面，
         // uGUI 射线取最上层 → 点 UI 不触发触摸分区）。它吃掉 spine 显示区的点击，
         // 而 viewer 前台时 Bootstrap 分支④整体吞输入 → 触摸点击不会透传成剧本推进。
         // 点击处理不走独立转发组件（嵌套 MonoBehaviour 文件名不匹配，编辑器 AddComponent
         // 有坑）：IPointerClickHandler 由本类自己实现，ExecuteEvents 沿父链找到
-        // TouchArea→canvas→本组件，列表行/返回按钮自带的 Button 在更近的层级先接管。
+        // TouchArea→ViewerRoot→canvas→本组件，顶栏返回按钮自带的 Button 在更近的层级先接管。
         void BuildTouchArea()
         {
             var go = new GameObject("TouchArea", typeof(RectTransform), typeof(Image));
-            go.transform.SetParent(canvasGo.transform, false);
+            go.transform.SetParent(viewerRootGo.transform, false);
             Stretch((RectTransform)go.transform);
             touchAreaImg = go.GetComponent<Image>();
             touchAreaImg.color = new Color(0f, 0f, 0f, 0f);   // 全透明但 raycastTarget=true
@@ -417,7 +439,7 @@ namespace TkfmPlayer
 
         void BuildTopBar()
         {
-            var bar = Panel("TopBar", canvasGo.transform, BarColor);
+            var bar = Panel("TopBar", viewerRootGo.transform, BarColor);
             var brt = (RectTransform)bar.transform;
             brt.anchorMin = new Vector2(0, 1); brt.anchorMax = new Vector2(1, 1);
             brt.pivot = new Vector2(0.5f, 1f);
@@ -445,81 +467,41 @@ namespace TkfmPlayer
             Stretch((RectTransform)bt.transform);
 
             // 当前选中角色名：顶栏下方左侧（spine 区上方），未选中时空
-            nameLabel = NewText("Name", canvasGo.transform, font, 34, TextColor, TextAnchor.MiddleLeft);
+            nameLabel = NewText("Name", viewerRootGo.transform, font, 34, TextColor, TextAnchor.MiddleLeft);
             Anchor((RectTransform)nameLabel.transform,
                    new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 1),
-                   new Vector2(ViewW - ListW - 32, 52), new Vector2(16, -(TopBarH + 10)));
+                   new Vector2(ViewW - 32, 52), new Vector2(16, -(TopBarH + 10)));
         }
 
-        void BuildList()
+        // 网格窗口（选人页）：全屏 ScrollRect 网格 + 筛选弹窗，实现整体在 CgCharaGridUi
+        //（含 P1 分批缩略图装载）；点卡回调回本类 SelectChar 进鉴赏页，返回按钮走
+        // PressBack（网格页 = OnCloseRequested 落点，与 Bootstrap Esc 同一路径）。
+        void BuildGridWindow()
         {
-            // 右侧列表面板：上让出顶栏、下贴底
-            var panel = Panel("ListPanel", canvasGo.transform, ListBgColor);
-            var prt = (RectTransform)panel.transform;
-            prt.anchorMin = new Vector2(1, 0); prt.anchorMax = new Vector2(1, 1);
-            prt.pivot = new Vector2(1, 0.5f);
-            prt.sizeDelta = new Vector2(ListW, -TopBarH);
-            prt.anchoredPosition = new Vector2(0, -TopBarH / 2f);
-
-            var sv = panel.AddComponent<ScrollRect>();
-            sv.horizontal = false; sv.vertical = true;
-            sv.movementType = ScrollRect.MovementType.Clamped;
-            sv.scrollSensitivity = 24;
-
-            var vp = new GameObject("Viewport", typeof(RectTransform), typeof(RectMask2D));
-            vp.transform.SetParent(panel.transform, false);
-            var vrt = (RectTransform)vp.transform;
-            Stretch(vrt);
-            vp.AddComponent<CanvasRenderer>();
-
-            var content = new GameObject("Content", typeof(RectTransform), typeof(VerticalLayoutGroup));
-            content.transform.SetParent(vp.transform, false);
-            var crt = (RectTransform)content.transform;
-            crt.anchorMin = new Vector2(0, 1); crt.anchorMax = new Vector2(1, 1);
-            crt.pivot = new Vector2(0.5f, 1f);
-            crt.anchoredPosition = Vector2.zero;
-            var fitter = content.AddComponent<ContentSizeFitter>();
-            fitter.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
-            var vlg = content.GetComponent<VerticalLayoutGroup>();
-            vlg.padding = new RectOffset(8, 8, 10, 10);
-            vlg.spacing = RowGap;
-            vlg.childAlignment = TextAnchor.UpperCenter;
-            vlg.childControlWidth = true; vlg.childForceExpandWidth = true;
-            vlg.childControlHeight = true; vlg.childForceExpandHeight = false;
-            listContentGo = content;
-
-            for (int i = 0; i < chars.Count; i++)
-            {
-                var row = Panel("Row_" + chars[i].id, content.transform, RowColor);
-                var le = row.AddComponent<LayoutElement>();
-                le.preferredHeight = RowH; le.minHeight = RowH;
-                var btn = row.AddComponent<Button>();
-                btn.targetGraphic = row.GetComponent<Image>();
-                int idx = i;
-                btn.onClick.AddListener(() => SelectIndex(idx));
-                var t = NewText("Text", row.transform, font, 24, TextColor, TextAnchor.MiddleLeft);
-                t.text = chars[i].name;
-                var trt = (RectTransform)t.transform;
-                trt.anchorMin = Vector2.zero; trt.anchorMax = Vector2.one;
-                trt.offsetMin = new Vector2(14, 0); trt.offsetMax = new Vector2(-10, 0);
-                rowImages.Add(row.GetComponent<Image>());
-                rowTexts.Add(t);
-            }
-            sv.viewport = vrt;
-            sv.content = crt;
+            var gridGo = new GameObject("CgCharaGridUi");
+            gridGo.transform.SetParent(transform, false);   // 组件挂在 viewer GO（画布的兄弟）
+            grid = gridGo.AddComponent<CgCharaGridUi>();
+            grid.Initialize(canvasGo.transform, data, font, OnGridCardClicked);
+            grid.OnBackClicked = PressBack;
         }
+
+        // 网格卡片点击 → 进鉴赏页（SelectChar 内部按 id 找全量列表下标，与筛选无关）
+        void OnGridCardClicked(int charId) => SelectChar(charId);
 
         void BuildSpineArea()
         {
             // 未选中提示（spine 区中心）：选中后隐藏；本区不放任何挡 spine 的 Graphic
-            hintLabel = NewText("Hint", canvasGo.transform, font, 30, HintColor, TextAnchor.MiddleCenter);
-            hintLabel.text = "← 从列表选择角色";
+            hintLabel = NewText("Hint", viewerRootGo.transform, font, 30, HintColor, TextAnchor.MiddleCenter);
+            hintLabel.text = "点按立绘会有反应";
             Anchor((RectTransform)hintLabel.transform,
                    new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f),
-                   new Vector2(ViewW - ListW, 80), SpineCenter);
+                   new Vector2(ViewW, 80), SpineCenter);
         }
 
-        // ================================================================ 显隐
+        // ================================================================ 显隐与双状态机
+        // Open → 网格页（spine 必须已释放）→ 点卡 → 鉴赏页（ShowChar 装载）→
+        // 鉴赏页返回 → 回网格页（ReleaseSpine 后再进别的角色不泄漏）→
+        // 网格页返回 → OnCloseRequested（Bootstrap：Close + 回首页）。
         public void Open()
         {
             if (IsHeadless || canvasGo == null || Visible) return;   // 已打开 = no-op（背景色别二次覆盖）
@@ -534,9 +516,8 @@ namespace TkfmPlayer
         {
             SaveBg();
             canvasGo.SetActive(true);
+            ShowGridPage();                  // 打开总是从网格页进（重开不回上次的鉴赏页）
             SyncSelectionUi();
-            if (listContentGo != null)
-                LayoutRebuilder.ForceRebuildLayoutImmediate((RectTransform)listContentGo.transform);
             for (int i = 0; i < SettleFrames; i++)
             {
                 LastLoadFrameYields++;
@@ -550,21 +531,56 @@ namespace TkfmPlayer
             if (IsHeadless || canvasGo == null || !Visible) return;   // 已关闭 = no-op（背景色别重复还原）
             // 分帧加载协程未跑完就被返回键关闭：Stop 掉并收掉悬挂 scope
             //（StopCoroutine 不跑迭代器 finally，必须显式 EndLoadScope 兜底）
-            if (loadRoutine != null) { StopCoroutine(loadRoutine); loadRoutine = null; }
-            EndLoadScope();
+            CancelLoadRoutine();
             canvasGo.SetActive(false);
+            grid?.Hide();
             ReleaseSpine();
             RestoreBg();
             Debug.Log("[TKFM] [chara] close");
         }
 
-        // 返回按钮的统一落点（Button.onClick / Bootstrap Esc / 冒烟共用）：
-        // 注入 OnCloseRequested 就交给外部（Bootstrap：Close + Home.Show），否则只 Close。
+        // 返回按钮的统一落点（鉴赏页返回 Button / 网格页返回 Button / Bootstrap Esc / 冒烟共用）：
+        //   筛选弹窗开着 → 只关弹窗（CgGallery.Update 的 Esc 口径）；
+        //   鉴赏页 → 回网格页（spine 释放）；
+        //   网格页 → 注入 OnCloseRequested（Bootstrap：Close + Home.Show），null 时只 Close。
         public void PressBack()
         {
+            if (grid != null && grid.IsFilterPopupOpen) { grid.CloseFilterPopup(); return; }
+            if (InViewerState) { BackToGrid(); return; }
             Debug.Log("[TKFM] [chara] back");
             if (OnCloseRequested != null) OnCloseRequested();
             else Close();
+        }
+
+        // ---- 页面切换（同画布两根节点的显隐；spine 只在鉴赏页存活）
+        void ShowGridPage()
+        {
+            if (viewerRootGo != null) viewerRootGo.SetActive(false);
+            grid?.Show();
+        }
+
+        void ShowViewerPage()
+        {
+            if (grid != null) grid.Hide();
+            if (viewerRootGo != null) viewerRootGo.SetActive(true);
+        }
+
+        // 鉴赏页 → 网格页：先停掉在途装载协程（StopCoroutine 不跑迭代器 finally，显式
+        // 收尾防悬挂 scope），再释放 spine —— 以「回网格后再进别的角色不泄漏」为准；
+        // 背景色保持深色（画布仍可见），Close 时才还原。
+        void BackToGrid()
+        {
+            Debug.Log("[TKFM] [chara] back-to-grid");
+            CancelLoadRoutine();
+            ReleaseSpine(keepSelection: true);   // 选中记录保留 → 网格卡选中态/复进同角色可用
+            ShowGridPage();
+            SyncSelectionUi();
+        }
+
+        void CancelLoadRoutine()
+        {
+            if (loadRoutine != null) { StopCoroutine(loadRoutine); loadRoutine = null; }
+            EndLoadScope();
         }
 
         // 背景色：Open 记旧值换深色、Close 还原（bgCamera 本来就是 SolidColor 清屏，
@@ -618,12 +634,14 @@ namespace TkfmPlayer
         // 之后的沉降帧 yield return null = 运行时分帧点 / 同步直通时被忽略。
         IEnumerator ShowCharWork(int id, int index)
         {
+            ShowViewerPage();               // 先切到鉴赏页（网格隐藏；失败路径再切回）
             if (actors == null)
             {
                 if (stage == null || stage.UiRoot == null)
                 {
                     Debug.LogWarning("[TKFM] [chara] stage/UiRoot 不可用，无法装载 spine");
-                    yield break;                    // 早退：ScopedSteps 的 finally 仍会 EndScope
+                    BackToGrid();           // 早退：ScopedSteps 的 finally 仍会 EndScope
+                    yield break;
                 }
                 actors = new CgActors(stage, stage.UiRoot) { LogFn = s => Debug.Log("[TKFM] [chara] " + s) };
             }
@@ -635,8 +653,8 @@ namespace TkfmPlayer
                 SpineLoaded = false;
                 SpineAnimationName = "";
                 spineTrans = null;
-                SyncSelectionUi();
-                yield break;                        // 早退：同上，finally 收尾
+                BackToGrid();               // 装载失败回网格页（不留无 spine 的空鉴赏页）
+                yield break;                // 早退：同上，finally 收尾
             }
 
             // 重活 ① 之后立刻插帧边界：这个阻塞帧的墙钟耗时体现在「下一帧」的
@@ -718,15 +736,18 @@ namespace TkfmPlayer
             return has ? acc : (Bounds?)null;
         }
 
-        void ReleaseSpine()
+        void ReleaseSpine(bool keepSelection = false)
         {
             actors?.ReleaseAll();      // 销毁实例（bundle 留在 SharedBundles，见头注释）
             actor = null;
             spineTrans = null;
             SpineLoaded = false;
             SpineAnimationName = "";
-            SelectedId = -1;
-            SelectedIndex = -1;
+            if (!keepSelection)
+            {
+                SelectedId = -1;
+                SelectedIndex = -1;
+            }
             ResetTouchState();
             SyncSelectionUi();
         }
@@ -748,11 +769,7 @@ namespace TkfmPlayer
 
         void SyncSelectionUi()
         {
-            for (int i = 0; i < rowImages.Count; i++)
-            {
-                if (rowImages[i] != null) rowImages[i].color = i == SelectedIndex ? RowSelColor : RowColor;
-                if (i < rowTexts.Count && rowTexts[i] != null) rowTexts[i].color = TextColor;
-            }
+            grid?.SetSelectedId(SelectedId);      // 网格卡选中态（最近返回/选中的卡）
             if (nameLabel != null)
                 nameLabel.text = SelectedIndex >= 0 && SelectedIndex < chars.Count ? chars[SelectedIndex].name : "";
             if (hintLabel != null) hintLabel.gameObject.SetActive(SelectedIndex < 0);
@@ -1083,8 +1100,7 @@ namespace TkfmPlayer
             crt.sizeDelta = new Vector2(w, h);
             crt.localPosition = Vector3.zero;
             Canvas.ForceUpdateCanvases();
-            if (listContentGo != null)
-                LayoutRebuilder.ForceRebuildLayoutImmediate((RectTransform)listContentGo.transform);
+            grid?.RebuildLayoutForEdit();   // 网格页时保证网格卡布局按新画布尺寸重算
 
             var rt = new RenderTexture(w, h, 24, RenderTextureFormat.ARGB32);
             cam.targetTexture = rt;
@@ -1166,8 +1182,8 @@ namespace TkfmPlayer
         void OnDestroy()
         {
             ReleaseSpine();
-            foreach (var t in texCache) if (t != null) DestroyNow(t);
-            texCache.Clear();
+            if (grid != null) DestroyNow(grid.gameObject);   // 组件 GO 上有缩略图/弹窗纹理缓存
+            grid = null;
             if (canvasGo != null) DestroyNow(canvasGo);
         }
     }

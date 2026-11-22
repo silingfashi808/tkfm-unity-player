@@ -1,17 +1,18 @@
-// 角色鉴赏（CgCharaViewerUi）edit-mode 冒烟：
+// 角色鉴赏（CgCharaViewerUi + CgCharaGridUi）edit-mode 冒烟：
 //   Unity.exe -batchmode -projectPath D:/Unity/exp/p3895 \
 //     -executeMethod CgCharaViewerSmoke.Run -logFile out/chara_smoke.log
 // 不依赖 Play Mode（同 CgHomeSmoke 口径）：CgCharaViewerUi 的构建/显隐/选择都是同步的。
 // 装配：CgHeadlessSession（PausedStart=true，savg10091 只跑到暂停点，不播完整剧本）
 // 提供 Data + Stage；boot 只借 Headless=false 标志位（edit-mode 不跑 Start）。
-// 断言：viewer 打开、列表条数 = gallery.json 角色数、初始未选中、选中装载 cb spine
-//（AVG_Idle / fit 缩放 / 位置不再是装载默认的屏外点）、切换销毁旧实例、未知 id 安全
-// no-op、关闭释放（bundle 留在 SharedBundles 进程缓存）、bgCamera 背景色还原、
-// PressBack 回调、CapturePng 出图（spine 是相机渲染不在 overlay 画布，出图只见 UI）。
-// spine 装载是真实 bundle 反序列化（cb10001/cb10002，走 CgStage.SharedBundles 进程缓存）。
+// 【2026-11-22 网格重构】旧 58 项中语义不变的保持原名原义；右侧文字列表相关断言改为
+// 网格口径（grid-*）：4 列 / 卡数 = 过滤后角色数 / 分批缩略图（窗口 25 → 手动泵 →
+// 驻留上限 40 → 恢复同步全量）/ 筛选弹窗（搜索、点属性、恢复默认）/ 点卡进鉴赏 /
+// 鉴赏页返回键回网格。spine 装载是真实 bundle 反序列化（cb10001/cb10002/cb10018/cb10023，
+// 走 CgStage.SharedBundles 进程缓存）。
 // 【2026-11-22 §10 触摸交互】分区命中/未命中（prefab Touch_00/01/02 真值多边形）、反应动画
 // 切换 + 播完回 AVG_Idle（AVG_Hit 兜底 / Act_11..12 分区优先）、语音缺失静默跳过（10023 空池）、
 // 连点 5 次特殊反应（Act_12）、TouchArea 底层、关页触摸复位；动画推进 PumpTouchFrame 手泵。
+// （命中点随重构后的立绘居中调整：SpineCenter (-118,-52) → (0,-52)。）
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -36,7 +37,7 @@ public static class CgCharaViewerSmoke
         GameObject bootGo = null;
         CgHeadlessSession session = null;
         CgCharaViewerUi viewer = null;
-        CgLoadingUi injectedLoading = null;   // 【2026-11-15】scope 注入实例（见 §9 断言）
+        CgLoadingUi injectedLoading = null;   // 【2026-11-15】scope 注入实例（见 §scope 断言）
         try
         {
             // ---- 装配：无头会话（PausedStart → StartScript 停在暂停点，只装数据/舞台不推进）
@@ -60,34 +61,46 @@ public static class CgCharaViewerSmoke
             viewer = CgCharaViewerUi.Create(boot, data, stage, CgPlayerBootstrap.LoadUiFont());
             Check("created", viewer != null && !viewer.IsHeadless && !viewer.Visible,
                   $"{viewer != null}/{viewer?.IsHeadless}/{viewer?.Visible}");
+            Check("grid-created", viewer.Grid != null && viewer.Grid.TotalChars == viewer.CharCount,
+                  $"{viewer.Grid != null}/{viewer.Grid?.TotalChars}");
 
             /* 【2026-11-15 通用加载 scope】edit-mode 无 PlayerLoop 时 scope 必须全程 no-op：
              * boot.Loading 恒为 null（Start 不跑），viewer.Loading 走 boot.Loading 回退，
-             * Open/ShowChar 的 ScopeLoading() 返回 null → Begin/End 都不登记、不抛异常，
-             * 下面 22 项既有选中装载断言的行为一字不变。 */
+             * Open/ShowChar 的 ScopeLoading() 返回 null → Begin/End 都不登记、不抛异常。 */
             Check("scope-editmode-not-playing", !Application.isPlaying, Application.isPlaying);
             Check("scope-noop-loading-null", viewer.Loading == null, viewer.Loading);
 
-            // ---- 1) Open：画布可见 + bgCamera 背景换成深色
+            // ---- 1) Open：画布可见 + bgCamera 背景换成深色 + 进网格页（spine 未装载）
             var bgBefore = stage.bgCamera.backgroundColor;
             viewer.Open();
             Check("open-visible", viewer.Visible, viewer.Visible);
             Check("open-bg-color-changed", stage.bgCamera.backgroundColor != bgBefore,
                   $"{bgBefore} -> {stage.bgCamera.backgroundColor}");
+            Check("open-lands-on-grid", viewer.GridVisible && !viewer.InViewerState && !viewer.SpineLoaded,
+                  $"{viewer.GridVisible}/{viewer.InViewerState}/{viewer.SpineLoaded}");
 
-            // ---- 2) 列表：条数 = gallery.json 角色数（212），行按钮一一对应；初始未选中
+            // ---- 2) 网格：一排 4 卡（GridLayoutGroup.constraintCount）+ 卡数 = 全量角色数（无筛选）
             Check("char-count", viewer.CharCount >= 200, viewer.CharCount + "（gallery.json chars）");
-            Check("list-buttons", viewer.ListButtonCount == viewer.CharCount,
-                  $"{viewer.ListButtonCount}/{viewer.CharCount}");
+            Check("grid-columns-4", viewer.Grid != null && viewer.Grid.ConstraintCount == 4,
+                  viewer.Grid?.ConstraintCount.ToString());
+            Check("grid-cards-all", viewer.Grid.CardCount == viewer.CharCount,
+                  $"{viewer.Grid.CardCount}/{viewer.CharCount}");
             Check("initial-unselected", viewer.SelectedId == -1 && !viewer.SpineLoaded
                   && viewer.SelectedLabel == "",
                   $"{viewer.SelectedId}/{viewer.SpineLoaded}/{viewer.SelectedLabel}");
 
-            // ---- 3) 选中第 0 个角色（10001 魔王巴尔）：装载 cb10001_0、AVG_Idle、适配完成
+            // ---- 2b) 缩略图同步直通（edit-mode 默认）：212 张全部解出、卡上有图
+            Check("grid-thumb-sync-all", viewer.Grid.ThumbTexCount >= 210 && viewer.Grid.CardsWithTexture >= 210,
+                  $"tex={viewer.Grid.ThumbTexCount} cards={viewer.Grid.CardsWithTexture}");
+
+            // ---- 3) 点卡进鉴赏（SelectIndex(0) = 10001 魔王巴尔）：装载 cb10001_0、AVG_Idle、
+            //         适配完成；网格隐藏、鉴赏页在前台
             viewer.SelectIndex(0);
             Check("select0-loaded", viewer.SpineLoaded && viewer.SpineRoot != null
                   && viewer.SelectedId > 0,
                   $"{viewer.SpineLoaded}/{viewer.SelectedId}");
+            Check("select0-grid-hidden", !viewer.GridVisible && viewer.InViewerState,
+                  $"{viewer.GridVisible}/{viewer.InViewerState}");
             Check("select0-anim-avg-idle", viewer.SpineAnimationName == "AVG_Idle",
                   viewer.SpineAnimationName + "（真值 CHAR_IDLE_NAME；Idle 会摘表情附件）");
             var sc = viewer.SpineLocalScale;
@@ -100,7 +113,7 @@ public static class CgCharaViewerSmoke
                   $"({pos.x:F0},{pos.y:F0})（装载默认在屏外 (2000,0)）");
             Check("select0-label", viewer.SelectedLabel.Length > 0, viewer.SelectedLabel);
 
-            // ---- 4) 切换到第 1 个角色：旧实例销毁（CgActors.Load 内部 ReleaseAll）、新实例装载
+            // ---- 4) 鉴赏页内切换到第 1 个角色：旧实例销毁（CgActors.Load 内部 ReleaseAll）、新实例装载
             var oldRoot = viewer.SpineRoot;
             int prevId = viewer.SelectedId;
             viewer.SelectIndex(1);
@@ -118,29 +131,106 @@ public static class CgCharaViewerSmoke
             Check("unknown-id-noop", viewer.SelectedId == curId && viewer.SpineLoaded,
                   $"{viewer.SelectedId}/{viewer.SpineLoaded}");
 
-            // ---- 6) PressBack：OnCloseRequested 注入回调（Bootstrap 落点：Close + Home.Show）
+            // ---- 6) 双层返回键：鉴赏页 Esc/返回 → 回网格页（spine 释放、卡选中态保留）；
+            //         网格页 Esc/返回 → OnCloseRequested（Bootstrap 落点：Close + Home.Show）
+            viewer.PressBack();
+            Check("back-viewer-to-grid", viewer.GridVisible && !viewer.SpineLoaded
+                  && viewer.SpineRoot == null && viewer.Visible,
+                  $"{viewer.GridVisible}/{viewer.SpineLoaded}/{viewer.SpineRoot == null}");
             bool backCalled = false;
             viewer.OnCloseRequested = () => { backCalled = true; viewer.Close(); };
-            viewer.PressBack();
-            Check("back-callback-closes", backCalled && !viewer.Visible, $"{backCalled}/{viewer.Visible}");
+            // 走网格页真实返回按钮（GridBtnBack → OnBackClicked → PressBack → OnCloseRequested）
+            var gridBackGo = GameObject.Find("GridBtnBack");
+            var gridBackBtn = gridBackGo != null ? gridBackGo.GetComponent<UnityEngine.UI.Button>() : null;
+            Check("grid-back-btn", gridBackBtn != null, gridBackGo != null ? gridBackGo.name : "null");
+            if (gridBackBtn != null) gridBackBtn.onClick.Invoke();
+            Check("back-grid-callback-closes", backCalled && !viewer.Visible, $"{backCalled}/{viewer.Visible}");
             Check("close-releases-spine", !viewer.SpineLoaded && viewer.SpineRoot == null
                   && viewer.SelectedId == -1,
                   $"{viewer.SpineLoaded}/{viewer.SpineRoot == null}/{viewer.SelectedId}");
             Check("close-bg-restored", stage.bgCamera.backgroundColor == bgBefore,
                   $"{stage.bgCamera.backgroundColor}（应还原 {bgBefore}）");
 
-            // ---- 7) 重开再选：装载路径可重复（bundle 走 SharedBundles 进程缓存）
+            // ---- 7) 重开再选：状态机复位到网格页、装载路径可重复（bundle 走 SharedBundles 进程缓存）
             viewer.Open();
+            Check("reopen-lands-on-grid", viewer.Visible && viewer.GridVisible && !viewer.SpineLoaded,
+                  $"{viewer.Visible}/{viewer.GridVisible}/{viewer.SpineLoaded}");
             viewer.SelectIndex(0);
             Check("reopen-reselect", viewer.Visible && viewer.SpineLoaded && viewer.SpineAnimationName == "AVG_Idle",
                   $"{viewer.Visible}/{viewer.SpineLoaded}/{viewer.SpineAnimationName}");
 
-            // ---- 8) 截图（人眼比对列表/标题/选中态；spine 由 UiCamera 渲染，不在 overlay 画布）
+            // ---- 8) 截图（人眼比对网格/鉴赏页；spine 由 UiCamera 渲染，不在 overlay 画布）
             var shot = "D:/Unity/exp/out/chara_smoke/chara_viewer.png";
             Check("capture-png", viewer.CapturePng(shot) && File.Exists(shot) && new FileInfo(shot).Length > 0,
                   shot);
+            viewer.PressBack();            // 回网格页（GameObject.Find 只认 active 对象，
+                                           // 下面的网格/弹窗断言需要 GridRoot 在场）
 
-            /* ---- 9) 通用加载 scope 接线（2026-11-15）：注入一个真实 CgLoadingUi 实例，
+            // ---- 9) 网格缩略图分批装载（P1 移植）：强制异步窗口路径 → 窗口 25 → 手动泵 →
+            //         远端滚动两轮后驻留 ≤ 40 → 恢复同步全量
+            viewer.Grid.ForceStripAsync = true;
+            viewer.Grid.ClearThumbCacheForTest();
+            viewer.Grid.ApplyFilter(0, 0, 0, "");          // 重建卡壳 → 首可见=0 的窗口入队
+            Check("grid-thumb-window-queued", viewer.Grid.ThumbPending == 25, viewer.Grid.ThumbPending.ToString());
+            Check("grid-thumb-not-all-loaded", viewer.Grid.ThumbTexCount == 0 && viewer.Grid.CardsWithTexture == 0,
+                  $"tex={viewer.Grid.ThumbTexCount} cards={viewer.Grid.CardsWithTexture}");
+            viewer.Grid.PumpStripForTest();
+            Check("grid-thumb-window-pumped",
+                  viewer.Grid.ThumbPending == 0 && viewer.Grid.ThumbTexCount == 25
+                  && viewer.Grid.CardsWithTexture == 25,
+                  $"pending={viewer.Grid.ThumbPending} tex={viewer.Grid.ThumbTexCount} cards={viewer.Grid.CardsWithTexture}");
+            viewer.Grid.ScrollGridForTest(100);
+            viewer.Grid.PumpStripForTest();
+            viewer.Grid.ScrollGridForTest(200);
+            viewer.Grid.PumpStripForTest();
+            Check("grid-thumb-resident-cap", viewer.Grid.ThumbTexCount <= 40, viewer.Grid.ThumbTexCount.ToString());
+            viewer.Grid.ForceStripAsync = false;
+            viewer.Grid.ApplyFilter(0, 0, 0, "");          // 恢复同步直通 → 重新解满
+            Check("grid-thumb-restore-sync", viewer.Grid.ThumbTexCount >= 210, viewer.Grid.ThumbTexCount.ToString());
+
+            // ---- 10) 筛选与搜索弹窗（CgGallery 弹窗逻辑的自包含复制）：开 → 搜索收窄 →
+            //          点属性收窄（水 41 人，与 CgGallerySmoke.filter-water 同真值）→ 恢复默认全量
+            Check("grid-popup-default-closed", !viewer.Grid.IsFilterPopupOpen);
+            viewer.Grid.OpenFilterPopup();
+            Check("grid-popup-opens", viewer.Grid.IsFilterPopupOpen);
+            Check("grid-popup-toggles",
+                  viewer.Grid.PopupKindCount == 5 && viewer.Grid.PopupPropCount == 5 && viewer.Grid.PopupRareCount == 4,
+                  $"{viewer.Grid.PopupKindCount}/{viewer.Grid.PopupPropCount}/{viewer.Grid.PopupRareCount}");
+            viewer.Grid.PopupSearch.text = "巴尔";   // InputField.text 走 SetText(sendCallback:true)
+                                                     // → onValueChanged 即用户输入路径（uGUI 源码口径）
+            Check("grid-popup-search-narrows",
+                  viewer.Grid.Query == "巴尔" && viewer.Grid.CardCount > 0 && viewer.Grid.CardCount < 212,
+                  $"q={viewer.Grid.Query} cards={viewer.Grid.CardCount}");
+            var resetBtn = GameObject.Find("BtnReset");
+            var resetB = resetBtn != null ? resetBtn.GetComponent<UnityEngine.UI.Button>() : null;
+            Check("grid-popup-reset-btn", resetB != null, resetBtn != null ? resetBtn.name : "null");
+            if (resetB != null) resetB.onClick.Invoke();
+            Check("grid-popup-reset-full",
+                  viewer.Grid.CardCount == 212 && viewer.Grid.Query == "",
+                  $"cards={viewer.Grid.CardCount} q='{viewer.Grid.Query}'");
+            var propGo = GameObject.Find("Prop_2");            // 弹窗属性节第 2 枚 = 水
+            var propBtn = propGo != null ? propGo.GetComponent<UnityEngine.UI.Button>() : null;
+            Check("grid-popup-prop-btn", propBtn != null, propGo != null ? propGo.name : "null");
+            if (propBtn != null) propBtn.onClick.Invoke();
+            Check("grid-popup-prop-narrows", viewer.Grid.CardCount == 41,
+                  viewer.Grid.CardCount + "（水属性 41 人，与图鉴 filter-water 同真值）");
+            viewer.Grid.CloseFilterPopup();
+            Check("grid-popup-closes", !viewer.Grid.IsFilterPopupOpen);
+            viewer.Grid.ApplyFilter(0, 0, 0, "");              // 还原全量，后续断言不背包袱
+
+            // ---- 11) 网格卡片真实点击 → 进鉴赏页（Button.onClick → SelectChar）
+            var cardGo = GameObject.Find("Card_10001");
+            var cardBtn = cardGo != null ? cardGo.GetComponent<UnityEngine.UI.Button>() : null;
+            Check("grid-card-btn", cardBtn != null, cardGo != null ? cardGo.name : "null");
+            if (cardBtn != null) cardBtn.onClick.Invoke();
+            Check("grid-card-click-enters-viewer",
+                  viewer.InViewerState && !viewer.GridVisible && viewer.SpineLoaded && viewer.SelectedId == 10001,
+                  $"{viewer.InViewerState}/{viewer.GridVisible}/{viewer.SpineLoaded}/{viewer.SelectedId}");
+            viewer.PressBack();                                // 回网格，后续段落从干净状态开始
+            Check("grid-back-from-card", viewer.GridVisible && !viewer.SpineLoaded,
+                  $"{viewer.GridVisible}/{viewer.SpineLoaded}");
+
+            /* ---- 12) 通用加载 scope 接线（2026-11-15）：注入一个真实 CgLoadingUi 实例，
              * 断言 Open / 换角色路径的 BeginScope/EndScope 成对、引用计数归零，且 edit-mode
              * 下（无 PlayerLoop、不显式 Tick）计时跨不过 0.3s → 不 Show/Hide、不改装载行为。
              * 不引入需要 PlayerLoop 的协程（同 CgLoadingSmoke 的显式 Tick 口径）。 */
@@ -197,25 +287,26 @@ public static class CgCharaViewerSmoke
 
             viewer.Loading = null;           // 解绑注入引用（finally 仍显式销毁注入实例的 GameObject）
 
-            /* ---- 10) 触摸交互（2026-11-22，仿原作首页看板娘；调研证据见
+            /* ---- 13) 触摸交互（2026-11-22，仿原作首页看板娘；调研证据见
              * work/tmp/agent_reports/task4_chara_touch.md）：分区命中/未命中、反应动画
              * 确实切换且播完回 AVG_Idle、语音缺失静默跳过、Act_NN 分区优先、连点 5 次特殊
              * 反应（UI_Home SPINE_CLICK_COUNT=5/TIME=3）、TouchArea 底层不透 UI、
-             * 关页触摸状态复位。动画推进用 PumpTouchFrame（animDt 口径手泵）。 */
+             * 关页触摸状态复位。动画推进用 PumpTouchFrame（animDt 口径手泵）。
+             * 命中点 = 立绘中心（重构后 SpineCenter=(0,-52)）。 */
             viewer.SelectIndex(0);           // 10001：cb10001_0（无 Act_NN → 反应回退 AVG_Hit；语音池 133 条）
             Check("t-select0-loaded", viewer.SpineLoaded && viewer.SelectedId == 10001,
                   viewer.SelectedId.ToString());
             Check("t-zones-from-prefab", viewer.TouchZonesFromPrefab && viewer.TouchZoneCount == 3,
                   $"{viewer.TouchZonesFromPrefab}/{viewer.TouchZoneCount}（prefab 真值 Touch_00/01/02）");
 
-            // 命中/未命中：fit 后立绘中心 ≈ (-118,-52)（SpineCenter），命中某分区；屏角远点未命中
-            int zoneCenter = viewer.TouchZoneAt(-118f, -52f);
+            // 命中/未命中：fit 后立绘中心 = (0,-52)（SpineCenter），命中某分区；屏角远点未命中
+            int zoneCenter = viewer.TouchZoneAt(0f, -52f);
             Check("t-zone-hit-center", zoneCenter >= 0 && zoneCenter <= 2, zoneCenter.ToString());
             int zoneMiss = viewer.TouchZoneAt(-350f, -790f);
             Check("t-zone-miss-corner", zoneMiss == -1, zoneMiss.ToString());
 
             // 反应：命中 → cb10001 无 Act_NN → AVG_Hit；ReactBusy；track0 当前动画确实切换
-            bool reacted = viewer.TouchReactAt(-118f, -52f);
+            bool reacted = viewer.TouchReactAt(0f, -52f);
             string curAnim0 = viewer.SpineSAnim?.state?.GetCurrent(0)?.Animation?.Name ?? "";
             Check("t-react-started", reacted && viewer.ReactBusy && viewer.LastReactAnimation == "AVG_Hit",
                   $"{reacted}/{viewer.ReactBusy}/{viewer.LastReactAnimation}");
@@ -224,7 +315,7 @@ public static class CgCharaViewerSmoke
                   $"{viewer.LastVoiceName}/{viewer.VoicePoolCount}（edit-mode 无 Audio → 静默跳过；10001 号段 133 条）");
 
             // 反应期间再点击：不重启（返回 false、ReactBusy 保持、动画名不变）
-            bool again = viewer.TouchReactAt(-118f, -52f);
+            bool again = viewer.TouchReactAt(0f, -52f);
             Check("t-react-busy-no-restart", !again && viewer.ReactBusy && viewer.LastReactAnimation == "AVG_Hit",
                   $"{again}/{viewer.ReactBusy}/{viewer.LastReactAnimation}");
 
@@ -237,7 +328,7 @@ public static class CgCharaViewerSmoke
 
             // 语音缺失：10023 无 (charID-9001) 号段 → 池空、命中反应照常、LastVoice 空、不报错
             viewer.SelectChar(10023);
-            bool r10023 = viewer.TouchReactAt(-118f, -52f);
+            bool r10023 = viewer.TouchReactAt(0f, -52f);
             for (int i = 0; i < 1800 && viewer.ReactBusy; i++) viewer.PumpTouchFrame(1f / 60f);
             Check("t-voice-missing-silent", viewer.SpineLoaded && viewer.SelectedId == 10023
                   && viewer.VoicePoolCount == 0 && r10023 && viewer.LastVoiceName == "",
@@ -269,16 +360,16 @@ public static class CgCharaViewerSmoke
 
             // 连点特殊反应：第 1 次命中起播（计数 1），3 次落在反应期（只计数不重启），
             // 播完（滚动窗口内）第 5 次命中 → 特殊 = 最高编号 Act_12，计数清零
-            int hitZone18 = viewer.TouchZoneAt(-118f, -52f);
+            int hitZone18 = viewer.TouchZoneAt(0f, -52f);
             Check("t-act-zone-hit-10018", hitZone18 >= 0, hitZone18.ToString());
-            bool h1 = viewer.TouchReactAt(-118f, -52f);
-            viewer.TouchReactAt(-118f, -52f);      // 反应在播：仅累计连点计数
-            viewer.TouchReactAt(-118f, -52f);
-            viewer.TouchReactAt(-118f, -52f);
+            bool h1 = viewer.TouchReactAt(0f, -52f);
+            viewer.TouchReactAt(0f, -52f);         // 反应在播：仅累计连点计数
+            viewer.TouchReactAt(0f, -52f);
+            viewer.TouchReactAt(0f, -52f);
             Check("t-special-busy-counting", h1 && viewer.ReactBusy && viewer.TouchHitCount == 4,
                   $"{h1}/{viewer.ReactBusy}/{viewer.TouchHitCount}");
             for (int i = 0; i < 1800 && viewer.ReactBusy; i++) viewer.PumpTouchFrame(1f / 60f);
-            bool h5 = viewer.TouchReactAt(-118f, -52f);
+            bool h5 = viewer.TouchReactAt(0f, -52f);
             Check("t-special-hit5", h5 && viewer.LastReactAnimation == "Act_12" && viewer.TouchHitCount == 0,
                   $"{h5}/{viewer.LastReactAnimation}/{viewer.TouchHitCount}");
             for (int i = 0; i < 1800 && viewer.ReactBusy; i++) viewer.PumpTouchFrame(1f / 60f);
@@ -286,7 +377,8 @@ public static class CgCharaViewerSmoke
                   && (viewer.SpineSAnim?.state?.GetCurrent(0)?.Animation?.Name == "AVG_Idle"),
                   viewer.SpineSAnim?.state?.GetCurrent(0)?.Animation?.Name ?? "");
 
-            // TouchArea 在场且位于画布最底层（顶栏/列表先收点击 → UI 点击不触发触摸分区）
+            // TouchArea 在场且位于容器最底层（顶栏先收点击 → UI 点击不触发触摸分区；
+            // 网格页时网格自身 Image 挡射线，点卡不触发 spine 触摸 —— 见 select0-grid-hidden）
             Check("t-touch-area-bottom", viewer.TouchAreaBottom, viewer.TouchAreaBottom);
 
             // 关页复位：分区清空、ReactBusy 收口
