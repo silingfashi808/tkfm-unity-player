@@ -19,9 +19,12 @@
 //   prop_1..5（UIicon_013..017 属性菱形）顶缘中央半压边；kind_1..5（UIicon_008..012
 //   职业菱形）底缘中央半压边；rare_r/sr/ssr 卡内右下角小字样（FitSize 23 高，
 //   CgGallery 卡口径）；card_choice（UIbak_035 九宫格）做选中态白色薄纱（最近返回卡）。
-//   网格几何：4 列 × cell 168×493（=242:710）+ 列/行距 8 + 边距 12 恰好铺满 720 逻辑宽；
-//   顶/底 padding 46 = 普通边距 12 + 半压边图标悬出量（33）+ 余量，避免首末行图标
-//   被 viewport 的 RectMask2D 裁掉。
+//   装饰框 card_deco.png（UIbak_046a 252×804 银色尖角框，游戏角色图鉴同款）——
+//   中央透明叠在立绘之上盖住帧缘，上下菱形嵌在框自带尖角里。此前误用 Battlebak_001
+//   红橙底板当卡框、立绘满铺把它盖住，才显得「UI 不全」。
+//   网格几何：4 列 × cell 168×493（=242:710）+ 列距 8 + 边距 12 恰好铺满 720 逻辑宽；
+//   行/列距必须分离：列距固定 8（铺满约束），行距 72（游戏截图换算见下）。
+//   顶/底 padding 46 = 普通边距 12 + 菱形半悬出量（29）+ 余量，避免首末行图标被裁。
 //
 // P1 缩略图分批装载（自 CgGallery.cs 移植，竖向网格改「首可见卡」驱动）：
 //   212 张 256×512 一次 LoadImage 会卡死十几秒（图鉴 P1 的原始动机），本页沿用同一套
@@ -88,16 +91,18 @@ namespace TkfmPlayer
         const float CellH = 493f;                    // 242:710 比例 → 168×710/242
         // 2026-11-24：游戏"角色图鉴"截图实测（864×1920，游戏 1242 逻辑宽）
         // 卡高≈530px、行距≈87px（≈卡高 16%）；播放器原行距仅 20~25px（≈4%），
-        // 且属性菱形顶缘悬出 33、职业菱形底缘悬出 33 → 相邻两行图标净重叠 58px。
-        // 游戏行距 87px 截图 ÷0.696(864/1242) = 125 游戏逻辑 → ×720/1242 = 72 播放器逻辑；
-        // 改 Gap=72（截图上 72×1.2=86px ≈ 游戏 87px），彻底消除 66px 图标悬出的跨行重叠。
-        // PadEdge=79（原 46 + 33 悬出）避免首末行图标被 RectMask2D 裁掉。
-        const float Gap = 72f;
+        // 且属性菱形顶缘悬出、职业菱形底缘悬出 → 相邻两行图标净重叠。
+        // 游戏行距 87px 截图 ÷0.696(864/1242) = 125 游戏逻辑 → ×720/1242 = 72 播放器逻辑。
+        // 关键：行距与列距必须分离！二者共用 Gap=72 时列方向 4×168+3×72+2×12=912>720，
+        // 首尾两列被挤出 viewport 裁掉。列距恒 8 保证铺满，行距单独取 72。
+        const float GapX = 8f;                       // 列距：4×168+3×8+2×12=720 恰好铺满（不可改）
+        const float GapY = 72f;                      // 行距：游戏截图换算 72，消除菱形跨行重叠
         const int PadSide = 12;                      // 左右/普通边距
-        const int PadEdge = 79;                      // 顶/底 = 46 + 半压边图标悬出 33
+        const int PadEdge = 46;                      // 顶/底 = 12 + 菱形半悬出量 + 余量
         // 卡内子件
         const float PortraitInset = 6f;              // 立绘内缩（帧缘留边；sprite 透明边 ≈6/242）
         const float EdgeIconSize = 66f;              // 属性/职业菱形（138 源图 → 卡宽 168 的 ~0.4）
+        const float DecoInsetX = -4f;                // 银色装饰框左右各外扩 4（252:804 → 168:493 对齐卡缘）
         const float RareWordH = 23f;                 // 稀有度字样高（CgGallery 卡口径）
         const float ChoiceExtend = 4f;               // 选中框外扩
 
@@ -389,7 +394,7 @@ namespace TkfmPlayer
             contentRt.anchoredPosition = Vector2.zero;
             grid = contentRt.GetComponent<GridLayoutGroup>();
             grid.cellSize = new Vector2(CellW, CellH);
-            grid.spacing = new Vector2(Gap, Gap);
+            grid.spacing = new Vector2(GapX, GapY);              // 列距 8 铺满 / 行距 72 防菱形跨行重叠
             grid.padding = new RectOffset(PadSide, PadSide, PadEdge, PadEdge);
             grid.childAlignment = TextAnchor.UpperCenter;
             grid.constraint = GridLayoutGroup.Constraint.FixedColumnCount;
@@ -486,6 +491,19 @@ namespace TkfmPlayer
             var tex = sync ? LoadThumbNow(id) : CachedThumb(id);
             if (tex != null) { raw.texture = tex; raw.color = Color.white; }
             else raw.color = StripPlaceholder;
+
+            // 银色尖角装饰框：UIbak_046a（游戏角色图鉴同款，中央透明）。叠在立绘之上
+            // 盖住立绘帧缘，露出游戏同款的金属框 + 上下尖角；菱形图标嵌在尖角里。
+            var decoGo = new GameObject("Deco", typeof(RectTransform), typeof(Image));
+            decoGo.transform.SetParent(rt, false);
+            var drt = (RectTransform)decoGo.transform;
+            Stretch(drt);
+            drt.offsetMin = new Vector2(DecoInsetX, 0);
+            drt.offsetMax = new Vector2(-DecoInsetX, 0);
+            var dimg = decoGo.GetComponent<Image>();
+            var dsp = LoadSpritePlain("gallery/ui/card_deco.png");
+            if (dsp != null) dimg.sprite = dsp;
+            dimg.raycastTarget = false;
 
             // 属性菱形：顶缘中央半压边（UIicon_013..017）
             var propTex = LoadTex("gallery/ui/prop_" + c.element + ".png");
@@ -710,7 +728,7 @@ namespace TkfmPlayer
             int rows = Mathf.CeilToInt(total / (float)Columns);
             float viewH = viewportRt != null && viewportRt.rect.height > 1f
                 ? viewportRt.rect.height : (ViewH - HeaderH);
-            int visibleRows = Mathf.Max(1, Mathf.CeilToInt(viewH / (CellH + Gap)));
+            int visibleRows = Mathf.Max(1, Mathf.CeilToInt(viewH / (CellH + GapY)));
             int maxFirstRow = Mathf.Max(0, rows - visibleRows);
             float norm = scroll != null ? Mathf.Clamp01(scroll.verticalNormalizedPosition) : 1f;
             int firstRow = Mathf.Clamp(Mathf.RoundToInt((1f - norm) * maxFirstRow), 0, maxFirstRow);
@@ -1178,7 +1196,7 @@ namespace TkfmPlayer
             int total = stripVis.Count;
             int rows = Mathf.CeilToInt(total / (float)Columns);
             float viewH = viewportRt != null && viewportRt.rect.height > 1f ? viewportRt.rect.height : (ViewH - HeaderH);
-            int visibleRows = Mathf.Max(1, Mathf.CeilToInt(viewH / (CellH + Gap)));
+            int visibleRows = Mathf.Max(1, Mathf.CeilToInt(viewH / (CellH + GapY)));
             int maxFirstRow = Mathf.Max(0, rows - visibleRows);
             int firstRow = Mathf.Clamp(firstCardIndex / Columns, 0, maxFirstRow);
             scroll.verticalNormalizedPosition = maxFirstRow > 0
