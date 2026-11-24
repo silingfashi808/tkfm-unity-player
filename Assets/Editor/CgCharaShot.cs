@@ -3,7 +3,7 @@
 //     -executeMethod CgCharaShot.Run -logFile out/chara_shot.log
 // 产物（2026-11-22 任务 B 收尾改双页面）：
 //   D:/Unity/exp/out/chara_smoke/chara_shot_grid.png    页 1 = 网格选人页
-//   D:/Unity/exp/out/chara_smoke/chara_shot_viewer.png  页 2 = 鉴赏页（cb10001_1、diff=1、zoom=1.5）
+//   D:/Unity/exp/out/chara_smoke/chara_shot_viewer.png  页 2 = 鉴赏页（cb10001_1、diff=2、zoom=1 contain-fit）
 //   D:/Unity/exp/out/chara_shot.json                    两页像素统计 + 断言
 //
 // 做法：CgHeadlessSession（PausedStart，同 CgCharaViewerSmoke 的装配）+ CgCharaViewerUi
@@ -13,14 +13,15 @@
 //
 // 页 1（Open 后不选人）：4 列卡带（GridLayoutGroup 真值 x 四等分带内各有非背景像素 = 卡框
 // +缩略图真的铺开）+ 顶部返回/筛选按钮带（白胶囊近白像素）。
-// 页 2（SelectIndex(0)→PressHanger(1)→PressClothBtn(diff≥1)→SetZoomForTest(1.5)，每步泵帧）：
+// 页 2（SelectIndex(0)→PressHanger(1)→PressClothBtn(diff≥1)→SetZoomForTest(1)，每步泵帧）：
 //   - 右缘衣架/束身衣、底部缩放条的像素存在性用 **A/B 差分**隔离：A = 全 UI，B = 隐藏
 //     右缘钮组+缩放条再渲一张（两 capture 之间不泵帧，spine 姿态不动）→ 差分像素只来自
-//     UI（zoom 1.5 下立绘横跨全屏，单张图的非背景统计会被 spine 污染，差分才是确定性证据）；
+//     UI（修2 contain-fit 立绘右缘 canvas x≈+320=screen 680，与右缘钮带 x≥586 重叠，
+//     单张图的非背景统计会被 spine 污染，差分才是确定性证据）；
 //   - 缩放条 Fill 蓝像素（#2EB9F8±容差；UIbak_001 实测纯白贴图 ×(0.18,0.729,0.973)
 //     → 成色即真值）；
-//   - spine 显示区非背景占比 + bbox：zoom 1.5 下立绘高 1823×1.5≈2735 > 1600 屏高 →
-//     bbox 上下顶满统计区 + 底缘条带仍有立绘像素 = 「底部截断是游戏本相」的可见证据。
+//   - spine 取景（2026-11-22 修2 新口径）：contain-fit + 居中 → 立绘整体可见（不顶满、
+//     不截断）、头顶不进顶栏、垂直居中于顶栏下空区（bounds 中心 = 画布 (0,-52)）。
 //
 // 图片查看禁令（工作区 AGENTS.md §0）：本诊断不人眼看图 —— 输出 PNG 给用户验收，
 // 程序侧打印/断言像素统计（背景 = bgCamera/GridRoot 的 #1A1521 ≈ (26,21,33)）。
@@ -123,18 +124,30 @@ public static class CgCharaShot
             result["grid"] = new { bandNonBgFrac = bandFracs, backWhite, filterWhite };
             UnityEngine.Object.DestroyImmediate(gridTex);
 
-            // ---- 页 2：鉴赏页（换装 cloth=1 → diff≥1 → zoom=1.5，每步泵帧）
+            // ---- 页 2：鉴赏页（换装 cloth=1 → diff≥1 → zoom=1 contain-fit，每步泵帧）
             viewer.SelectIndex(0);
             Check("viewer-selected", viewer.SpineLoaded && viewer.SpineSAnim != null,
                   $"{viewer.SpineLoaded}/{viewer.SpineSAnim != null}");
             Pump(viewer, 90);                       // AVG_Idle 推进 1.5s 到稳定待机循环
+            /* bounds 级口径（修2）：尺寸 ≤ 可视区（±2 容差）+ 盒心 ±80（与像素级
+             * spine-vcentered-below-topbar 同容差）。定位后的 ±1 精确居中由冒烟
+             * select0-bounds-centered 在装载即刻断言（本图先泵 90 帧待机 —— AVG_Idle 姿态
+             * 变化使 mesh bounds 盒心自然漂移，2026-11-23 实测 90 帧后 (-39,-64)、diff=1
+             * 换肤后 (-65,-69)，均为 Spine 逐帧 bounds 固有行为，非摆位误差）。 */
+            var sbLoad = UnionBoundsOf(viewer.SpineRoot);
+            Check("spine-bounds-fit", sbLoad.HasValue
+                  && Mathf.Abs(sbLoad.Value.center.x) < 80f && Mathf.Abs(sbLoad.Value.center.y + 52f) < 80f
+                  && sbLoad.Value.size.x <= 642f && sbLoad.Value.size.y <= 1418f,
+                  sbLoad.HasValue
+                      ? $"size={sbLoad.Value.size.x:F0}×{sbLoad.Value.size.y:F0} center=({sbLoad.Value.center.x:F1},{sbLoad.Value.center.y:F1}) ≈(0,-52)±80（90 帧后）"
+                      : "bounds 不可用");
             viewer.PressHanger(1);                  // cb10001_1
             Pump(viewer, 30);
-            viewer.PressClothBtn();                 // diff 0→1（Lv1）
+            viewer.PressClothBtn();                 // diff 1→2（Lv2；2026-11-23 无 0 档，装载即 Lv1）
             Pump(viewer, 15);
             Check("viewer-cloth-diff-zoom", viewer.CurrentCloth == 1 && viewer.CurrentDiff >= 1,
                   $"cloth={viewer.CurrentCloth} diff={viewer.CurrentDiff}");
-            viewer.SetZoomForTest(1.5f);
+            viewer.SetZoomForTest(1f);              // 修2 口径：默认 contain-fit（zoom=1）出图
             Pump(viewer, 30);
 
             var texA = Capture(stage, canvas, uiCam, w, h);            // A = 全 UI
@@ -154,18 +167,22 @@ public static class CgCharaShot
             var pxA = texA.GetPixels32();
             var pxB = texB.GetPixels32();
 
-            // 右缘按钮列（A/B 差分；screenY = canvasY + 800，衣架 canvasY=270/160/50 ±35、
-            // 束身衣 canvasY=-70 ±40；x = 画布 [226,342]/[261,342] → screen [586,702]/[621,702]）
-            int h1 = DiffCount(pxA, pxB, w, 586, 1035, 702, 1105);
-            int h2 = DiffCount(pxA, pxB, w, 586, 925, 702, 995);
-            int h3 = DiffCount(pxA, pxB, w, 586, 815, 702, 885);
-            int clothBand = DiffCount(pxA, pxB, w, 621, 690, 702, 770);
+            // 右缘按钮列（A/B 差分；screen x = 画布x+360、screenY = canvasY+800。修1 真值：
+            // 钮 pivot=中心、中心距右缘 76 → 图像系 x=644；衣架 canvasY=268/161/54 →
+            // screenY 1068/961/854（Icon 83×60 @ (0,3.5) + 数字 16×42 @ (23,21)）；
+            // 束身衣 canvasY=-54 → 746（Icon 64×64 @ (6,3.5)，档位数字在其下 y≈709））
+            int h1 = DiffCount(pxA, pxB, w, 598, 1036, 692, 1116);
+            int h2 = DiffCount(pxA, pxB, w, 598, 929, 692, 1009);
+            int h3 = DiffCount(pxA, pxB, w, 598, 822, 692, 902);
+            int clothBand = DiffCount(pxA, pxB, w, 610, 682, 692, 786);
             Check("viewer-hanger-bands", h1 > 60 && h2 > 60 && h3 > 60,
                   $"diff h1={h1} h2={h2} h3={h3}（衣架 1/2/3 像素，A/B 差分）");
             Check("viewer-cloth-band", clothBand > 60, $"diff={clothBand}（束身衣 Icon+档位数字）");
-            // 底部缩放条（x 96..624、y 28..92）差分 + Fill 蓝（#2EB9F8=(46,185,248) ±28）
-            int zoomBand = DiffCount(pxA, pxB, w, 96, 28, 624, 92);
-            int fillBlue = ColorCount(pxA, w, 193, 28, 527, 92, 46, 185, 248, 28);
+            // 底部缩放条（修4 真值：Zoom 组 y=-586 → screenY 214±32；滑条 348 宽 → x 186..534、
+            // ±钮 63 @ canvas ±232 → x 96.5..159.5 / 560.5..623.5）差分 + Fill 蓝
+            //（#2EB9F8=(46,185,248) ±28；zoom=1 → normalized 0.25 → Fill x≈194..277、高 8）
+            int zoomBand = DiffCount(pxA, pxB, w, 90, 178, 630, 250);
+            int fillBlue = ColorCount(pxA, w, 190, 205, 530, 224, 46, 185, 248, 28);
             Check("viewer-zoom-band", zoomBand > 500, $"diff={zoomBand}（滑条+±钮）");
             Check("viewer-fill-blue", fillBlue > 200,
                   $"{fillBlue} 像素 ≈#2EB9F8±28（Fill = UIbak_001×(0.18,0.729,0.973)）");
@@ -173,18 +190,33 @@ public static class CgCharaShot
             int quiet = DiffCount(pxA, pxB, w, 0, 600, 300, 1000);
             Check("viewer-quiet-region-clean", quiet < 200, $"diff={quiet}（无 UI 区不受钮组显隐影响）");
 
-            // spine 统计（用 B 图避开 UI）：统计区 x ∈ [0,560)、y ∈ [110,1490)（避开顶栏
-            // y≥1496 与右缘钮列 x≥586；zoom bar y<110 已让开）。zoom 1.5 下立绘
-            // 1823×1.5≈2735 > 1600 屏高 → bbox 上下顶满统计区 + 底缘条带（y<24）仍有
-            // 立绘像素 = 底部截断（游戏本相）。
-            var sp = NonBgStats(pxB, w, 0, 110, 560, 1490, bgC, 12);
-            int bottomStrip = NonBgStats(pxB, w, 0, 0, 560, 24, bgC, 12).nonBg;
+            // spine 取景统计（修2 新口径）：用 B 图避开右缘钮/缩放条 UI（B 已 SetActive(false)
+            // 那组钮，故统计区可放开到全宽）。统计区 y ∈ [110,1420)：顶栏 y≥1496、名字 Text
+            // 带 image y≈1434..1486（顶栏正下方，fit 后不再被全屏立绘吞掉）都排除在外。
+            // contain-fit + 居中 → 立绘整体可见（bounds ⊆ 可视区 640×1416 @ 画布 (0,-52)），
+            // 像素 bbox 不顶满、不截断。
+            var sp = NonBgStats(pxB, w, 0, 110, 720, 1420, bgC, 12);
             Check("spine-painted", sp.frac > 0.02f && sp.frac < 0.85f && sp.maxX >= 0,
                   $"nonBg={sp.frac:P1} bbox=[{sp.minX},{sp.minY},{sp.maxX},{sp.maxY}]");
-            Check("spine-bbox-over-100pct-screen", sp.minY <= 112 && sp.maxY >= 1487,
-                  $"bbox y [{sp.minY},{sp.maxY}] 顶满统计区（立绘高 2735 ≈171% 屏高，被屏裁剪）");
-            Check("spine-bottom-truncated", bottomStrip > 200,
-                  $"{bottomStrip} 非背景像素 @ y<24（立绘延伸出屏底 = 底部截断）");
+            // 整体可见：bbox 全落在屏内且不进顶栏（可视区画布 y ∈ [-760,656] → screen
+            // y ∈ [40,1456]，上下各留 2px AA 容差；fit 基准 ≤1 → 立绘绝不超出该带。
+            // maxY 上限 1458 高于统计区顶 1419，防的是将来统计区放宽后的回归）
+            Check("spine-bbox-fully-visible",
+                  sp.minX >= 2 && sp.maxX <= 718 && sp.minY >= 38 && sp.maxY <= 1458,
+                  $"bbox=[{sp.minX},{sp.minY},{sp.maxX},{sp.maxY}] ⊂ [2,718]×[38,1458]（整体可见、不顶满不截断）");
+            // 垂直居中于顶栏下空区：bounds 中心 = 画布 (0,-52) → screen y 748；像素 bbox 含
+            // 透明留白/姿势差异，放宽 ±80（bounds 级精确口径见 spine-bounds-fit）。
+            float cy = (sp.minY + sp.maxY) / 2f;
+            Check("spine-vcentered-below-topbar", Mathf.Abs(cy - 748f) < 80f,
+                  $"bbox y 中心 {cy:F0} ≈ 748（SpineCenter(0,-52) 折算 screen y）");
+            // 换肤（diff≥1）后只断言尺寸仍在可视区内：SetCharSkin 只换附件不动摆位，
+            // 盒心自然漂移（精确居中已在装载态 spine-bounds-fit 断言）。
+            var sb = UnionBoundsOf(viewer.SpineRoot);
+            Check("spine-bounds-size-after-diff", sb.HasValue
+                  && sb.Value.size.x <= 642f && sb.Value.size.y <= 1418f,
+                  sb.HasValue
+                      ? $"size={sb.Value.size.x:F0}×{sb.Value.size.y:F0}（换肤后 ≤ 可视区 640×1416）"
+                      : "bounds 不可用");
 
             Debug.Log("[chara-shot] viewer -> chara_shot_viewer.png");
             WritePng(texA, "D:/Unity/exp/out/chara_smoke/chara_shot_viewer.png");
@@ -195,7 +227,14 @@ public static class CgCharaShot
                 zoomBandDiff = zoomBand,
                 fillBluePixels = fillBlue,
                 quietRegionDiff = quiet,
-                spine = new { nonBgFrac = sp.frac, bbox = new[] { sp.minX, sp.minY, sp.maxX, sp.maxY }, bottomStripNonBg = bottomStrip },
+                spine = new
+                {
+                    nonBgFrac = sp.frac,
+                    bbox = new[] { sp.minX, sp.minY, sp.maxX, sp.maxY },
+                    bounds = sb.HasValue
+                        ? new[] { sb.Value.size.x, sb.Value.size.y, sb.Value.center.x, sb.Value.center.y }
+                        : null,
+                },
             };
 
             UnityEngine.Object.DestroyImmediate(texA);
@@ -284,6 +323,24 @@ public static class CgCharaShot
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
         File.WriteAllBytes(path, tex.EncodeToPNG());
+    }
+
+    // Renderer bounds 并集（CgCharaViewerSmoke 同款）：修2 bounds 级取景断言用
+    //（UiRoot 下 1 世界单位 = 1 画布像素；screen x = 画布 x + 360、screen y = 画布 y + 800）。
+    static Bounds? UnionBoundsOf(GameObject root)
+    {
+        if (root == null) return null;
+        Bounds acc = default;
+        bool has = false;
+        foreach (var r in root.GetComponentsInChildren<Renderer>(true))
+        {
+            if (r == null || !r.enabled) continue;
+            var b = r.bounds;
+            if (b.size.x <= 0f && b.size.y <= 0f) continue;
+            if (!has) { acc = b; has = true; }
+            else acc.Encapsulate(b);
+        }
+        return has ? acc : (Bounds?)null;
     }
 
     struct RegionStat { public float frac; public int nonBg, minX, minY, maxX, maxY; }

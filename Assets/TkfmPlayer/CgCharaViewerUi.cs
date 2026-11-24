@@ -1,6 +1,10 @@
 // 角色鉴赏（CgCharaViewerUi）—— 首页「角色鉴赏」按钮的 demo（2026-11-14；
 // 2026-11-22 界面重构：右侧文字列表退场，改为全屏角色网格选人页 + 鉴赏页双状态；
-// 2026-11-22 任务 B 鉴赏页增强：原样显示 + 换装/暴露度/手动缩放/拖动，见下）。
+// 2026-11-22 任务 B 鉴赏页增强：换装/暴露度/手动缩放/拖动；
+// 2026-11-22 五项修正：①右缘钮对齐游戏序列化真值（pivot=中心、中心距右缘 76）
+// ②默认摆位改 contain-fit 居中（废「原样 scale=1」—— 实测 1432×1823 占满全屏）
+// ③换装/暴露度/缩放状态不跨角色保留 ④缩放滑条对齐游戏（6px 细轨道 + 35 白圆钮）
+// ⑤新增双指捏合缩放入口，见下与各函数前注释）。
 //
 // 定位：角色 spine 待机鉴赏页。两个状态在同一画布（sortingOrder=1050）内切换：
 //   1) 网格页（GridRoot，CgCharaGridUi 全屏窗口）：一排 4 个角色缩略图卡、上下滑动，
@@ -12,23 +16,34 @@
 // OnCloseRequested（Bootstrap 注入 = Close + 回首页）。
 // 明确不做：游戏式「全部/已获得/未获得」标签页、闲置自动 PlayDefaultInteract。
 //
-// /* 2026-11-22 任务 B（单角色鉴赏增强，真值 = dump.cs UI_ChaInfo TypeDefIndex 805） */
-//   - 原样显示：立绘按装载原尺寸显示（localScale 基准 (1,1,1)），**没有 FitSpine 的
-//     自动缩放**——cb 立绘 ≈119% 屏高、底部截断是游戏本相（CgActors.cs 头注释）；
-//     装载后只平移：Renderer bounds 中心 → SpineCenter(0,-52)。
+// /* 2026-11-22 任务 B + 五项修正（真值 = dump.cs UI_ChaInfo TypeDefIndex 805 + uis.bundle
+//    序列化取证 work/tmp/chara_grpass_dump.py，任务书 work/tmp/agent_reports/viewer_fix_briefs_2026-11-22.md） */
+//   - 默认摆位（修2）：contain-fit 居中——baseScale=min(1, min((720-80)/bw,(1600-104-80)/bh))，
+//     localScale=(baseScale×zoomFactor)，bounds 中心平移 → SpineCenter(0,-52)（顶栏下空区
+//     中心）。推断项：游戏 SPINE_DEFAULT_SCALE 是 readonly ctor 赋值、静态不可得；旧「原样
+//     scale=1」实测立绘 1432×1823（宽 2 倍屏）占满全屏裁切，已废。
 //   - 换装：右缘竖排 3 衣架钮（= 游戏 BtnR1/R2/R3）切 cb<id>_<cloth>（cloth=0/1/2）。
 //     可用性 = CgActors.HasClothPrefab（缺变体灰+锁不可点）；换装重跑 ShowChar 等价流程
 //     （对齐游戏 CheckDiffCloth：重建触摸分区、回放当前 diff（新骨架缺档回 0）、
-//     保持 zoom、平移复位居中）；换角色 = 全部复位（cloth 保持、diff=0、zoom=1）。
-//   - 暴露度：束身衣钮（= 游戏 BtnCloth）循环 SetCharSkin default→Lv1→Lv2→Lv3→default
-//     （档位 0..3，按钮显数字、>0 提亮；Lv3 马赛克网格由 SetCharSkin 内部 B2 清理）。
-//   - 缩放：底部 ZoomOut − 滑条 − ZoomIn；SPINE_MIN/MAX_SIZE=0.5/2.5、步进
-//     SPINE_SCALE_OFFSET=0.1、默认 1.0；缩放写 transChar.localScale=(z,z,1)。
+//     保持 zoom、重定 fit 基准复位居中）。
+//   - 状态生命周期（修3）：换角色 = cloth/diff/zoom 全部复位 0/0/1、装载恒 _0 变体；
+//     同角色换装的 diff 回放是游戏 CheckDiffCloth 口径，保留。
+//   - 暴露度：束身衣钮（= 游戏 BtnCloth）循环 SetCharSkin Lv1→Lv2→Lv3→Lv1（2026-11-23：
+//     无 0 档、按钮无数字——游戏 BtnCloth 序列化真值无 Text 子节点；装载即首档 Lv1、
+//     缺档顺延；Lv3 马赛克网格由 SetCharSkin 内部 B2 清理）。
+//   - 缩放：底部 ZoomOut − 滑条 − ZoomIn + 双指捏合（修5，播放器新增入口；游戏无捏合）；
+//     zoomFactor 语义 = 相对 fit 基准的乘数，SPINE_MIN/MAX_SIZE=0.5/2.5、步进
+//     SPINE_SCALE_OFFSET=0.1、默认 1.0 真值不变。
+//   - UI 几何（修1/修4）：右缘 4 钮 anchor=右缘、pivot=中心、中心距右缘 131×0.5797=76
+//     （旧 pivot=(1,0.5)+W/2 写法使衣架/束身衣差 35px，废）；衣架 y=268/161/54、束身衣
+//     y=-54；Icon/数字/锁按序列化真值定矩形（见 BuildSideControls 注释）；Zoom 组距底
+//     360×0.5952=214（y=-586，旧 -740 偏低已废）；滑条 348×35 = 细轨道（高 6/8，Simple
+//     拉伸防 9-slice border 越界）+ 35×35 白圆钮（slider_handle.png=UIbak_026 白圆）。
 //   - 拖动：TouchArea 按下→位移 >10 画布像素判定拖动（抑制本次点击触摸反应），
 //     实时平移 transChar 并按游戏 DRAG_MIN/MAX 真值钳制——口径为「相对居中基线的偏移
 //     包络」（±860/−870..+2070 游戏 UI 像素；localPosition 就是游戏 UI 像素值，画布像素
-//     位移 ÷UiK 换算。不用绝对值钳的原委见 ApplyDrag 注释：原样 scale=1 的居中基线
-//     （cb10001 y≈-1596）本就在 -870 之外，绝对钳会让首次拖动瞬移立绘）。
+//     位移 ÷UiK 换算。不用绝对值钳的原委见 ApplyDrag 注释：居中基线无真值保证落在界内，
+//     绝对钳会让首次拖动瞬移立绘）。pinch 与 pan 互斥（见 PinchStep 注释）。
 //
 // 装载复用 CgActors（游戏 GSpineMgr.CreateSpineChar 的一比一等价物），原因：
 //   bundle 加载（剥 1 字节前缀 + CgStage.SharedBundles 进程缓存）、prefab 缺失兜底
@@ -118,7 +133,8 @@ namespace TkfmPlayer
         // spine 显示区（逻辑单位，UiRoot 画布中心为原点：x∈[-360,360] y∈[-800,800]）
         //   2026-11-22 重构：右侧 236px 列表删除 → 立绘居中（x=0）；
         //   顶栏占顶部 104 → 空区 y ∈ [-800, 696]，中心 -52。
-        //   2026-11-22 任务 B：原样显示（无 FitSpine 缩放），SpineCenter 只作平移落点。
+        //   2026-11-22 修2：SpineCenter = 顶栏下空区中心，是 contain-fit 缩放后 bounds 中心
+        //   的平移落点（见 PositionSpine 注释）。
         static readonly Vector3 SpineCenter = new Vector3(0f, -52f, 0f);
         // 配色（近黑紫底 + 淡蓝点缀，与首页背景色系一致）
         static readonly Color BarColor = new Color(0.10f, 0.08f, 0.13f, 0.92f);
@@ -153,17 +169,26 @@ namespace TkfmPlayer
         const float DragMaxY = 2070f;          // DRAG_MAX_Y
         const float DragThresholdCanvas = 10f; // 位移阈值（画布像素）：>10 判定拖动并抑制点击
 
-        // ---- 右缘钮组 / 底部缩放条几何（游戏 1242×2688 真值 × 宽比 0.58 ≈ 720 画布，
-        //      任务允许 ±20px 微调；右缘竖排 / 底部横条结构不变）
-        const float SideMarginX = 18f;         // 右缘钮右边缘内缩
-        const float HangerW = 116f, HangerH = 70f;     // BtnR1/R2/R3 200×120
-        const float ClothW = 81f, ClothH = 81f;        // BtnCloth 140×140
-        const float HangerY0 = 270f, HangerGap = 110f; // 衣架 y=+270/+160/+50
-        const float ClothY = -70f;                     // 束身衣 y=-90→-70
-        const float ZoomY = -740f;                     // 缩放条 y（底部居中）
+        // ---- 右缘钮组 / 底部缩放条几何（2026-11-22 修1/修4：游戏 UI_ChaInfo/GrpView 序列化
+        //      真值 1242×2688，x×0.5797(=720/1242)、y×0.5952(=1600/2688) 换算到 720×1600 画布；
+        //      右缘钮 pivot=中心、中心距右缘 131→76，见 BuildSideControls/BuildZoomBar 注释）
+        const float SideCenterX = 76f;         // 右缘钮中心距右缘（131×0.5797；ap.x=-76，pivot=中心）
+        const float HangerW = 116f, HangerH = 70f;     // BtnR1/R2/R3 200×120（点击热区）
+        const float ClothW = 81f, ClothH = 81f;        // BtnCloth 140×140（热区；视觉=140×1.2）
+        const float HangerY0 = 268f, HangerGap = 107f; // 衣架 y=450/270/90 → 268/161/54
+        const float ClothY = -54f;                     // 束身衣 y=-90 → -54
+        const float HangerIconW = 83f, HangerIconH = 60f;  // BtnR*.Icon 110×80×1.3
+        const float HangerNumW = 16f, HangerNumH = 42f;    // BtnR*.Text 28×72
+        const float HangerLockW = 40f, HangerLockH = 47f;  // BtnR*.Lock 86×102×0.8
+        const float ClothIconW = 64f, ClothIconH = 64f;    // BtnCloth.Icon 110×110
+        const float ZoomY = -586f;                     // Zoom 组 ap y（距底 360×0.5952=214 → -586）
         const float ZoomBtnX = 232f;                   // ZoomOut/In x=±400（±232）
-        const float ZoomBtnSize = 63f;                 // ZoomIn/Out 108×108
-        const float SliderW = 350f, SliderH = 36f;     // Slider 600×60
+        const float ZoomBtnSize = 63f;                 // ZoomIn/Out 108×108×1.2
+        const float ZoomIconW = 53f, ZoomIconH = 51f;  // ZoomIn/Out Icon 76×74×1.2
+        const float SliderW = 348f, SliderH = 35f;     // Slider 600×60
+        const float SliderTrackH = 6f;                 // Background 细条高（真值 sizeDelta.y=10）
+        const float SliderFillH = 8f;                  // Fill 细条高（Fill Area 带高）
+        const float SliderHandleSize = 35f;            // Handle 宽（真值 sizeDelta.x=60）
         // ---- 触摸手感常量（UI_Home 真值：dump.cs TypeDefIndex 1172）
         const float TouchSpecialWindowSec = 3f;       // SPINE_CLICK_TIME：连点窗口
         const int TouchSpecialCount = 5;              // SPINE_CLICK_COUNT：触发特殊反应的连点数
@@ -190,6 +215,9 @@ namespace TkfmPlayer
         public GameObject SpineRoot => actor != null ? actor.Root : null;
         public Spine.Unity.SkeletonAnimation SpineSAnim => actor != null ? actor.SAnim : null;
         public Vector3 SpineLocalScale => spineTrans != null ? spineTrans.localScale : Vector3.zero;
+        /// <summary>contain-fit 基准缩放（最近一次 PositionSpine 所定，≤1；bounds 不可用回 1）。
+        /// localScale = SpineBaseScale × ZoomFactor（2026-11-22 修2 口径；冒烟按此对账）。</summary>
+        public float SpineBaseScale => baseScale;
         public Vector3 SpineLocalPosition => spineTrans != null ? spineTrans.localPosition : Vector3.zero;
 
         // ---- 网格页 / 鉴赏页双状态（2026-11-22 重构）
@@ -229,16 +257,17 @@ namespace TkfmPlayer
         public Action OnCloseRequested;
 
         // ---- 换装 / 暴露度 / 缩放 / 拖动（2026-11-22 任务 B；冒烟与诊断只读钩子 + 测试驱动）
-        /// <summary>当前 cloth 变体（0..2；换角色保持、新角色缺该变体回 0）。</summary>
+        /// <summary>当前 cloth 变体（0..2；修3：换角色复位 0，同角色换装经 ChangeClothWork 更新）。</summary>
         public int CurrentCloth => currentCloth;
-        /// <summary>暴露度档位（0=default、1..3=Lv1..Lv3；换角色复位 0）。</summary>
+        /// <summary>暴露度档位（2026-11-23：1..3=Lv1..Lv3 循环档、无 0 档，装载即首档；
+        /// 0 = 骨架没有任何 Lv 档时的兜底态，不进循环）。</summary>
         public int CurrentDiff => currentDiff;
-        /// <summary>手动缩放（UI_ChaInfo SPINE_MIN/MAX_SIZE 钳制；基准 1 = 原样）。</summary>
+        /// <summary>手动缩放乘数（UI_ChaInfo SPINE_MIN/MAX_SIZE 钳制；乘在 contain-fit 基准上，1 = fit 基准）。</summary>
         public float ZoomFactor => zoomFactor;
         /// <summary>当前角色的可用衣架数（cb&lt;id&gt;_0/_1/_2 中实际存在的变体数）。</summary>
         public int ClothCount { get { int n = 0; for (int i = 0; i < 3; i++) if (hangerAvail[i]) n++; return n; } }
-        /// <summary>当前骨架实际存在的暴露度档位数（cb10001 取证 4）。</summary>
-        public int AvailableDiffCount => SpineLoaded ? (actors != null ? actors.AvailableSkins(10).Count : 0) : 0;
+        /// <summary>当前骨架实际存在的可循环暴露度档位数（1..3；cb10001 取证 3，0=default 不算）。</summary>
+        public int AvailableDiffCount => SpineLoaded && actors != null ? DiffStates().Count : 0;
         /// <summary>底部缩放滑条（冒烟双向同步断言：拖滑条 → ZoomFactor）。</summary>
         public UnityEngine.UI.Slider ZoomSlider => zoomSlider;
         /// <summary>衣架可用性（false = 缺变体，UI 已置灰加锁不可点）。</summary>
@@ -272,6 +301,14 @@ namespace TkfmPlayer
             dragActive = true;
             ApplyDrag(spineTrans.localPosition, new Vector2(dxCanvas, dyCanvas));
         }
+
+        /// <summary>edit-mode 冒烟驱动：双指捏合缩放（与 OnDrag 双指分支完全共用 PinchStep
+        /// 核心，2026-11-22 修5）。首次调用建立基线（pinchStartDist=startDist、
+        /// pinchStartZoom=当前 zoomFactor），其后按 curDist/pinchStartDist 比例驱动 SetZoom
+        ///（钳 0.5–2.5 + ApplyZoom + 滑条同步）；进入 pinch 即置 dragSuppressClick = 捏合后
+        /// 一次点击被吞（与真实双指 pinch 同口径）。edit-mode 无 Input、无法构造双指
+        /// PointerEventData，故由冒烟直调。</summary>
+        public void PinchZoomForTest(float startDist, float curDist) => PinchStep(startDist, curDist);
 
         /// <summary>冒烟驱动：TouchArea 点击的落点处理（OnPointerClick 命中后的同一路径，
         /// 含拖动抑制检查；edit-mode 无 Input 无法走 ExecuteEvents）。</summary>
@@ -431,15 +468,15 @@ namespace TkfmPlayer
 
         // ---- 换装 / 暴露度 / 缩放 / 拖动内部状态（2026-11-22 任务 B）
         int currentCloth;                       // 当前 cloth 变体（0..2）
-        int currentDiff;                        // 暴露度档位（0..3）
-        float zoomFactor = 1f;                  // 手动缩放（基准 1=原样）
+        int currentDiff;                        // 暴露度档位（1..3 循环；0=骨架无 Lv 档的兜底，2026-11-23）
+        float zoomFactor = 1f;                  // 手动缩放乘数（SPINE_MIN/MAX 口径 0.5..2.5）
+        float baseScale = 1f;                   // contain-fit 基准（最近一次 PositionSpine 所定；2026-11-22 修2）
         readonly bool[] hangerAvail = new bool[3];
         readonly Button[] hangerButtons = new Button[3];
         readonly Image[] hangerIconImgs = new Image[3];     // 衣架图标（亮暗=状态，底板恒透明）
         readonly Text[] hangerNumTexts = new Text[3];       // 编号 1/2/3（亮暗随图标）
         readonly Image[] hangerLockImgs = new Image[3];
         Button clothButton;
-        Text clothLvText;
         UnityEngine.UI.Slider zoomSlider;
         bool zoomSliderSyncing;                 // ApplyZoom→SyncZoomSlider 的回环抑制
         // 拖动：按下记录起点，位移 >DragThresholdCanvas 判定拖动并抑制本次点击触摸反应
@@ -450,6 +487,13 @@ namespace TkfmPlayer
         bool dragSuppressClick;
         Vector3 dragBaseline;                   // 居中基线（最近一次 PositionSpine 后的
                                                 // localPosition；钳制 = 相对它的偏移包络）
+        // ---- 双指捏合缩放簿记（2026-11-22 修5，见 PinchStep 注释）：activePointers =
+        // pointerId → 画布坐标（OnPointerDown 登记 / OnDrag 更新 / OnPointerUp 移除，
+        // 全部抬起后必空）；pinch 基线 = 进入时两指间距 + 当时 zoomFactor（pan 与 pinch 互斥）
+        readonly Dictionary<int, Vector2> activePointers = new Dictionary<int, Vector2>();
+        bool pinchActive;                       // pinch 进行中（≥2 指在场即进入，<2 指即结束）
+        float pinchStartDist;                   // 进入 pinch 时的两指间距（画布像素）
+        float pinchStartZoom = 1f;              // 进入 pinch 时的 zoomFactor（缩放基线）
         // gallery/ui 素材（LoadTex/LoadedSprite = CgCharaGridUi 同款，本页自包含一份）
         string galleryRoot;
         Font heavyFont;
@@ -609,6 +653,7 @@ namespace TkfmPlayer
             var hit = e.pointerCurrentRaycast.gameObject;
             if (hit == null || hit.transform != touchAreaImg.transform) return;   // 按 UI 上不受理
             if (!CanvasPointOf(e.position, e.pressEventCamera, out var lp)) return;
+            activePointers[e.pointerId] = lp;   // 修5 pinch 簿记：登记该指（TouchArea 命中守卫不变）
             dragPressActive = true;
             dragPressCanvas = lp;
             dragSpineStart = spineTrans.localPosition;
@@ -618,8 +663,22 @@ namespace TkfmPlayer
 
         void IDragHandler.OnDrag(PointerEventData e)
         {
-            if (!dragPressActive || !SpineLoaded || spineTrans == null) return;
             if (!CanvasPointOf(e.position, e.pressEventCamera, out var lp)) return;
+            // 修5 pinch 簿记：登记过的指更新画布坐标（未登记 = 非 TouchArea 起手，不参与 pinch）
+            if (activePointers.ContainsKey(e.pointerId)) activePointers[e.pointerId] = lp;
+            // 修5：双指在场 → pinch 分支（优先于单指平移，pan 与 pinch 互斥 —— 进入 pinch 时
+            // dragPressActive 已置 false，本手势的单指路径不再生效；两指距离比例驱动 SetZoom）
+            if (activePointers.Count >= 2)
+            {
+                float d = FirstTwoPointerDistance();
+                PinchStep(d, d);              // 进入时以当前距离为基线，其后同参只作 curDist 用
+                return;
+            }
+            // 修5：pinch 结束（指数 2→1/0）后剩余单指不恢复平移 —— 口径：直到全部抬起再
+            // 按下的新一次手势才开始平移（dragPressActive 已在进入 pinch 时关闭），简单明确。
+            if (pinchActive) return;
+
+            if (!dragPressActive || !SpineLoaded || spineTrans == null) return;
             var total = lp - dragPressCanvas;
             if (!dragActive)
             {
@@ -630,7 +689,61 @@ namespace TkfmPlayer
             ApplyDrag(dragSpineStart, total);
         }
 
-        void IPointerUpHandler.OnPointerUp(PointerEventData e) => dragPressActive = false;
+        void IPointerUpHandler.OnPointerUp(PointerEventData e)
+        {
+            activePointers.Remove(e.pointerId);   // 修5 pinch 簿记：抬起移除（全部抬起后字典空）
+            if (pinchActive && activePointers.Count < 2) EndPinch();   // 指数 2→1/0：结束 pinch
+            dragPressActive = false;
+        }
+
+        // ---- 双指捏合缩放（2026-11-22 修5，播放器新增入口）：游戏 UI_ChaInfo 无捏合手势
+        //（缩放只有 Zoom 滑条 + ± 钮，dump.cs TypeDefIndex 805），本入口为播放器侧新增；
+        // 缩放常数与钳制对齐游戏真值 —— 走 SetZoom（SPINE_MIN/MAX_SIZE 0.5–2.5 钳制 +
+        // ApplyZoom + 滑条同步），倍率 = 进入 pinch 时两指间距与当前距离之比。
+        //
+        // 状态机（簿记 = activePointers：pointerId → 画布坐标）：
+        //   登记 OnPointerDown（仅 TouchArea 命中者，与单指口径同源）→ 更新 OnDrag →
+        //   移除 OnPointerUp；≥2 指在场 → PinchStep 建基线（pinchStartDist=当前两指距离、
+        //   pinchStartZoom=当时 zoomFactor）；指数 2→1/0（OnPointerUp 后 <2）→ EndPinch 清基线。
+        //   pan 与 pinch 互斥：进入 pinch 即 dragPressActive=false，单指平移在本手势内不再
+        //   生效；pinch 结束后剩余 1 指也不恢复平移（直到全部抬起再按下才开新手势）。
+        //   换角色/换装/关页：ResetDragState 一并清空簿记与基线（旧手势不跨装载保留）。
+        void PinchStep(float baselineDist, float curDist)
+        {
+            if (!pinchActive)
+            {
+                pinchActive = true;
+                pinchStartDist = Mathf.Max(1e-3f, baselineDist);   // 防除零（异常输入 → 撞钳制边界）
+                pinchStartZoom = zoomFactor;
+                dragActive = false;          // pan 与 pinch 互斥：pinch 抢占本手势的单指平移
+                dragPressActive = false;     // 单指路径闸门（OnDrag）就此关闭
+                dragSuppressClick = true;    // 捏合不是点击：抑制本次手势落点的触摸反应（吞一次）
+            }
+            SetZoom(pinchStartZoom * curDist / pinchStartDist);
+        }
+
+        // pinch 收尾：只清基线。dragSuppressClick 不在此清 —— 由下一次 OnPointerDown 复位、
+        // 或由 HandleTouchAreaClick 消费（捏合后的首次点击被吞，游戏「拖动不是点击」同口径）。
+        void EndPinch()
+        {
+            pinchActive = false;
+            pinchStartDist = 0f;
+            pinchStartZoom = 1f;
+        }
+
+        // 簿记中前两指的间距（登记序枚举；>2 指属罕见场景，取任意两指即可；<2 指返回 0 →
+        // PinchStep 的 1e-3 下限兜底）。调用方保证 ≥2 指在场。
+        float FirstTwoPointerDistance()
+        {
+            Vector2 a = default, b = default;
+            bool first = true;
+            foreach (var kv in activePointers)
+            {
+                if (first) { a = kv.Value; first = false; }
+                else { b = kv.Value; break; }
+            }
+            return first ? 0f : Vector2.Distance(a, b);
+        }
 
         // 拖动核心（OnDrag 与 DragSpineForTest 共用）。坐标系事实（CgActors.cs 头注释）：
         // transChar.localPosition 直接就是游戏 UI 像素值（父节点 mActorParentTrans 带
@@ -638,9 +751,10 @@ namespace TkfmPlayer
         // 增量（×2688/1600）。
         // 钳制口径（2026-11-22 实测校准，与任务书「直接钳 localPosition」的偏差与原因）：
         // DRAG_MIN/MAX 是 UI_ChaInfo 的真值边界，但游戏 ChaInfo 视图自带 SPINE_DEFAULT_SCALE
-        // 缩放，其居中 localPosition 落在边界内；本页原样显示（scale=1）的居中基线实测
-        // cb10001 y≈-1596（骨架原点在脚部），已在 -870 之外 —— 若按绝对值钳 localPosition，
-        // 首次向下拖动会把居中立绘瞬移 432 画布像素（跳变）。且 UI_ChaInfo 的 mDragPos 本就
+        // 缩放，其居中 localPosition 落在边界内；本页的居中基线无此保证（原样显示时代实测
+        // cb10001 y≈-1596，骨架原点在脚部，已在 -870 之外；修2 contain-fit 后基线随 fit
+        // 缩放前移，但同样没有真值保证它落在界内）—— 若按绝对值钳 localPosition，基线一旦
+        // 越界，首次拖动就会把立绘瞬移（跳变）。且 UI_ChaInfo 的 mDragPos 本就
         // 是独立累加字段（0x364），偏移语义有据。故把真值边界用作「相对居中基线的拖动偏移」
         // 包络：offset = localPos - dragBaseline ∈ [DRAG_MIN..DRAG_MAX]，落点 = 基线 + 偏移。
         // 横向与向上拖动的落点与绝对值钳制一致（基线在界内或边界足够远）；仅向下方向以
@@ -661,6 +775,10 @@ namespace TkfmPlayer
             dragPressActive = false;
             dragActive = false;
             dragSuppressClick = false;
+            activePointers.Clear();     // 修5：pinch 簿记同清（指针/基线不跨装载，见 PinchStep 注释）
+            pinchActive = false;
+            pinchStartDist = 0f;
+            pinchStartZoom = 1f;
         }
 
         void BuildTopBar()
@@ -725,11 +843,15 @@ namespace TkfmPlayer
         }
 
         // 右缘竖排钮组（游戏 UI_ChaInfo/GrpView 序列化真值 1242×2688，探针取证见
-        // PlateColor 注释）：BtnR1/R2/R3 200×120 右缘 y=450/270/90，底板 UIbtn_007×透明、
-        // Icon=UIbtn_056 衣架 110×80（可用白 / 缺变体白×0.235）+ 数字 Text（白 48 号、
-        // 中心偏移 (40,36)，亮暗随 Icon）+ 锁 UIicon_027 86×102（缺变体白显）；
-        // BtnCloth 140×140 其下 y=-90，Icon=UIbtn_057 110×110 恒白。×0.58 换算到 720 画布
-        // 并按播放器版式微调：右缘内缩 18、衣架 y=270/160/50、束身衣 y=-70，±20px 允许。
+        // PlateColor 注释）：BtnR1/R2/R3 200×120 anchor=右缘、pivot=中心、中心统一距右缘
+        // 131px（y=450/270/90），底板 UIbtn_007×透明、Icon=UIbtn_056 衣架 110×80×1.3
+        //（中心 (0,6)，可用白 / 缺变体白×0.235）+ 数字 Text 28×72（白 48 号、中心 (40,36)，
+        // 亮暗随 Icon）+ 锁 UIicon_027 86×102×0.8（缺变体白显）；BtnCloth 140×140×1.2 其下
+        // y=-90，Icon=UIbtn_057 110×110 恒白。2026-11-22 修1：×0.5797/×0.5952 换算到
+        // 720×1600 画布 —— 4 钮 pivot=(0.5,0.5)、ap=(-76, y)、衣架 y=268/161/54、束身衣
+        // y=-54；Icon/数字/锁按真值定矩形（衣架 83×60 @ (0,3.5)、数字 16×42 @ (23,21)、
+        // 锁 40×47、束身衣 Icon 64×64 @ (6,3.5)），不再 Stretch 铺满按钮（旧码
+        // pivot=(1,0.5)+W/2 使衣架/束身衣距右缘差 35px，已废）。
         void BuildSideControls()
         {
             for (int i = 0; i < 3; i++)
@@ -737,54 +859,65 @@ namespace TkfmPlayer
                 var go = SlicedButton($"BtnHanger{i + 1}", viewerRootGo.transform,
                                       new Vector2(HangerW, HangerH));
                 var rt = (RectTransform)go.transform;
-                Anchor(rt, new Vector2(1, 0.5f), new Vector2(1, 0.5f), new Vector2(1, 0.5f),
+                Anchor(rt, new Vector2(1, 0.5f), new Vector2(1, 0.5f), new Vector2(0.5f, 0.5f),
                        new Vector2(HangerW, HangerH),
-                       new Vector2(-(SideMarginX + HangerW / 2f), HangerY0 - i * HangerGap));
+                       new Vector2(-SideCenterX, HangerY0 - i * HangerGap));
                 int cloth = i;
                 var btn = go.GetComponent<Button>();
                 btn.onClick.AddListener(() => PressHanger(cloth));
                 hangerButtons[i] = btn;
-                var icon = UiIcon("Icon", go.transform, "gallery/ui/hanger.png");
-                Stretch((RectTransform)icon.transform);
+                // 游戏 Icon 中心锚 (0,6)、110×80×1.3 → ×0.5797/×0.5952 ≈ 83×60 @ (0,3.5)
+                var icon = UiIcon("Icon", go.transform, "gallery/ui/hanger.png",
+                                  new Vector2(HangerIconW, HangerIconH));
+                Anchor((RectTransform)icon.transform,
+                       new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f),
+                       new Vector2(HangerIconW, HangerIconH), new Vector2(0f, 3.5f));
                 icon.preserveAspect = true;
                 icon.color = HangerIdleColor;          // 状态由 SyncViewerControls 管理
                 hangerIconImgs[i] = icon;
                 var num = NewText("Num", go.transform, LoadHeavyFont(), 28, Color.white, TextAnchor.MiddleCenter);
                 num.text = (i + 1).ToString();
-                // 游戏真值 Text 中心偏移 (40,36)/1242 空间 → ×0.58 ≈ (23,21)
+                // 游戏真值 Text 28×72 @ (40,36)/1242 空间 → ×0.5797/×0.5952 ≈ 16×42 @ (23,21)
                 Anchor((RectTransform)num.transform,
                        new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f),
-                       new Vector2(34, 36), new Vector2(23, 21));
+                       new Vector2(HangerNumW, HangerNumH), new Vector2(23, 21));
                 hangerNumTexts[i] = num;
+                // 游戏 Lock 86×102×0.8、中心 (0,0) → ×0.5797 ≈ 40×47
                 var lockImg = UiIcon("Lock", go.transform, "gallery/ui/lock_icon.png",
-                                     new Vector2(40f, 48f));
+                                     new Vector2(HangerLockW, HangerLockH));
                 hangerLockImgs[i] = lockImg;
                 lockImg.gameObject.SetActive(false);   // 显隐由 SyncViewerControls 管理
             }
             // 束身衣（暴露度档位循环，游戏 BtnCloth：底板透明、Icon=UIbtn_057 恒白）
             var cgo = SlicedButton("BtnCloth", viewerRootGo.transform, new Vector2(ClothW, ClothH));
             var crt = (RectTransform)cgo.transform;
-            Anchor(crt, new Vector2(1, 0.5f), new Vector2(1, 0.5f), new Vector2(1, 0.5f),
+            Anchor(crt, new Vector2(1, 0.5f), new Vector2(1, 0.5f), new Vector2(0.5f, 0.5f),
                    new Vector2(ClothW, ClothH),
-                   new Vector2(-(SideMarginX + ClothW / 2f), ClothY));
+                   new Vector2(-SideCenterX, ClothY));
             clothButton = cgo.GetComponent<Button>();
             clothButton.onClick.AddListener(PressClothBtn);
-            var cicon = UiIcon("Icon", cgo.transform, "gallery/ui/cloth_icon.png");
-            Stretch((RectTransform)cicon.transform);
+            // 游戏 Icon 中心 (10,6)、110×110 → ×0.5797/×0.5952 ≈ 64×64 @ (6,3.5)
+            var cicon = UiIcon("Icon", cgo.transform, "gallery/ui/cloth_icon.png",
+                               new Vector2(ClothIconW, ClothIconH));
+            Anchor((RectTransform)cicon.transform,
+                   new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f),
+                   new Vector2(ClothIconW, ClothIconH), new Vector2(6f, 3.5f));
             cicon.preserveAspect = true;
             cicon.color = Color.white;                 // 真值 (1,1,1,1)，不随档位变
-            clothLvText = NewText("Lv", cgo.transform, LoadHeavyFont(), 30, TextColor, TextAnchor.MiddleCenter);
-            clothLvText.text = "0";
-            Anchor((RectTransform)clothLvText.transform,
-                   new Vector2(0.5f, 0f), new Vector2(0.5f, 0f), new Vector2(0.5f, 0.5f),
-                   new Vector2(44, 36), new Vector2(0, 3));
+            // 游戏 BtnCloth 序列化真值只有 Icon、无数字 Text 子节点（chara_ui_dump.txt 取证）
+            // → 本页不放档位数字（2026-11-23：旧 Lv Text 已删）。
         }
 
-        // 底部缩放条（游戏 Zoom 组序列化真值，探针取证见 PlateColor 注释）：Slider 600×60
-        // Background=UIbak_001×(0,0,0,0.196)、Fill=UIbak_001×(0.18,0.729,0.973,1)=#2EB9F8、
-        // Handle=UIbak_026×白；ZoomOut x=-400 / ZoomIn x=+400 108×108，底板 UIbtn_007×透明、
-        // Icon=UIbtn_026a/026 76×74 白。×0.58 换算：滑条 350×36、± 钮 63 @ ±232、y≈-740。
-        // UIbak_001 = gallery/ui/dlg_rarebg.png（export_gallery_ui.py DIALOG_TARGETS 对账）。
+        // 底部缩放条（游戏 Zoom 组序列化真值，探针取证见 PlateColor 注释）：Zoom 组
+        // anchor=底中、pivot=中心、距底 360px（×0.5952=214 → 画布 y=-586，旧 -740 偏低已废）；
+        // Slider 600×60（×0.5797 ≈ 348×35）、Background=全宽高 10 细条（≈6px）
+        // ×(0,0,0,0.196)、Fill=高 8 细条 ×(0.18,0.729,0.973,1)=#2EB9F8、Handle=sizeDelta
+        // (60,0) 宽 60 圆钮（≈35×35，高随 Handle Slide Area 撑满）=UIbak_026×白；
+        // Fill Area 左右 inset 8、Handle Slide Area 无 inset。ZoomOut x=-400 / ZoomIn
+        // x=+400 108×108×1.2，底板 UIbtn_007×透明、Icon=UIbtn_026a/026 76×74×1.2 白
+        //（≈53×51，中心锚）。细条一律 Image.Type.Simple 整图拉伸 —— UIbak_001=
+        // dlg_rarebg 的 9-slice border 8 高于条高，Sliced 会出 artifact（真值出处 B：
+        // gallery/ui PNG 像素实测）；UIbak_001 对账见 export_gallery_ui.py DIALOG_TARGETS。
         void BuildZoomBar()
         {
             var sgo = new GameObject("ZoomSlider", typeof(RectTransform), typeof(UnityEngine.UI.Slider));
@@ -795,35 +928,40 @@ namespace TkfmPlayer
             zoomSlider.minValue = SpineMinSize;
             zoomSlider.maxValue = SpineMaxSize;
             zoomSlider.value = 1f;                 // 默认 1 = 原样（listener 尚未挂，无回环）
+            // Background：全宽高 6 细条（真值 anchor (0,0.5)-(1,0.5)、sizeDelta (0,10)×0.5797）
             var bg = new GameObject("Background", typeof(RectTransform), typeof(Image));
             bg.transform.SetParent(sgo.transform, false);
-            Stretch((RectTransform)bg.transform);
+            Anchor((RectTransform)bg.transform,
+                   new Vector2(0f, 0.5f), new Vector2(1f, 0.5f), new Vector2(0.5f, 0.5f),
+                   new Vector2(0f, SliderTrackH), Vector2.zero);
             var bgImg = bg.GetComponent<Image>();
             var trackSp = LoadedSprite("dlg_rarebg");
-            if (trackSp != null) { bgImg.sprite = trackSp; bgImg.type = Image.Type.Sliced; }
+            if (trackSp != null) { bgImg.sprite = trackSp; bgImg.type = Image.Type.Simple; }
             bgImg.color = SliderBgColor;           // 真值：黑 ×0.196
             bgImg.raycastTarget = false;
+            // Fill Area：左右 inset 8、高 8 细带（Fill 撑满）；Simple 见函数前注释
             var fa = new GameObject("Fill Area", typeof(RectTransform));
             fa.transform.SetParent(sgo.transform, false);
             var fart = (RectTransform)fa.transform;
-            fart.anchorMin = Vector2.zero; fart.anchorMax = Vector2.one;
-            fart.offsetMin = new Vector2(8, 5); fart.offsetMax = new Vector2(-8, -5);
+            fart.anchorMin = new Vector2(0f, 0.5f); fart.anchorMax = new Vector2(1f, 0.5f);
+            fart.offsetMin = new Vector2(8, -SliderFillH / 2f); fart.offsetMax = new Vector2(-8, SliderFillH / 2f);
             var fill = new GameObject("Fill", typeof(RectTransform), typeof(Image));
             fill.transform.SetParent(fa.transform, false);
             Stretch((RectTransform)fill.transform);
             var fillImg = fill.GetComponent<Image>();
-            if (trackSp != null) { fillImg.sprite = trackSp; fillImg.type = Image.Type.Sliced; }
+            if (trackSp != null) { fillImg.sprite = trackSp; fillImg.type = Image.Type.Simple; }
             fillImg.color = SliderFillColor;       // 真值：#2EB9F8 亮蓝
             fillImg.raycastTarget = false;
             var hsa = new GameObject("Handle Slide Area", typeof(RectTransform));
             hsa.transform.SetParent(sgo.transform, false);
             var hrt = (RectTransform)hsa.transform;
             hrt.anchorMin = Vector2.zero; hrt.anchorMax = Vector2.one;
-            hrt.offsetMin = new Vector2(14, 0); hrt.offsetMax = new Vector2(-14, 0);
+            hrt.offsetMin = Vector2.zero; hrt.offsetMax = Vector2.zero;   // 真值：全宽无 inset
             var handle = new GameObject("Handle", typeof(RectTransform), typeof(Image));
             handle.transform.SetParent(hsa.transform, false);
             var hdrt = (RectTransform)handle.transform;
-            hdrt.sizeDelta = new Vector2(40, 40);
+            // 真值 sizeDelta (60,0)：宽 35、y 向随 HSA 撑满（=SliderH 35）→ 视觉 35×35 白圆
+            hdrt.sizeDelta = new Vector2(SliderHandleSize, 0f);
             hdrt.anchorMin = new Vector2(0f, 0f); hdrt.anchorMax = new Vector2(0f, 1f);
             var hImg = handle.GetComponent<Image>();
             var hTex = LoadTex("gallery/ui/slider_handle.png");
@@ -849,8 +987,11 @@ namespace TkfmPlayer
                 var zbtn = go.GetComponent<Button>();
                 if (dir < 0) zbtn.onClick.AddListener(PressZoomMinus);
                 else zbtn.onClick.AddListener(PressZoomPlus);   // 方法组→UnityAction 隐式转换（三元不行）
-                var icon = UiIcon("Icon", go.transform, rel);
-                Stretch((RectTransform)icon.transform);
+                // 游戏 Icon 76×74×1.2 → ×0.5797 ≈ 53×51，中心锚，不再 Stretch 铺满钮
+                var icon = UiIcon("Icon", go.transform, rel, new Vector2(ZoomIconW, ZoomIconH));
+                Anchor((RectTransform)icon.transform,
+                       new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f),
+                       new Vector2(ZoomIconW, ZoomIconH), Vector2.zero);
                 icon.preserveAspect = true;
                 icon.color = Color.white;      // 真值 Icon ×白（底板透明，只显示 Icon）
                 icon.raycastTarget = false;
@@ -1004,12 +1145,15 @@ namespace TkfmPlayer
                 }
                 actors = new CgActors(stage, stage.UiRoot) { LogFn = s => Debug.Log("[TKFM] [chara] " + s) };
             }
-            // 换角色 = 全部复位（任务 B 口径）：zoom=1、diff=0、平移居中；cloth 保持当前，
-            // 但新角色缺该变体时回 0（否则 ResolveAssetName 落 cb00000 兜底立绘，更糟）。
+            // 换角色 = 全部复位（2026-11-22 修3：换装/暴露度/缩放状态不跨角色保留）：
+            // cloth 恒回 0（装载固定走默认变体 cb<id>_0）、zoom=1；diff 在装载后取该骨架
+            // 1..3 的首档（2026-11-23：无 0 档，见 DiffStates），平移/缩放由 PositionSpine
+            // 按新角色 bounds 重新 contain-fit 居中。同角色换装的 diff 回放仍在
+            // ChangeClothWork（CheckDiffCloth 口径），不受此复位影响。
             ResetDragState();
-            if (!actors.HasClothPrefab(id, currentCloth)) currentCloth = 0;
+            currentCloth = 0;
             zoomFactor = 1f;
-            currentDiff = 0;
+            currentDiff = 0;                        // 占位，装载后按 DiffStates 首档重置
             actors.Load(new[] { new[] { id, currentCloth } });   // 重活 ①：内部先 ReleaseAll，再反序列化 cb prefab / 2048² 贴图（同步阻塞帧）
             actor = actors.list.Count > 0 ? actors.list[0] : null;
             if (actor == null || actor.Root == null)
@@ -1032,8 +1176,13 @@ namespace TkfmPlayer
             actor.Root.SetActive(true);   // 重活 ②（较轻）：定位 / mesh 生成
             spineTrans = actor.transChar;
             PumpOneFrame(actor);          // 编辑态没有 PlayerLoop：手动泵一帧生成 mesh（见头注释）
-            ApplyZoom();                  // zoom=1 → localScale=(1,1,1)（原样显示口径）
-            PositionSpine(actor);         // 只平移：Renderer bounds 中心 → SpineCenter
+            // 暴露度初始档（2026-11-23：无 0 档）= 该骨架 1..3 中实际存在的首档（恒 Lv1 起步、
+            // 缺 Lv1 的骨架顺延）。SetCharSkin 必须在 PositionSpine 之前：bounds 按最终皮肤量取
+            var diffStates = DiffStates();
+            currentDiff = diffStates.Count > 0 ? diffStates[0] : 0;
+            if (currentDiff > 0) actors.SetCharSkin(10, currentDiff);   // 内部已重跑 censor 清理 B2
+            PositionSpine(actor);         // contain-fit：定 baseScale 并应用 localScale=baseScale×zoom，bounds 中心 → SpineCenter
+            ApplyZoom();                  // 复写 localScale=baseScale×zoomFactor（zoom=1）+ 滑条同步；装载终态 = fit 缩放 + 居中
             SelectedId = id;
             SelectedIndex = index;
             SpineLoaded = true;
@@ -1063,11 +1212,16 @@ namespace TkfmPlayer
             a.SAnim.LateUpdate();
         }
 
-        // 原样显示定位（2026-11-22 任务 B，替代 FitSpine）：**不做任何缩放**——立绘按装载
-        // 原尺寸显示（localScale 保持装载真值 (1,1,1)；cb 立绘 ≈119% 屏高、底部截断是游戏
-        // 本相，见 CgActors.cs 头注释），只把 Renderer bounds 中心平移到 SpineCenter，
-        // 把屏外装载点 (2000,0) 拉回屏内。bounds 拿不到（异常/空 mesh）时保持装载原样并
-        // 告警，不抛——宁可显示原始位置也不崩。
+        // 默认摆位（2026-11-22 修2，替代「原样显示」口径）：contain-fit + 居中——
+        // 按 bounds 与可视区的比率定 baseScale = min(1, min(availW/bw, availH/bh))
+        //（availW = ViewW-80 左右各留 40；availH = ViewH-TopBarH-80 顶栏下空区上下各留 40；
+        // cap 1 = 小立绘不放大），**先应用 localScale = baseScale×zoomFactor，再重取一次
+        // bounds**，平移 bounds 中心 → SpineCenter(0,-52)（= 顶栏下空区中心，见 SpineCenter
+        // 注释）。推断项：游戏 UI_ChaInfo 的 SPINE_DEFAULT_SCALE 是 readonly ctor 赋值、静态
+        // dump 不可得，故以「整体可见+居中」实现默认摆位；SPINE_MIN/MAX_SIZE 0.5/2.5 真值
+        // 只在 SetZoom/ApplyZoom 的乘数层生效，不改这里的 fit 基准。
+        // bounds 拿不到（异常/空 mesh）时保持装载原样并告警，不抛——baseScale 回 1，之后
+        // ApplyZoom 按 zoomFactor×1 写缩放（即旧「原样×zoom」行为），宁可原始显示也不崩。
         // 单位换算：bounds 是世界单位（UiRoot 下 1 世界单位 = 1 画布像素），而
         // transChar.localPosition 是游戏 UI 像素（父节点 mActorParentTrans 带 UiK=1600/2688
         // 桥接缩放）。这里沿用旧 FitSpine 的「世界空间直加 delta」手法（父链
@@ -1079,14 +1233,26 @@ namespace TkfmPlayer
             var b = UnionBounds(a.Root);
             if (!b.HasValue)
             {
+                baseScale = 1f;
                 Debug.LogWarning($"[TKFM] [chara] {a.assetName} bounds 不可用，保持装载原样（屏外 (2000,0)）");
                 return;
             }
             var bb = b.Value;
-            var delta = new Vector3(SpineCenter.x - bb.center.x, SpineCenter.y - bb.center.y, 0f);
-            a.transChar.position += delta;
+            float availW = ViewW - 80f;                  // 左右各留 40
+            float availH = ViewH - TopBarH - 80f;        // 顶栏下空区，上下各留 40
+            baseScale = Mathf.Min(1f, Mathf.Min(availW / bb.size.x, availH / bb.size.y));
+            float s = baseScale * zoomFactor;
+            a.transChar.localScale = new Vector3(s, s, 1f);   // 先应用缩放
+            var sb = UnionBounds(a.Root);                     // 再重取 bounds（缩放后的世界尺寸）
+            if (sb.HasValue)
+            {
+                var b2 = sb.Value;
+                var delta = new Vector3(SpineCenter.x - b2.center.x, SpineCenter.y - b2.center.y, 0f);
+                a.transChar.position += delta;
+            }
             dragBaseline = a.transChar.localPosition;   // 拖动钳制的居中基线（见 ApplyDrag 注释）
-            Debug.Log($"[TKFM] [chara] place {a.assetName} bounds={bb.size.x:F0}×{bb.size.y:F0} center=({bb.center.x:F0},{bb.center.y:F0})->({SpineCenter.x:F0},{SpineCenter.y:F0}) scale={a.transChar.localScale.x:F2} baseline=({dragBaseline.x:F0},{dragBaseline.y:F0})");
+            float finW = sb.HasValue ? sb.Value.size.x : 0f, finH = sb.HasValue ? sb.Value.size.y : 0f;
+            Debug.Log($"[TKFM] [chara] place {a.assetName} raw={bb.size.x:F0}×{bb.size.y:F0} fit={baseScale:F3} zoom={zoomFactor:F2} final={finW:F0}×{finH:F0} center->({SpineCenter.x:F0},{SpineCenter.y:F0}) scale={a.transChar.localScale.x:F2} baseline=({dragBaseline.x:F0},{dragBaseline.y:F0})");
         }
 
         static Bounds? UnionBounds(GameObject root)
@@ -1194,11 +1360,12 @@ namespace TkfmPlayer
                 ? (actor.SAnim.state.GetCurrent(0)?.Animation?.Name ?? "") : "";
             ResetTouchState();                    // 新骨架：连点窗口/反应状态/分区全部重来
             RebuildTouchZones();
-            // 回放当前 diff（CheckDiffCloth 口径）：新骨架缺该档 → 回 0；0=default 装载即默认
-            if (!actors.AvailableSkins(10).Contains(currentDiff)) currentDiff = 0;
+            // 回放当前 diff（CheckDiffCloth 口径）：新骨架缺该档 → 回首档（2026-11-23：无 0 档）
+            var ds = DiffStates();
+            if (!ds.Contains(currentDiff)) currentDiff = ds.Count > 0 ? ds[0] : 0;
             if (currentDiff > 0) actors.SetCharSkin(10, currentDiff);   // 内部已重跑 censor 清理 B2
-            ApplyZoom();                          // 保持当前 zoom（localScale=(z,z,1)）
-            PositionSpine(actor);                 // 平移复位居中（按当前缩放后的 bounds）
+            PositionSpine(actor);                 // 重定 fit 基准（新变体 bounds）+ bounds 中心 → SpineCenter
+            ApplyZoom();                          // 复写 localScale=baseScale×zoomFactor（保持 zoom）+ 滑条同步
             SyncViewerControls();
             for (int i = 0; i < SettleFrames; i++)
             {
@@ -1207,29 +1374,41 @@ namespace TkfmPlayer
             }
         }
 
-        /// <summary>束身衣按钮入口（BtnCloth）：暴露度档位循环 default→Lv1→Lv2→Lv3→default。
-        /// 循环只在当前骨架**实际存在**的档位里推进（AvailableSkins 升序，缺失档自动跳过）。</summary>
+        /// <summary>束身衣按钮入口（BtnCloth）：暴露度档位循环 Lv1→Lv2→Lv3→Lv1（2026-11-23：
+        /// 无 0 档、按钮无数字——游戏 BtnCloth 序列化真值无 Text 子节点）。
+        /// 循环只在当前骨架**实际存在**的 1..3 档里推进（DiffStates 升序，缺失档自动跳过）。</summary>
         public void PressClothBtn()
         {
             if (IsHeadless || !SpineLoaded || actors == null) return;
-            var avail = actors.AvailableSkins(10);
+            var avail = DiffStates();
             if (avail.Count == 0) return;
             int at = avail.IndexOf(currentDiff);
             SetDiff(avail[(at + 1) % avail.Count]);   // at<0（当前档缺失）→ 从首档开始
+        }
+
+        // 暴露度可循环档位 = AvailableSkins 里 >0 的部分（升序；0=default 只作「骨架没有任何
+        // Lv 档」时的兜底态，不进循环、不显示数字）。守卫只看 actors：ShowCharWork 在
+        // SpineLoaded 置位前就要用它取初始档（Load 完成 = list[0] 就绪，AvailableSkins 自带空安全）。
+        List<int> DiffStates()
+        {
+            var res = new List<int>();
+            if (actors == null) return res;
+            foreach (var v in actors.AvailableSkins(10))
+                if (v > 0) res.Add(v);
+            return res;
         }
 
         void SetDiff(int diff)
         {
             currentDiff = Mathf.Clamp(diff, 0, 3);
             if (SpineLoaded && actors != null)
-                actors.SetCharSkin(10, currentDiff);  // 0→default（内部已重跑 censor 清理 B2）
-            UpdateClothBtnUi();
+                actors.SetCharSkin(10, currentDiff);  // 1..3→Lv1..Lv3（内部已重跑 censor 清理 B2）
         }
 
         // 右缘钮组状态同步：衣架可用性（缺变体=图标/数字×0.235+锁+不可点，游戏真值暗态；
-        // 当前衣架=白×1；可用非当前=白×0.65 自定口径，见 PlateColor 注释）、束身衣档位、
-        // 缩放滑条。底板恒透明（真值），状态全部落在 Icon/Text/Lock 上。
-        // 装载/换装/换角色/关页后调用。
+        // 当前衣架=白×1；可用非当前=白×0.65 自定口径，见 PlateColor 注释）、缩放滑条。
+        // 束身衣 Icon 恒白无数字（游戏真值），无逐档状态可同步。底板恒透明（真值），
+        // 状态全部落在 Icon/Text/Lock 上。装载/换装/换角色/关页后调用。
         void SyncViewerControls()
         {
             bool loaded = SpineLoaded && actor != null && SelectedId > 0 && actors != null;
@@ -1243,24 +1422,12 @@ namespace TkfmPlayer
                 if (hangerNumTexts[i] != null) hangerNumTexts[i].color = c;
                 if (hangerLockImgs[i] != null) hangerLockImgs[i].gameObject.SetActive(!hangerAvail[i]);
             }
-            UpdateClothBtnUi();
             SyncZoomSlider();
         }
 
-        // 束身衣按钮：Icon 恒白（真值），档位数字（0/1/2/3）按「档位>0 提亮」
-        //（0 档 = 数字 ×0.55 暗显、>0 = 白 ×1；底板恒透明）
-        void UpdateClothBtnUi()
-        {
-            bool loaded = SpineLoaded && actor != null;
-            if (clothLvText != null)
-            {
-                clothLvText.text = loaded ? currentDiff.ToString() : "";
-                clothLvText.color = loaded && currentDiff > 0 ? Color.white : new Color(1f, 1f, 1f, 0.55f);
-            }
-        }
-
         // ---- 手动缩放（UI_ChaInfo Zoom 组：ZoomPlus/ZoomMinus ± SPINE_SCALE_OFFSET 并钳制、
-        // DragZoomSlider setValue 后更新缩放；播放器等价 = localScale=(z,z,1)，基准 1=原样）
+        // DragZoomSlider setValue 后更新缩放；播放器等价 = localScale=(baseScale×z, ...)，
+        // zoom 语义 = 相对 contain-fit 基准的乘数（2026-11-22 修2），钳制口径不变）
         void SetZoom(float z)
         {
             zoomFactor = Mathf.Clamp(z, SpineMinSize, SpineMaxSize);
@@ -1270,13 +1437,17 @@ namespace TkfmPlayer
         void PressZoomPlus() => SetZoom(zoomFactor + SpineScaleOffset);
         void PressZoomMinus() => SetZoom(zoomFactor - SpineScaleOffset);
 
-        // 缩放落点：只写 localScale 不平移（与游戏一致，缩放绕 transChar 原点进行），
+        // 缩放落点：只写 localScale 不平移（与游戏一致，缩放绕 transChar 原点进行）；
+        // localScale = baseScale×zoomFactor（修2：zoom 是相对 contain-fit 基准的乘数），
         // 滑条随之同步（双向：滑条 onValueChanged → zoomFactor → ApplyZoom → 同值回写无环）。
         void ApplyZoom()
         {
             zoomFactor = Mathf.Clamp(zoomFactor, SpineMinSize, SpineMaxSize);
             if (spineTrans != null)
-                spineTrans.localScale = new Vector3(zoomFactor, zoomFactor, 1f);
+            {
+                float s = baseScale * zoomFactor;
+                spineTrans.localScale = new Vector3(s, s, 1f);
+            }
             SyncZoomSlider();
         }
 
@@ -1289,12 +1460,12 @@ namespace TkfmPlayer
         }
 
         // 滑条回调（用户拖动 / 冒烟 Slider.value 赋值同路）：setValue 后更新缩放
+        //（统一走 ApplyZoom：baseScale×zoomFactor + 滑条回写，与 ± 按钮同一路径）
         void OnZoomSliderChanged(float v)
         {
             if (zoomSliderSyncing) return;
             zoomFactor = Mathf.Clamp(v, SpineMinSize, SpineMaxSize);
-            if (spineTrans != null)
-                spineTrans.localScale = new Vector3(zoomFactor, zoomFactor, 1f);
+            ApplyZoom();
         }
 
         // ================================================================ 触摸交互
