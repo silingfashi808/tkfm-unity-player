@@ -86,9 +86,15 @@ namespace TkfmPlayer
         const int Columns = 4;                       // 一排 4 卡
         const float CellW = 168f;                    // 4×168 + 3×8 + 2×12 = 720 恰好铺满
         const float CellH = 493f;                    // 242:710 比例 → 168×710/242
-        const float Gap = 8f;
+        // 2026-11-24：游戏"角色图鉴"截图实测（864×1920，游戏 1242 逻辑宽）
+        // 卡高≈530px、行距≈87px（≈卡高 16%）；播放器原行距仅 20~25px（≈4%），
+        // 且属性菱形顶缘悬出 33、职业菱形底缘悬出 33 → 相邻两行图标净重叠 58px。
+        // 游戏行距 87px 截图 ÷0.696(864/1242) = 125 游戏逻辑 → ×720/1242 = 72 播放器逻辑；
+        // 改 Gap=72（截图上 72×1.2=86px ≈ 游戏 87px），彻底消除 66px 图标悬出的跨行重叠。
+        // PadEdge=79（原 46 + 33 悬出）避免首末行图标被 RectMask2D 裁掉。
+        const float Gap = 72f;
         const int PadSide = 12;                      // 左右/普通边距
-        const int PadEdge = 46;                      // 顶/底 = 12 + 半压边图标悬出（33）+ 余量
+        const int PadEdge = 79;                      // 顶/底 = 46 + 半压边图标悬出 33
         // 卡内子件
         const float PortraitInset = 6f;              // 立绘内缩（帧缘留边；sprite 透明边 ≈6/242）
         const float EdgeIconSize = 66f;              // 属性/职业菱形（138 源图 → 卡宽 168 的 ~0.4）
