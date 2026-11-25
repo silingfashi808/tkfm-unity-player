@@ -126,6 +126,19 @@ namespace TkfmPlayer
                 return best;
             }
 
+            // 2026-11-25：剧本→角色归属真值 = Femdom_C 房间反查（doneAvgID→cid），
+            // 与 PC 侧 build_gallery.py 同口径。官方 9 个 CG 剧本的 actor id 错位：
+            // 复活兔撒旦 10027 的 savg10271/10272 entries=[50002]（本尊 10002 的 NPC 号）、
+            // 花嫁伊布力斯 10081 的 savg10811..10813 entries=[50003]（10003 的号）。
+            // 这 6 个错位角色中，10052/10075/10110/10189 另有正常参演剧本进 byChar 而幸存，
+            // 10027/10081 全部剧本都错归 → byChar 无条目 → 槽位装配（下以 byChar 为主体）
+            // 直接漏掉两人，实机 212 = 214−2。房间反查优先后 entries 只补共演 cast。
+            var roomSidToCid = new Dictionary<int, int>();
+            foreach (var kv in femdom.RoomIds)
+                foreach (int rid in kv.Value)
+                    if (femdom.RoomAvg.TryGetValue(rid, out int avg) && avg != 0)
+                        roomSidToCid[avg] = kv.Key;
+
             // ---- cat=cg 剧本逐条：参与者 / 主页面 / 标题启发式
             var scriptInfo = new Dictionary<string, JObject>();
             var byChar = new Dictionary<int, List<(int prio, string sid)>>();
@@ -135,6 +148,9 @@ namespace TkfmPlayer
             {
                 if (s.Sid < 10000 || s.Sid >= 19000) continue;   // categorize: 10000..18999 = cg
                 var participants = new List<int>();
+                // 房间主人优先（真值）：即便 entries 错位也能归回本人且排第一
+                if (roomSidToCid.TryGetValue(s.Sid, out int owner) && rplus.Contains(owner))
+                    participants.Add(owner);
                 foreach (var e in s.Entries)
                 {
                     int q = MapChar(e);
@@ -192,11 +208,15 @@ namespace TkfmPlayer
             foreach (var ex in ExcludeCharIds) byChar.Remove(ex);
 
             // ---- 槽位真值 = Femdom_C 调教房间表；无表的角色不进图鉴（PC 同款）
+            // 2026-11-25：主体从 byChar 改为 Femdom 房间表。旧写法以剧本参与者为主体，
+            // 任一角色只要剧本 entries 全错位就进不了图鉴（10027/10081 实机丢失）；
+            // 房间表主体与 PC build_gallery.py 一致，剧本归属只影响 cast/预览展示。
             var slots = new SortedDictionary<int, List<(int slot, int sid, string pic, int rid)>>();
-            foreach (var kv in byChar)
+            foreach (var kv in femdom.RoomIds)
             {
                 int cid = kv.Key;
-                if (!femdom.RoomIds.TryGetValue(cid, out var rids)) continue;
+                if (!rplus.Contains(cid) || ExcludeCharIds.Contains(cid)) continue;
+                var rids = kv.Value;
                 var pics = femdom.PicNames.TryGetValue(cid, out var pn) ? pn : new[] { "", "", "" };
                 var list = new List<(int, int, string, int)>();
                 for (int k = 0; k < 3; k++)
@@ -207,12 +227,15 @@ namespace TkfmPlayer
                 slots[cid] = list;
             }
 
-            // ---- 角色条目
+            // ---- 角色条目：按游戏官方顺序 sortVal 升序、并列 id（与 PC build_gallery.py 同口径）
             var charsArr = new JArray();
             int slotTotal = 0;
-            foreach (var kv in slots)
+            var orderedCids = slots.Keys
+                .OrderBy(cid => charRows.TryGetValue(cid, out var r) ? r.SortVal : int.MaxValue)
+                .ThenBy(cid => cid).ToList();
+            foreach (int cid in orderedCids)
             {
-                int cid = kv.Key;
+                var kv = new KeyValuePair<int, List<(int slot, int sid, string pic, int rid)>>(cid, slots[cid]);
                 if (!charRows.TryGetValue(cid, out var row)) continue;   // 防御：Femdom 有而 Character_C 无
                 string full = namesSc.TryGetValue(cid, out var scArr) && scArr.Length > 0 && scArr[0].Length > 0
                     ? scArr[0] : "角色 " + cid;
@@ -261,6 +284,7 @@ namespace TkfmPlayer
                 charsArr.Add(new JObject
                 {
                     ["id"] = cid,
+                    ["sortVal"] = row.SortVal,       // 游戏图鉴官方展示顺序键（PC 同款）
                     ["name"] = full,
                     ["jp"] = jp,
                     ["short"] = ShortName(full),
