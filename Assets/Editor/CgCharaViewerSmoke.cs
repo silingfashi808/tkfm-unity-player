@@ -126,16 +126,12 @@ public static class CgCharaViewerSmoke
                   && Mathf.Abs(sc.x - sc.y) < 1e-4f && Mathf.Abs(sc.z - 1f) < 1e-4f
                   && Mathf.Abs(sc.x - 0.761f) < 1e-3f && Mathf.Abs(viewer.ZoomFactor - 1f) < 1e-4f,
                   $"{sc.x:F3}/{sc.y:F3}/{sc.z:F1} base={viewer.SpineBaseScale:F3} zoom={viewer.ZoomFactor:F2}（固定比例）");
-            /* 摆位：横向按骨架原点 x=0；垂直按 bounds 底边钉脚线世界 y=-778。
-             * 不能只钉原点：cb10001 pivot 在身体中部，只写原点会把整个人顶到顶栏上方。 */
+            /* 摆位：骨架原点钉在画布 (0,153)（游戏 showPos；不按 bounds 居中/拉齐）。 */
             var selRoot = viewer.SpineRoot;
             var selBounds = UnionBoundsOf(selRoot);
             var selPos = selRoot != null ? selRoot.transform.position : Vector3.zero;
-            Check("select0-feet-anchored", selBounds.HasValue && Mathf.Abs(selPos.x) < 0.5f
-                  && Mathf.Abs(selBounds.Value.min.y + 778f) < 1f,
-                  selBounds.HasValue
-                      ? $"originX={selPos.x:F1}≈0 feetY={selBounds.Value.min.y:F1}≈-778"
-                      : "bounds 不可用");
+            Check("select0-origin-anchored", Mathf.Abs(selPos.x) < 0.5f && Mathf.Abs(selPos.y - 153f) < 0.5f,
+                  $"origin=({selPos.x:F1},{selPos.y:F1}) ≈ (0,153)");
             /* 固定比例：bounds 尺寸 = 原生尺寸×0.761（cb10001 实测 raw≈1432×1823 →
              * 约 1098×1398），必须明显大于旧 contain-fit 的 836 高（否则说明又被归一化）。 */
             Check("select0-fixed-size", selBounds.HasValue
@@ -490,12 +486,9 @@ public static class CgCharaViewerSmoke
                   $"zoom={viewer.ZoomFactor:F2} scale={viewer.SpineLocalScale.x:F2} base={viewer.SpineBaseScale:F3}（CheckDiffCloth：保持 zoom）");
             var clothRoot = viewer.SpineRoot;
             var clothPos = clothRoot != null ? clothRoot.transform.position : Vector3.zero;
-            var clothBoundsNow = UnionBoundsOf(clothRoot);
-            Check("cloth-switch-feet-anchored", clothBoundsNow.HasValue && Mathf.Abs(clothPos.x) < 0.5f
-                  && Mathf.Abs(clothBoundsNow.Value.min.y + 778f) < 1f,
-                  clothBoundsNow.HasValue
-                      ? $"originX={clothPos.x:F1}≈0 feetY={clothBoundsNow.Value.min.y:F1}≈-778"
-                      : "bounds 不可用");
+            Check("cloth-switch-origin-anchored", Mathf.Abs(clothPos.x) < 0.5f
+                  && Mathf.Abs(clothPos.y - 153f) < 0.5f,
+                  $"origin=({clothPos.x:F1},{clothPos.y:F1}) ≈ (0,153)");
             Check("cloth-switch-touch-rebuilt", viewer.TouchZoneCount == 3 && viewer.TouchZonesFromPrefab,
                   $"{viewer.TouchZoneCount}/{viewer.TouchZonesFromPrefab}");
             Check("cloth-switch-diff-replayed", viewer.CurrentDiff == 2
@@ -700,12 +693,9 @@ public static class CgCharaViewerSmoke
                   $"scale={viewer.SpineLocalScale.x:F3} base={viewer.SpineBaseScale:F3}（固定比例）");
             var swRoot = viewer.SpineRoot;
             var swPos = swRoot != null ? swRoot.transform.position : Vector3.zero;
-            var swBoundsNow = UnionBoundsOf(swRoot);
-            Check("fix3-switch-feet-anchored", swBoundsNow.HasValue && Mathf.Abs(swPos.x) < 0.5f
-                  && Mathf.Abs(swBoundsNow.Value.min.y + 778f) < 1f,
-                  swBoundsNow.HasValue
-                      ? $"originX={swPos.x:F1}≈0 feetY={swBoundsNow.Value.min.y:F1}≈-778"
-                      : "bounds 不可用");
+            Check("fix3-switch-origin-anchored", Mathf.Abs(swPos.x) < 0.5f
+                  && Mathf.Abs(swPos.y - 153f) < 0.5f,
+                  $"origin=({swPos.x:F1},{swPos.y:F1}) ≈ (0,153)");
 
             /* ---- 20) 双指捏合缩放（2026-11-22 修5，播放器新增入口；游戏 UI_ChaInfo 无捏合
              * 手势 —— 缩放只有 Zoom 滑条 + ± 钮，缩放常数/钳制对齐游戏真值

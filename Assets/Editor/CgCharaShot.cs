@@ -148,14 +148,12 @@ public static class CgCharaShot
             var sbLoad = UnionBoundsOf(viewer.SpineRoot);
             var rootLoad = viewer.SpineRoot;
             var loadPos = rootLoad != null ? rootLoad.transform.position : Vector3.zero;
-            // 脚线 ±40：装载瞬间精确 -778，但这里先泵了 90 帧 AVG_Idle，姿势变化会使
-            // Renderer bounds 底边自然漂移（实测 -805），非摆位误差；装载态精确断言在冒烟。
             if (!custom) Check("spine-fixed-placement", sbLoad.HasValue
                   && Mathf.Abs(viewer.SpineLocalScale.x - viewer.SpineBaseScale) < 1e-4f
-                  && Mathf.Abs(loadPos.x) < 0.5f && Mathf.Abs(sbLoad.Value.min.y + 778f) < 40f
+                  && Mathf.Abs(loadPos.x) < 0.5f && Mathf.Abs(loadPos.y - 153f) < 0.5f
                   && sbLoad.Value.size.y > 1000f,
                   sbLoad.HasValue
-                      ? $"size={sbLoad.Value.size.x:F0}×{sbLoad.Value.size.y:F0} originX={loadPos.x:F1} feetY={sbLoad.Value.min.y:F1} scale={viewer.SpineLocalScale.x:F3}"
+                      ? $"size={sbLoad.Value.size.x:F0}×{sbLoad.Value.size.y:F0} origin=({loadPos.x:F1},{loadPos.y:F1}) scale={viewer.SpineLocalScale.x:F3}"
                       : "bounds 不可用");
             if (!custom)
             {
