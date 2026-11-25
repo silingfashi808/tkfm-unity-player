@@ -12,19 +12,18 @@
 // CgGallery.FilteredChars 的口径对齐：搜 CG 标题/剧本号/共演者也能过滤出角色）。
 // 不做「全部/已获得/未获得」标签页（用户指定）。
 //
-// 卡片（gallery/ui/ 游戏解包图形，LoadTex = CgGallery 同款 File.ReadAllBytes+LoadImage）：
-//   card_frame.png（Battlebak_001 242×710）= 卡底板（占位态就是它）；
-//   立绘 portrait（gallery/chars/<id>.png 256×512）满铺内缩 6px（帧缘留边，比例同
-//   游戏 MemberSample 242:710 满铺口径，RawImage 无 preserveAspect 拉伸对齐游戏做法）；
-//   prop_1..5（UIicon_013..017 属性菱形）顶缘中央半压边；kind_1..5（UIicon_008..012
-//   职业菱形）底缘中央半压边；rare_r/sr/ssr 卡内右下角小字样（FitSize 23 高，
-//   CgGallery 卡口径）；card_choice（UIbak_035 九宫格）做选中态白色薄纱（最近返回卡）。
-//   装饰框 card_deco.png（UIbak_046a 252×804 银色尖角框，游戏角色图鉴同款）——
-//   中央透明叠在立绘之上盖住帧缘，上下菱形嵌在框自带尖角里。此前误用 Battlebak_001
-//   红橙底板当卡框、立绘满铺把它盖住，才显得「UI 不全」。
-//   网格几何：4 列 × cell 168×493（=242:710）+ 列距 8 + 边距 12 恰好铺满 720 逻辑宽；
-//   行/列距必须分离：列距固定 8（铺满约束），行距 72（游戏截图换算见下）。
-//   顶/底 padding 46 = 普通边距 12 + 菱形半悬出量（29）+ 余量，避免首末行图标被裁。
+// 卡片（gallery/ui/ 游戏解包图形，LoadTex = CgGallery 同款 File.ReadAllBytes+LoadImage）。
+// 2026-11-25 全部换成 prefab 序列化真值（uis.bundle UI_TestPlayList / UI_Material 的
+// Sample1..7 —— 与"角色图鉴"截图同一卡面构成，截图逐项实测吻合）：
+//   Background = Battlebak_001 238×700（卡底板，占位态就是它）；
+//   MainTexture（立绘 portrait gallery/chars/<id>.png 256×512）= 220×698 居中，
+//   横比拉伸（同游戏做法，RawImage 无 preserveAspect）；
+//   Line = card_deco.png（UIbak_046a 248×806 银色尖角框）居中——比底板宽 5、高 53，
+//   上下菱形尖角悬出底板之外（此前把银框拉成 cell+8×cell，比例变形、尖角不悬出）；
+//   Type1/Type2（属性/职业菱形 UIicon_013..017 / UIicon_008..012）= 100×100
+//   @ y=+330/-338（槽位中心系），嵌在银框上下插座里；
+//   rare_r/sr/ssr 卡内右下角小字样（FitSize 23 高，CgGallery 卡口径）；
+//   card_choice（UIbak_035 九宫格）做选中态白色薄纱（最近返回卡）。
 //
 // P1 缩略图分批装载（自 CgGallery.cs 移植，竖向网格改「首可见卡」驱动）：
 //   212 张 256×512 一次 LoadImage 会卡死十几秒（图鉴 P1 的原始动机），本页沿用同一套
@@ -84,26 +83,31 @@ namespace TkfmPlayer
         }
 
         // ---- 几何常量（画布 720×1600 参考系）
+        // 2026-11-25：换成游戏"角色图鉴"页 prefab 序列化真值（uis.bundle
+        // UI_TestPlayList / UI_Material 的 ScrollView/Sample1..7，两处完全一致）：
+        //   槽位 200×720；列 pos x = -454/-172/110/392 → 列步 282（列距 82）；
+        //   行 pos y = -397/-1217 → 行步 820（行距 100）；
+        //   padding 左 67（1242 − 67×2 − 4×200 − 3×82 = 66 右侧余量，截图右侧是滚动条）。
+        // 换算 ×720/1242（=0.5797）→ 槽位 116×417、列距 47.6、行距 58、左 pad 39。
         const float ViewW = 720f, ViewH = 1600f;
         const float HeaderH = 104f;                  // 顶部按钮带高（同 viewer 顶栏）
         const int Columns = 4;                       // 一排 4 卡
-        const float CellW = 168f;                    // 4×168 + 3×8 + 2×12 = 720 恰好铺满
-        const float CellH = 493f;                    // 242:710 比例 → 168×710/242
-        // 2026-11-24：游戏"角色图鉴"截图实测（864×1920，游戏 1242 逻辑宽）
-        // 卡高≈530px、行距≈87px（≈卡高 16%）；播放器原行距仅 20~25px（≈4%），
-        // 且属性菱形顶缘悬出、职业菱形底缘悬出 → 相邻两行图标净重叠。
-        // 游戏行距 87px 截图 ÷0.696(864/1242) = 125 游戏逻辑 → ×720/1242 = 72 播放器逻辑。
-        // 关键：行距与列距必须分离！二者共用 Gap=72 时列方向 4×168+3×72+2×12=912>720，
-        // 首尾两列被挤出 viewport 裁掉。列距恒 8 保证铺满，行距单独取 72。
-        const float GapX = 8f;                       // 列距：4×168+3×8+2×12=720 恰好铺满（不可改）
-        const float GapY = 72f;                      // 行距：游戏截图换算 72，消除菱形跨行重叠
-        const int PadSide = 12;                      // 左右/普通边距
-        const int PadEdge = 46;                      // 顶/底 = 12 + 菱形半悬出量 + 余量
-        // 卡内子件
-        const float PortraitInset = 6f;              // 立绘内缩（帧缘留边；sprite 透明边 ≈6/242）
-        const float EdgeIconSize = 66f;              // 属性/职业菱形（138 源图 → 卡宽 168 的 ~0.4）
-        const float DecoInsetX = -4f;                // 银色装饰框左右各外扩 4（252:804 → 168:493 对齐卡缘）
-        const float RareWordH = 23f;                 // 稀有度字样高（CgGallery 卡口径）
+        const float CellW = 116f;                    // 槽位 200 × 0.5797（4×116+3×47.6+39+39=720 恰好铺满）
+        const float CellH = 417f;                    // 槽位 720 × 0.5797
+        const float GapX = 47.6f;                    // 列距 82 × 0.5797
+        const float GapY = 58f;                      // 行距 100 × 0.5797
+        const int PadSide = 39;                      // 左边距 67 × 0.5797（右同样，铺满由 childAlignment 吸收）
+        const int PadEdge = 39;                      // 顶/底同普通边距（菱形悬出在卡内，不占行距）
+        // 卡内子件（均为槽位中心系真值 × 0.5797）：
+        const float CardBackW = 138f;                // Battlebak_001 238×700 → 138×406（比槽位宽 22×0.58）
+        const float CardBackH = 406f;
+        const float PortraitW = 128f;                // MainTexture 220×698 → 128×405
+        const float PortraitH = 405f;
+        const float DecoW = 144f;                    // UIbak_046a 248×806 → 144×467（上下悬出底板）
+        const float DecoH = 467f;
+        const float EdgeIconSize = 58f;              // 菱形 100×100 → 58
+        const float PropIconY = 191f;                // 属性 @ y=330 × 0.58（嵌银框上插座）
+        const float KindIconY = -196f;               // 职业 @ y=-338 × 0.58（嵌银框下插座）
         const float ChoiceExtend = 4f;               // 选中框外扩
 
         // ---- P1 分批装载常量（CgGallery 原值照搬）
@@ -394,7 +398,7 @@ namespace TkfmPlayer
             contentRt.anchoredPosition = Vector2.zero;
             grid = contentRt.GetComponent<GridLayoutGroup>();
             grid.cellSize = new Vector2(CellW, CellH);
-            grid.spacing = new Vector2(GapX, GapY);              // 列距 8 铺满 / 行距 72 防菱形跨行重叠
+            grid.spacing = new Vector2(GapX, GapY);              // 列步 282 / 行步 820（prefab 真值 ×0.5797）
             grid.padding = new RectOffset(PadSide, PadSide, PadEdge, PadEdge);
             grid.childAlignment = TextAnchor.UpperCenter;
             grid.constraint = GridLayoutGroup.Constraint.FixedColumnCount;
@@ -465,25 +469,42 @@ namespace TkfmPlayer
 
         void BuildCard(CharEntry c, bool sync)
         {
-            // 卡底板 = card_frame（占位态就是它，立绘后到不白屏）；Loading 口径 = 卡内立绘槽
-            var card = Panel("Card_" + c.id, contentRt, StripPlaceholder);
+            // 卡 = 槽位 cell（点击区）；底板/立绘/银框各自按 prefab 真值居中叠放。
+            // 槽位本体透明（游戏的 Sample RectTransform 无 graphic），底板即占位态。
+            var card = new GameObject("Card_" + c.id, typeof(RectTransform), typeof(Image));
+            card.transform.SetParent(contentRt, false);
             var rt = (RectTransform)card.transform;
             var fimg = card.GetComponent<Image>();
-            var fsp = LoadSpritePlain("gallery/ui/card_frame.png");
-            if (fsp != null) fimg.sprite = fsp;
+            fimg.color = new Color(0, 0, 0, 0.35f);   // 贴图未到时的暗色占位
+            fimg.raycastTarget = true;
             var btn = card.AddComponent<Button>();
             btn.targetGraphic = fimg;
             int id = c.id;
             btn.onClick.AddListener(() => OnCardClicked?.Invoke(id));
             cardFrames[id] = fimg;
 
-            // 立绘满铺内缩 6（帧缘留边）；贴图分批：同步直通即解，运行时先占位色/帧
+            // 底板 Battlebak_001 238×700（→138×406），居中（横向溢出槽位，同游戏）
+            var backGo = new GameObject("Back", typeof(RectTransform), typeof(Image));
+            backGo.transform.SetParent(rt, false);
+            var brt = (RectTransform)backGo.transform;
+            brt.anchorMin = new Vector2(0.5f, 0.5f); brt.anchorMax = new Vector2(0.5f, 0.5f);
+            brt.pivot = new Vector2(0.5f, 0.5f);
+            brt.sizeDelta = new Vector2(CardBackW, CardBackH);
+            brt.anchoredPosition = Vector2.zero;
+            var bimg = backGo.GetComponent<Image>();
+            var bsp = LoadSpritePlain("gallery/ui/card_frame.png");
+            if (bsp != null) bimg.sprite = bsp;
+            bimg.raycastTarget = false;
+
+            // 立绘 MainTexture 220×698（→128×405）居中；贴图分批：同步直通即解，
+            // 运行时先占位色/底板
             var imgGo = new GameObject("Pic", typeof(RectTransform), typeof(RawImage));
             imgGo.transform.SetParent(rt, false);
             var irt = (RectTransform)imgGo.transform;
-            Stretch(irt);
-            irt.offsetMin = new Vector2(PortraitInset, PortraitInset);
-            irt.offsetMax = new Vector2(-PortraitInset, -PortraitInset);
+            irt.anchorMin = new Vector2(0.5f, 0.5f); irt.anchorMax = new Vector2(0.5f, 0.5f);
+            irt.pivot = new Vector2(0.5f, 0.5f);
+            irt.sizeDelta = new Vector2(PortraitW, PortraitH);
+            irt.anchoredPosition = Vector2.zero;
             var raw = imgGo.GetComponent<RawImage>();
             raw.raycastTarget = false;
             stripPics[id] = raw;
@@ -492,66 +513,55 @@ namespace TkfmPlayer
             if (tex != null) { raw.texture = tex; raw.color = Color.white; }
             else raw.color = StripPlaceholder;
 
-            // 银色尖角装饰框：UIbak_046a（游戏角色图鉴同款，中央透明）。叠在立绘之上
-            // 盖住立绘帧缘，露出游戏同款的金属框 + 上下尖角；菱形图标嵌在尖角里。
+            // 银色尖角装饰框 Line=UIbak_046a 248×806（→144×467）居中：比底板宽 5、
+            // 高 53，上下菱形尖角悬出底板之外；叠在立绘之上盖住帧缘。
             var decoGo = new GameObject("Deco", typeof(RectTransform), typeof(Image));
             decoGo.transform.SetParent(rt, false);
             var drt = (RectTransform)decoGo.transform;
-            Stretch(drt);
-            drt.offsetMin = new Vector2(DecoInsetX, 0);
-            drt.offsetMax = new Vector2(-DecoInsetX, 0);
+            drt.anchorMin = new Vector2(0.5f, 0.5f); drt.anchorMax = new Vector2(0.5f, 0.5f);
+            drt.pivot = new Vector2(0.5f, 0.5f);
+            drt.sizeDelta = new Vector2(DecoW, DecoH);
+            drt.anchoredPosition = Vector2.zero;
             var dimg = decoGo.GetComponent<Image>();
             var dsp = LoadSpritePlain("gallery/ui/card_deco.png");
             if (dsp != null) dimg.sprite = dsp;
             dimg.raycastTarget = false;
 
-            // 属性菱形：顶缘中央半压边（UIicon_013..017）
+            // 属性菱形 Type1：100×100 @ y=+330（→58 @ y=191），嵌银框上插座
             var propTex = LoadTex("gallery/ui/prop_" + c.element + ".png");
             if (propTex != null)
             {
                 var pgo = new GameObject("PropIcon", typeof(RectTransform), typeof(RawImage));
                 pgo.transform.SetParent(rt, false);
                 var prt = (RectTransform)pgo.transform;
-                prt.anchorMin = new Vector2(0.5f, 1); prt.anchorMax = new Vector2(0.5f, 1);
+                prt.anchorMin = new Vector2(0.5f, 0.5f); prt.anchorMax = new Vector2(0.5f, 0.5f);
                 prt.pivot = new Vector2(0.5f, 0.5f);
                 prt.sizeDelta = new Vector2(EdgeIconSize, EdgeIconSize);
-                prt.anchoredPosition = Vector2.zero;    // 中心压在顶缘上 = 半悬出
+                prt.anchoredPosition = new Vector2(0, PropIconY);
                 var praw = pgo.GetComponent<RawImage>();
                 praw.texture = propTex;
                 praw.raycastTarget = false;
             }
 
-            // 职业菱形：底缘中央半压边（UIicon_008..012）
+            // 职业菱形 Type2：100×100 @ y=-338（→58 @ y=-196），嵌银框下插座
             var kindTex = LoadTex("gallery/ui/kind_" + c.kind + ".png");
             if (kindTex != null)
             {
                 var kgo = new GameObject("KindIcon", typeof(RectTransform), typeof(RawImage));
                 kgo.transform.SetParent(rt, false);
                 var krt = (RectTransform)kgo.transform;
-                krt.anchorMin = new Vector2(0.5f, 0); krt.anchorMax = new Vector2(0.5f, 0);
+                krt.anchorMin = new Vector2(0.5f, 0.5f); krt.anchorMax = new Vector2(0.5f, 0.5f);
                 krt.pivot = new Vector2(0.5f, 0.5f);
                 krt.sizeDelta = new Vector2(EdgeIconSize, EdgeIconSize);
-                krt.anchoredPosition = Vector2.zero;
+                krt.anchoredPosition = new Vector2(0, KindIconY);
                 var kraw = kgo.GetComponent<RawImage>();
                 kraw.texture = kindTex;
                 kraw.raycastTarget = false;
             }
 
-            // 稀有度字样：卡内右下角（CgGallery 卡 FitSize 23 高口径）
-            var rareTex = LoadTex(RaritySpritePath(c.rarity));
-            if (rareTex != null)
-            {
-                var rgo = new GameObject("RareWord", typeof(RectTransform), typeof(RawImage));
-                rgo.transform.SetParent(rt, false);
-                var rrt = (RectTransform)rgo.transform;
-                rrt.anchorMin = new Vector2(1, 0); rrt.anchorMax = new Vector2(1, 0);
-                rrt.pivot = new Vector2(1, 0);
-                rrt.sizeDelta = FitSize(rareTex, RareWordH);
-                rrt.anchoredPosition = new Vector2(-5, 8);
-                var rraw = rgo.GetComponent<RawImage>();
-                rraw.texture = rareTex;
-                rraw.raycastTarget = false;
-            }
+            // 稀有度字样：本页不显示——游戏 prefab 真值（UI_TestPlayList / UI_Material
+            // Sample）没有 RareWord 节点，卡面只有 属性/职业 两枚菱形（2026-11-25 移除，
+            // 此前从 CgGallery 卡口径带过来的 SSR 字样会与底部职业菱形相挤）。
 
             // 选中态：UIbak_035 九宫格白色薄纱（最近返回/选中的卡；可选件，低强度不抢视觉）
             var choice = new GameObject("Choice", typeof(RectTransform), typeof(Image));
@@ -774,17 +784,7 @@ namespace TkfmPlayer
             return false;
         }
 
-        // 稀有度字样：UI_FilterSort rare_1/2/3 → UIicon_055b/055a/055（N 不进图鉴）
-        static string RaritySpritePath(int rarity)
-        {
-            switch (rarity)
-            {
-                case 1: return "gallery/ui/rare_r.png";
-                case 2: return "gallery/ui/rare_sr.png";
-                case 3: return "gallery/ui/rare_ssr.png";
-                default: return null;
-            }
-        }
+        // 稀有度字样：本页已移除（prefab 真值无 RareWord，2026-11-25）。
 
         // 按目标高算 RawImage 尺寸（保持纹理纵横比；RawImage 无 preserveAspect）
         static Vector2 FitSize(Texture2D tex, float height)

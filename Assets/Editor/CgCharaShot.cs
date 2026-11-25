@@ -101,12 +101,13 @@ public static class CgCharaShot
             var gridPx = gridTex.GetPixels32();
             var bgC = (Color32)(Color)new Color(0.102f, 0.082f, 0.129f, 1f);   // #1A1521
 
-            // 4 列卡带：GridLayoutGroup 4 列、卡 168 + 间距 8、左右边距 12
-            //（CgCharaGridUi 真值）→ 列带 x = [12,180]/[188,356]/[364,532]/[540,708]。
+            // 4 列卡带：GridLayoutGroup 4 列、槽位 116 + 列距 47.6、左右边距 39
+            //（CgCharaGridUi 2026-11-25 prefab 真值）→ 底板（比槽位宽 22）列带 x ≈
+            // [5,144]/[152,292]/[300,440]/[448,588]，取整列带统计非背景占比。
             // 统计区取视口 y ∈ [200,1400)（避开顶部 HeaderH=104 按钮带与底部滚动余量）。
             int bandOk = 0;
             var bandFracs = new List<float>();
-            foreach (var (x0, x1) in new[] { (12, 180), (188, 356), (364, 532), (540, 708) })
+            foreach (var (x0, x1) in new[] { (5, 144), (152, 292), (300, 440), (448, 588) })
             {
                 var st = NonBgStats(gridPx, w, x0, 200, x1, 1400, bgC, 12);
                 bandFracs.Add(st.frac);
