@@ -23,7 +23,8 @@
 //   新增 §14 换装（cb10001 三变体 / 真实 BtnHanger2 按钮 / zoom 保持 / 居中复位 / 触摸分区
 //   重建 / diff 回放 / 单变体探测 + PressHanger 守卫）、§15 暴露度（AvailableDiffCount=3、无 0 档无数字、
 //   循环 0→1→2→3→0 皮肤名 default/Lv1/Lv2/Lv3、真实 BtnCloth 按钮）、§16 缩放（钳 0.5/2.5、
-//   ± 步进 0.1、滑条双向同步）、§17 拖动（游戏 DRAG 边界钳制 ±860/−870..+2070、拖动抑制
+//   ± 步进 0.1、滑条双向同步、zoom-visual-range-1-2.5-0.5 = 渲染尺寸严格 1:2.5:0.5，对齐游戏
+//   「zoom 即绝对 localScale」口径）、§17 拖动（游戏 DRAG 边界钳制 ±860/−870..+2070、拖动抑制
 //   一次点击触摸反应）。注：gallery 214 人全是多变体（bundle_index 对账 0/212 单变体在册）
 //   → 衣架置灰路径以探测断言（cb10943 无 _1/_2）+ PressHanger 守卫 no-op 覆盖。
 using System;
@@ -541,6 +542,25 @@ public static class CgCharaViewerSmoke
                   && Mathf.Abs(viewer.SpineLocalScale.x - viewer.SpineBaseScale * 2.5f) < 1e-4f
                   && Mathf.Abs(viewer.SpineLocalScale.z - 1f) < 1e-4f,
                   $"zoom={viewer.ZoomFactor:F2} slider={viewer.ZoomSlider.value:F2} scale={viewer.SpineLocalScale.x:F2} base={viewer.SpineBaseScale:F3}");
+            /* 【2026-11-25 缩放幅度（视觉口径）】游戏 zoom 是「绝对 localScale」——
+             * SPINE_MIN/MAX_SIZE = 0.5/2.5、SPINE_DEFAULT_SCALE = (1,1,1)（ctor 初始化 +
+             * 打开时滑条正好落在 25% 填充位，两条独立证据），即上限 = 默认的 2.5 倍。
+             * 播放器的 localScale = base×zoom，所以渲染 bounds 高度必须严格 1 : 2.5 : 0.5。
+             * 旧 contain-fit 时代 base 随角色变（乌鲁塔 0.435），2.5 档的实际绝对缩放只有
+             * 1.09，实机看起来「最大档比游戏小一大圈」——本断言就是防它再漂。 */
+            viewer.SetZoomForTest(1f);
+            var z1B = UnionBoundsOf(viewer.SpineRoot);
+            viewer.SetZoomForTest(3f);
+            var z25B = UnionBoundsOf(viewer.SpineRoot);
+            viewer.SetZoomForTest(0.1f);
+            var z05B = UnionBoundsOf(viewer.SpineRoot);
+            Check("zoom-visual-range-1-2.5-0.5", z1B.HasValue && z25B.HasValue && z05B.HasValue
+                  && Mathf.Abs(z25B.Value.size.y / z1B.Value.size.y - 2.5f) < 0.02f
+                  && Mathf.Abs(z05B.Value.size.y / z1B.Value.size.y - 0.5f) < 0.02f,
+                  z1B.HasValue && z25B.HasValue && z05B.HasValue
+                      ? $"h1={z1B.Value.size.y:F0} h2.5={z25B.Value.size.y:F0} h0.5={z05B.Value.size.y:F0}（应 = 1 : 2.5 : 0.5）"
+                      : "bounds 不可用");
+            viewer.SetZoomForTest(2.5f);                 // 还原到 clamp-max 现场（下一条断言 2.5−0.1）
             var zoomOutGo = GameObject.Find("BtnZoomOut");
             var zoomOutBtn = zoomOutGo != null ? zoomOutGo.GetComponent<UnityEngine.UI.Button>() : null;
             Check("zoom-out-btn", zoomOutBtn != null, zoomOutGo != null ? zoomOutGo.name : "null");

@@ -42,6 +42,13 @@ public static class CgCharaShot
         int shotChar = 0;
         int.TryParse(Environment.GetEnvironmentVariable("TKFM_SHOT_CHAR"), out shotChar);
         bool custom = shotChar > 0;
+        // 2026-11-25：TKFM_SHOT_ZOOM=<倍率> 指定出图缩放（默认 1 = 游戏默认档），
+        // 用于核对缩放上下限（0.5/2.5）与游戏一致。
+        float shotZoom = 1f;
+        if (!float.TryParse(Environment.GetEnvironmentVariable("TKFM_SHOT_ZOOM"),
+                System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out shotZoom) || shotZoom <= 0f)
+            shotZoom = 1f;
         var result = new Dictionary<string, object>();
         var fails = new List<string>();
         void Check(string name, bool ok, object detail = null)
@@ -157,7 +164,7 @@ public static class CgCharaShot
                 Check("viewer-cloth-diff-zoom", viewer.CurrentCloth == 1 && viewer.CurrentDiff >= 1,
                       $"cloth={viewer.CurrentCloth} diff={viewer.CurrentDiff}");
             }
-            viewer.SetZoomForTest(1f);              // 固定比例口径：游戏默认 zoom=1 出图
+            viewer.SetZoomForTest(shotZoom);        // 固定比例口径：默认 zoom=1（游戏默认档）出图
             Pump(viewer, 30);
 
             var texA = Capture(stage, canvas, uiCam, w, h);            // A = 全 UI
@@ -205,8 +212,14 @@ public static class CgCharaShot
             // 带 image y≈1434..1486（顶栏正下方，fit 后不再被全屏立绘吞掉）都排除在外。
             // 固定比例 → 立绘接近满屏（允许横向裁切），像素 bbox 高度 >900。
             var sp = NonBgStats(pxB, w, 0, 110, 720, 1420, bgC, 12);
-            Check("spine-painted", sp.frac > 0.02f && sp.frac < 0.85f && sp.maxX >= 0,
-                  $"nonBg={sp.frac:P1} bbox=[{sp.minX},{sp.minY},{sp.maxX},{sp.maxY}]");
+            // 该断言只描述「默认档（zoom=1）下立绘大致占住统计区」。TKFM_SHOT_ZOOM 出来的
+            // 缩放档位图必然偏离（2.5 档满屏 >85%、0.5 档 <2%），不做断言只记日志。
+            bool zoomDefault = Mathf.Abs(shotZoom - 1f) < 1e-4f;
+            if (zoomDefault)
+                Check("spine-painted", sp.frac > 0.02f && sp.frac < 0.85f && sp.maxX >= 0,
+                      $"nonBg={sp.frac:P1} bbox=[{sp.minX},{sp.minY},{sp.maxX},{sp.maxY}]");
+            else
+                Debug.Log($"[chara-shot] spine-painted 跳过（zoom={shotZoom:F2}）nonBg={sp.frac:P1}");
             /* 像素 bbox 只做「画到了」的日志（深色衣服/半透明区域会被 12 级差漏检，
              * 不作为几何断言）；尺寸与摆位口径以 bounds 为准。 */
             float cy = (sp.minY + sp.maxY) / 2f;
@@ -219,7 +232,7 @@ public static class CgCharaShot
                       : "bounds 不可用");
 
             string viewerPng = custom
-                ? $"D:/Unity/exp/out/chara_smoke/chara_shot_viewer_{shotChar}.png"
+                ? $"D:/Unity/exp/out/chara_smoke/chara_shot_viewer_{shotChar}{(Mathf.Abs(shotZoom - 1f) > 1e-4f ? "_z" + shotZoom.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) : "")}.png"
                 : "D:/Unity/exp/out/chara_smoke/chara_shot_viewer.png";
             Debug.Log($"[chara-shot] viewer -> {viewerPng}");
             WritePng(texA, viewerPng);
