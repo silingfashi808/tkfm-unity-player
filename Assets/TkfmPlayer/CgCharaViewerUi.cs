@@ -148,10 +148,13 @@ namespace TkfmPlayer
         // 游戏折算 1327.5px → 0.767×1327.5/1337 = 0.761。
         // SpineOriginY = 游戏摆位原点（showPos）的画布 y。由乌鲁塔对齐反推：固定比例
         // 0.761 下 bounds 底边落在 -778（游戏脚底 1894px）时，baseline.localPosition.y
-        // =257 游戏单位 × UiK(1600/2688) ≈ 153。各角色 pivot 高度不同，脚底自然不齐
-        //（游戏也不齐；高角色允许被下缘裁一点，不做逐人归一化）。
+        // =257 游戏单位 × UiK(1600/2688) ≈ 153。
+        // SpineFeetY = 脚线（世界 y）。原点先按 SpineOriginY 落位，再把 bounds 底边对齐到这里
+        // —— cb prefab 的 pivot 不统一（cb10018 在上身、cb10001 魔王巴尔在身体中部），只写
+        // 原点会把 pivot 靠中的高角色整条顶到顶栏上方，页面里只剩腿（2026-11-25 实机反馈）。
         const float SpineUnitFix = 0.761f;
         const float SpineOriginY = 153f;
+        const float SpineFeetY = -778f;         // = 屏 y 1578（1600 画布：800 - (-778)）
         // 配色（近黑紫底 + 淡蓝点缀，与首页背景色系一致）
         static readonly Color BarColor = new Color(0.10f, 0.08f, 0.13f, 0.92f);
         static readonly Color RowColor = new Color(1f, 1f, 1f, 0.08f);
@@ -1245,15 +1248,24 @@ namespace TkfmPlayer
             baseScale = SpineUnitFix;
             float s = baseScale * zoomFactor;
             a.transChar.localScale = new Vector3(s, s, 1f);
-            // 摆位：游戏 showPos 只写骨架原点 —— 原点 (0,SpineOriginY)，不按 bounds 居中、
-            // 也不把脚底拉齐（cb10018 原点在上身，cb10009 更高；各 pivot 不同是 prefab 真值）。
-            // 世界坐标直写（父链 mActorParentTrans 带 UiK=1600/2688 桥接，见 CgActors ctor）。
+            // 摆位分两步（世界坐标直写，父链 mActorParentTrans 带 UiK=1600/2688 桥接）：
+            // ① 骨架原点按游戏 showPos 落到 (0,SpineOriginY)，保持横向与游戏一致；
+            // ② 各 cb prefab 的 pivot 高度不统一（cb10018 在上身、cb10001 魔王巴尔在身体
+            //    中部），只写原点会把 pivot 靠中的高角色整条顶到顶栏上方（实机只剩腿）。
+            //    故再把 bounds 底边对齐脚线 SpineFeetY —— 只改垂直位置、不动 0.761 的比例，
+            //    角色之间的原生大小差仍然保留（这才是 14cc065 要修的东西）。
             var wp = a.transChar.position;
             a.transChar.position = new Vector3(0f, SpineOriginY, wp.z);
+            var sb = UnionBounds(a.Root);                // 缩放后的世界 bounds
+            if (sb.HasValue)
+            {
+                float dy = SpineFeetY - sb.Value.min.y;
+                a.transChar.position = new Vector3(0f, SpineOriginY + dy, wp.z);
+            }
             dragBaseline = a.transChar.localPosition;   // 拖动钳制的基线（见 ApplyDrag 注释）
-            var sb = UnionBounds(a.Root);
-            float finW = sb.HasValue ? sb.Value.size.x : 0f, finH = sb.HasValue ? sb.Value.size.y : 0f;
-            Debug.Log($"[TKFM] [chara] place {a.assetName} raw={(b.HasValue ? b.Value.size.x : 0f):F0}×{(b.HasValue ? b.Value.size.y : 0f):F0} fix={baseScale:F3} zoom={zoomFactor:F2} final={finW:F0}×{finH:F0} origin->(0,{SpineOriginY:F0}) scale={a.transChar.localScale.x:F2} baseline=({dragBaseline.x:F0},{dragBaseline.y:F0})");
+            var sb2 = UnionBounds(a.Root);
+            float finW = sb2.HasValue ? sb2.Value.size.x : 0f, finH = sb2.HasValue ? sb2.Value.size.y : 0f;
+            Debug.Log($"[TKFM] [chara] place {a.assetName} raw={(b.HasValue ? b.Value.size.x : 0f):F0}×{(b.HasValue ? b.Value.size.y : 0f):F0} fix={baseScale:F3} zoom={zoomFactor:F2} final={finW:F0}×{finH:F0} feetY={(sb2.HasValue ? sb2.Value.min.y : 0f):F0}->{SpineFeetY:F0} scale={a.transChar.localScale.x:F2} baseline=({dragBaseline.x:F0},{dragBaseline.y:F0})");
         }
 
         static Bounds? UnionBounds(GameObject root)
