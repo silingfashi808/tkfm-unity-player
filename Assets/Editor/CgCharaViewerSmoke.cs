@@ -13,10 +13,10 @@
 // 切换 + 播完回 AVG_Idle（AVG_Hit 兜底 / Act_11..12 分区优先）、语音缺失静默跳过（10023 空池）、
 // 连点 5 次特殊反应（Act_12）、TouchArea 底层、关页触摸复位；动画推进 PumpTouchFrame 手泵。
 // （命中点随重构后的立绘居中调整：SpineCenter (-118,-52) → (0,-52)。）
-// 【2026-11-22 修2/修3（contain-fit 居中 + 状态不跨角色）】旧「原样显示 (1,1,1)」口径作废：
-//   select0-scale-asloaded → select0-scale-fit（localScale = SpineBaseScale×zoom，cap ≤1）；
-//   select0-bounds-centered 保留（fit 后 bounds 中心仍 ≈ SpineCenter(0,-52)）；
-//   switch-scale-reset 改按「zoom 复位 1 + scale = 新角色 fit 基准」断言。
+// 【2026-11-25 固定比例（替代 2026-11-22 contain-fit）】
+//   select0-scale-fixed（localScale = SpineUnitFix×zoom，默认 0.761×1）；
+//   select0-origin-anchored（骨架原点 = 画布 (0,153)，不按 bounds 居中/拉齐）；
+//   select0-fixed-size（bounds = 原生 1823×0.761 ≈ 1387，明显大于旧 fit 的 836）。
 //   新增 select0-bounds-fit（bounds ≤ 可视区 640×1416 且贴边）与 §19 修3 回归（换角色
 //   cloth/diff/zoom 全复位、装载恒 _0 变体）；zoom-* 的 scale 断言一律按
 //   SpineBaseScale×zoomFactor 对账（新增只读钩子 SpineBaseScale）。
@@ -107,8 +107,8 @@ public static class CgCharaViewerSmoke
                   $"tex={viewer.Grid.ThumbTexCount} cards={viewer.Grid.CardsWithTexture}");
 
             // ---- 3) 点卡进鉴赏（SelectIndex(0) = 10001 魔王巴尔）：装载 cb10001_0、AVG_Idle、
-            //         contain-fit 显示（localScale=baseScale×zoom ≤1、bounds 中心≈SpineCenter、
-            //         bounds ≤ 可视区）；网格隐藏、鉴赏页在前台
+            //         固定比例显示（localScale=SpineUnitFix×zoom、骨架原点钉脚底线）；
+            //         网格隐藏、鉴赏页在前台
             viewer.SelectIndex(0);
             Check("select0-loaded", viewer.SpineLoaded && viewer.SpineRoot != null
                   && viewer.SelectedId > 0,
@@ -117,35 +117,27 @@ public static class CgCharaViewerSmoke
                   $"{viewer.GridVisible}/{viewer.InViewerState}");
             Check("select0-anim-avg-idle", viewer.SpineAnimationName == "AVG_Idle",
                   viewer.SpineAnimationName + "（真值 CHAR_IDLE_NAME；Idle 会摘表情附件）");
-            /* 【2026-11-22 修2 contain-fit 口径】旧 select0-scale-asloaded（zoom=1 → (1,1,1)）
-             * 作废：默认摆位 = contain-fit + 居中，localScale = baseScale×zoom（cap 1 =
-             * 不超装载原样）；基准经 SpineBaseScale 钩子对账。 */
+            /* 【2026-11-25 固定比例口径】默认摆位 = SpineUnitFix×zoom，不再 contain-fit。
+             * 游戏 UI_ChaInfo.SPINE_DEFAULT_SCALE=(1,1,1)、无按角色 bounds 归一化；播放器
+             * 只补单位差（0.761），zoom=1 时 localScale 恒等于 SpineBaseScale。 */
             var sc = viewer.SpineLocalScale;
-            Check("select0-scale-fit", Mathf.Abs(sc.x - viewer.SpineBaseScale) < 1e-4f
+            Check("select0-scale-fixed", Mathf.Abs(sc.x - viewer.SpineBaseScale) < 1e-4f
                   && Mathf.Abs(sc.x - sc.y) < 1e-4f && Mathf.Abs(sc.z - 1f) < 1e-4f
-                  && sc.x > 0f && sc.x <= 1f + 1e-4f && Mathf.Abs(viewer.ZoomFactor - 1f) < 1e-4f,
-                  $"{sc.x:F3}/{sc.y:F3}/{sc.z:F1} base={viewer.SpineBaseScale:F3} zoom={viewer.ZoomFactor:F2}（fit 基准 ≤1）");
-            /* 旧 select0-repositioned（localPosition 拉回 ±360/±800 画布口径）作废：断言用
-             * 世界口径 —— contain-fit 缩放+平移后 Renderer bounds 中心 ≈ SpineCenter(0,-52)。 */
-            var selBounds = UnionBoundsOf(viewer.SpineRoot);
-            Check("select0-bounds-centered", selBounds.HasValue
-                  && Mathf.Abs(selBounds.Value.center.x) < 1f
-                  && Mathf.Abs(selBounds.Value.center.y + 52f) < 1f,
+                  && Mathf.Abs(sc.x - 0.761f) < 1e-3f && Mathf.Abs(viewer.ZoomFactor - 1f) < 1e-4f,
+                  $"{sc.x:F3}/{sc.y:F3}/{sc.z:F1} base={viewer.SpineBaseScale:F3} zoom={viewer.ZoomFactor:F2}（固定比例）");
+            /* 摆位：骨架原点钉在画布 (0,153)（游戏 showPos；不按 bounds 居中/拉齐）。 */
+            var selRoot = viewer.SpineRoot;
+            var selBounds = UnionBoundsOf(selRoot);
+            var selPos = selRoot != null ? selRoot.transform.position : Vector3.zero;
+            Check("select0-origin-anchored", Mathf.Abs(selPos.x) < 0.5f && Mathf.Abs(selPos.y - 153f) < 0.5f,
+                  $"origin=({selPos.x:F1},{selPos.y:F1}) ≈ (0,153)");
+            /* 固定比例：bounds 尺寸 = 原生尺寸×0.761（cb10001 实测 raw≈1432×1823 →
+             * 约 1098×1398），必须明显大于旧 contain-fit 的 836 高（否则说明又被归一化）。 */
+            Check("select0-fixed-size", selBounds.HasValue
+                  && Mathf.Abs(selBounds.Value.size.y - 1823f * 0.761f) < 12f
+                  && selBounds.Value.size.y > 1300f,
                   selBounds.HasValue
-                      ? $"({selBounds.Value.center.x:F1},{selBounds.Value.center.y:F1}) ≈ (0,-52)"
-                      : "bounds 不可用");
-            /* 【修2 新增】contain-fit：缩放后 bounds 整体落在可视区（宽 640 = 720-2×40、
-             * 高 1416 = 1600-104-2×40）内，且至少一维贴边（或基准已 cap 到 1 不放大）。 */
-            const float FitAvailW = 640f, FitAvailH = 1416f;
-            bool fitIn = selBounds.HasValue && selBounds.Value.size.x <= FitAvailW + 2f
-                         && selBounds.Value.size.y <= FitAvailH + 2f;
-            bool fitTight = selBounds.HasValue
-                && (Mathf.Abs(selBounds.Value.size.x - FitAvailW) < 2f
-                    || Mathf.Abs(selBounds.Value.size.y - FitAvailH) < 2f
-                    || viewer.SpineLocalScale.x >= 1f - 1e-4f);
-            Check("select0-bounds-fit", fitIn && fitTight,
-                  selBounds.HasValue
-                      ? $"{selBounds.Value.size.x:F0}×{selBounds.Value.size.y:F0} ≤ 640×1416 且贴边（scale={viewer.SpineLocalScale.x:F3}）"
+                      ? $"{selBounds.Value.size.x:F0}×{selBounds.Value.size.y:F0}（= raw 1823×0.761≈1387）"
                       : "bounds 不可用");
             /* 注：不再断言居中 localPosition 落在游戏 DRAG 绝对边界内——原样 scale=1 的
              * 居中基线（cb10001 实测 y≈-1596，骨架原点在脚部）本就在 -870 之外，拖动钳制
@@ -161,12 +153,11 @@ public static class CgCharaViewerSmoke
                   && viewer.SelectedId != prevId,
                   $"{viewer.SpineLoaded}/{prevId}->{viewer.SelectedId}");
             Check("switch-anim", viewer.SpineAnimationName == "AVG_Idle", viewer.SpineAnimationName);
-            /* 旧 switch-scale-reset（localScale 回 (1,1,1)）随修2 作废：换角色 = zoom 复位 1、
-             * localScale = 新角色 contain-fit 基准（SpineBaseScale；cloth/diff 复位见 §19）。 */
+            /* 换角色 = zoom 复位 1、localScale = 固定基准（SpineBaseScale；cloth/diff 复位见 §19）。 */
             var sc2 = viewer.SpineLocalScale;
             Check("switch-scale-reset", Mathf.Abs(viewer.ZoomFactor - 1f) < 1e-4f
                   && Mathf.Abs(sc2.x - viewer.SpineBaseScale) < 1e-4f
-                  && Mathf.Abs(sc2.x - sc2.y) < 1e-4f && sc2.x > 0f && sc2.x <= 1f + 1e-4f,
+                  && Mathf.Abs(sc2.x - sc2.y) < 1e-4f && Mathf.Abs(sc2.x - 0.761f) < 1e-3f,
                   $"{sc2.x:F3} base={viewer.SpineBaseScale:F3} zoom={viewer.ZoomFactor:F2}（换角色复位）");
 
             // ---- 5) 未知 id：安全 no-op（当前选中不被破坏）
@@ -357,10 +348,11 @@ public static class CgCharaViewerSmoke
             Check("t-zones-from-prefab", viewer.TouchZonesFromPrefab && viewer.TouchZoneCount == 3,
                   $"{viewer.TouchZonesFromPrefab}/{viewer.TouchZoneCount}（prefab 真值 Touch_00/01/02）");
 
-            // 命中/未命中：contain-fit 显示下立绘中心 = (0,-52)（SpineCenter），命中某分区；
-            // 未命中点取 Touch 多边形世界 AABB 外（collider 包围盒外推 30px，不依赖显示
-            // 尺寸口径，fit/原样时代通用）
-            int zoneCenter = viewer.TouchZoneAt(0f, -52f);
+            // 命中/未命中：固定比例显示下取立绘 bounds 中心（随骨架原点/原生尺寸变化，不能再写死
+            // (0,-52)）；未命中点取 Touch 多边形世界 AABB 外（collider 包围盒外推 30px）。
+            var tB = UnionBoundsOf(viewer.SpineRoot);
+            var tc = tB.HasValue ? (Vector2)tB.Value.center : new Vector2(0f, -52f);
+            int zoneCenter = viewer.TouchZoneAt(tc.x, tc.y);
             Check("t-zone-hit-center", zoneCenter >= 0 && zoneCenter <= 2, zoneCenter.ToString());
             var colB = UnionColliderBounds(viewer.SpineRoot);
             int zoneMiss = colB.HasValue ? viewer.TouchZoneAt(colB.Value.max.x + 30f, colB.Value.center.y) : -1;
@@ -368,7 +360,7 @@ public static class CgCharaViewerSmoke
                   $"{zoneMiss}（Touch 多边形 AABB x={colB?.max.x:F0} 外 30px）");
 
             // 反应：命中 → cb10001 无 Act_NN → AVG_Hit；ReactBusy；track0 当前动画确实切换
-            bool reacted = viewer.TouchReactAt(0f, -52f);
+            bool reacted = viewer.TouchReactAt(tc.x, tc.y);
             string curAnim0 = viewer.SpineSAnim?.state?.GetCurrent(0)?.Animation?.Name ?? "";
             Check("t-react-started", reacted && viewer.ReactBusy && viewer.LastReactAnimation == "AVG_Hit",
                   $"{reacted}/{viewer.ReactBusy}/{viewer.LastReactAnimation}");
@@ -377,7 +369,7 @@ public static class CgCharaViewerSmoke
                   $"{viewer.LastVoiceName}/{viewer.VoicePoolCount}（edit-mode 无 Audio → 静默跳过；10001 号段 133 条）");
 
             // 反应期间再点击：不重启（返回 false、ReactBusy 保持、动画名不变）
-            bool again = viewer.TouchReactAt(0f, -52f);
+            bool again = viewer.TouchReactAt(tc.x, tc.y);
             Check("t-react-busy-no-restart", !again && viewer.ReactBusy && viewer.LastReactAnimation == "AVG_Hit",
                   $"{again}/{viewer.ReactBusy}/{viewer.LastReactAnimation}");
 
@@ -491,13 +483,11 @@ public static class CgCharaViewerSmoke
             Check("cloth-switch-zoom-kept", Mathf.Abs(viewer.ZoomFactor - 1.5f) < 1e-4f
                   && Mathf.Abs(viewer.SpineLocalScale.x - viewer.SpineBaseScale * 1.5f) < 1e-4f,
                   $"zoom={viewer.ZoomFactor:F2} scale={viewer.SpineLocalScale.x:F2} base={viewer.SpineBaseScale:F3}（CheckDiffCloth：保持 zoom）");
-            var clothBounds = UnionBoundsOf(viewer.SpineRoot);
-            Check("cloth-switch-recentered", clothBounds.HasValue
-                  && Mathf.Abs(clothBounds.Value.center.x) < 1f
-                  && Mathf.Abs(clothBounds.Value.center.y + 52f) < 1f,
-                  clothBounds.HasValue
-                      ? $"({clothBounds.Value.center.x:F1},{clothBounds.Value.center.y:F1}) ≈ (0,-52)"
-                      : "bounds 不可用");
+            var clothRoot = viewer.SpineRoot;
+            var clothPos = clothRoot != null ? clothRoot.transform.position : Vector3.zero;
+            Check("cloth-switch-origin-anchored", Mathf.Abs(clothPos.x) < 0.5f
+                  && Mathf.Abs(clothPos.y - 153f) < 0.5f,
+                  $"origin=({clothPos.x:F1},{clothPos.y:F1}) ≈ (0,153)");
             Check("cloth-switch-touch-rebuilt", viewer.TouchZoneCount == 3 && viewer.TouchZonesFromPrefab,
                   $"{viewer.TouchZoneCount}/{viewer.TouchZonesFromPrefab}");
             Check("cloth-switch-diff-replayed", viewer.CurrentDiff == 2
@@ -592,10 +582,12 @@ public static class CgCharaViewerSmoke
                   $"({dragP0.x:F1},{dragP0.y:F1})->({dragP1.x:F1},{dragP1.y:F1})（÷UiK=×{1f / CgActors.UiK:F2}）");
             // 拖动抑制一次点击：dragSuppressClick 置位 → 第一次点击被吞、再一次正常反应
             string lastBeforeDrag = viewer.LastReactAnimation;
-            viewer.TouchAreaClickForTest(0f, -52f);
+            var dragHit = UnionBoundsOf(viewer.SpineRoot);
+            var dh = dragHit.HasValue ? (Vector2)dragHit.Value.center : new Vector2(0f, -52f);
+            viewer.TouchAreaClickForTest(dh.x, dh.y);
             Check("drag-suppress-click", !viewer.ReactBusy && viewer.LastReactAnimation == lastBeforeDrag,
                   $"react={viewer.LastReactAnimation}（拖后首次点击被抑制）");
-            viewer.TouchAreaClickForTest(0f, -52f);
+            viewer.TouchAreaClickForTest(dh.x, dh.y);
             Check("drag-suppress-once-fires", viewer.ReactBusy && viewer.LastReactAnimation.Length > 0,
                   $"react={viewer.LastReactAnimation}（第二次点击恢复正常）");
             for (int i = 0; i < 1800 && viewer.ReactBusy; i++) viewer.PumpTouchFrame(1f / 60f);
@@ -676,15 +668,14 @@ public static class CgCharaViewerSmoke
                   && (noLv || (viewer.SpineSAnim?.skeleton?.Skin?.Name ?? "") == "Lv" + viewer.CurrentDiff)
                   && Mathf.Abs(viewer.ZoomFactor - 1f) < 1e-4f,
                   $"diff={viewer.CurrentDiff} skin={viewer.SpineSAnim?.skeleton?.Skin?.Name} zoom={viewer.ZoomFactor:F2}（复位=首档）");
-            Check("fix3-switch-scale-fit", Mathf.Abs(viewer.SpineLocalScale.x - viewer.SpineBaseScale) < 1e-4f
-                  && viewer.SpineBaseScale > 0f && viewer.SpineBaseScale <= 1f + 1e-4f,
-                  $"scale={viewer.SpineLocalScale.x:F3} base={viewer.SpineBaseScale:F3}（新角色 fit 基准）");
-            var swB = UnionBoundsOf(viewer.SpineRoot);
-            Check("fix3-switch-recentered", swB.HasValue
-                  && Mathf.Abs(swB.Value.center.x) < 1f && Mathf.Abs(swB.Value.center.y + 52f) < 1f,
-                  swB.HasValue
-                      ? $"({swB.Value.center.x:F1},{swB.Value.center.y:F1}) ≈ (0,-52)"
-                      : "bounds 不可用");
+            Check("fix3-switch-scale-fixed", Mathf.Abs(viewer.SpineLocalScale.x - viewer.SpineBaseScale) < 1e-4f
+                  && Mathf.Abs(viewer.SpineBaseScale - 0.761f) < 1e-3f,
+                  $"scale={viewer.SpineLocalScale.x:F3} base={viewer.SpineBaseScale:F3}（固定比例）");
+            var swRoot = viewer.SpineRoot;
+            var swPos = swRoot != null ? swRoot.transform.position : Vector3.zero;
+            Check("fix3-switch-origin-anchored", Mathf.Abs(swPos.x) < 0.5f
+                  && Mathf.Abs(swPos.y - 153f) < 0.5f,
+                  $"origin=({swPos.x:F1},{swPos.y:F1}) ≈ (0,153)");
 
             /* ---- 20) 双指捏合缩放（2026-11-22 修5，播放器新增入口；游戏 UI_ChaInfo 无捏合
              * 手势 —— 缩放只有 Zoom 滑条 + ± 钮，缩放常数/钳制对齐游戏真值
@@ -715,10 +706,12 @@ public static class CgCharaViewerSmoke
                   && Mathf.Abs(viewer.ZoomSlider.value - 1.4f) < 1e-4f,
                   $"zoom={viewer.ZoomFactor:F2}（新基线 0.7×400/200；pinch 基线已随换装清空）");
             string prePinchReact = viewer.LastReactAnimation;
-            viewer.TouchAreaClickForTest(0f, -52f);      // pinch 后首次点击：被抑制（吞一次）
+            var pinchHit = UnionBoundsOf(viewer.SpineRoot);
+            var ph = pinchHit.HasValue ? (Vector2)pinchHit.Value.center : new Vector2(0f, -52f);
+            viewer.TouchAreaClickForTest(ph.x, ph.y);    // pinch 后首次点击：被抑制（吞一次）
             Check("p-pinch-suppress-click", !viewer.ReactBusy && viewer.LastReactAnimation == prePinchReact,
                   $"react={viewer.LastReactAnimation}（pinch 置 dragSuppressClick → 首次点击被吞）");
-            viewer.TouchAreaClickForTest(0f, -52f);      // 第二次点击：恢复正常反应
+            viewer.TouchAreaClickForTest(ph.x, ph.y);    // 第二次点击：恢复正常反应
             Check("p-pinch-suppress-once", viewer.ReactBusy && viewer.LastReactAnimation.Length > 0,
                   $"react={viewer.LastReactAnimation}（抑制只吞一次）");
             for (int i = 0; i < 1800 && viewer.ReactBusy; i++) viewer.PumpTouchFrame(1f / 60f);

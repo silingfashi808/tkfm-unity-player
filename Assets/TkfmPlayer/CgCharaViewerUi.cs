@@ -2,9 +2,14 @@
 // 2026-11-22 界面重构：右侧文字列表退场，改为全屏角色网格选人页 + 鉴赏页双状态；
 // 2026-11-22 任务 B 鉴赏页增强：换装/暴露度/手动缩放/拖动；
 // 2026-11-22 五项修正：①右缘钮对齐游戏序列化真值（pivot=中心、中心距右缘 76）
-// ②默认摆位改 contain-fit 居中（废「原样 scale=1」—— 实测 1432×1823 占满全屏）
+// ②默认摆位改 contain-fit 居中（2026-11-25 已废，见下「固定比例」）
 // ③换装/暴露度/缩放状态不跨角色保留 ④缩放滑条对齐游戏（6px 细轨道 + 35 白圆钮）
 // ⑤新增双指捏合缩放入口，见下与各函数前注释）。
+// 2026-11-25 固定比例（对齐游戏截图）：游戏 UI_ChaInfo 的 SPINE_DEFAULT_SCALE 实测为
+//   (1,1,1)（OnLoadComplete @0x21EDC68），showScale 原样传给 GSpineMgr.CreateSpineChar，
+//   没有按屏幕 contain-fit、也不按角色 bounds 逐个归一化 —— 角色之间的相对大小由 cb prefab
+//   自身缩放决定（如 cb10018 内部 0.93）。播放器同一骨架的世界尺寸约为游戏显示尺寸的
+//   1/0.761（「古代勇者 乌鲁塔」游戏/播放器截图实测），故只乘一次固定常数 SpineUnitFix。
 //
 // 定位：角色 spine 待机鉴赏页。两个状态在同一画布（sortingOrder=1050）内切换：
 //   1) 网格页（GridRoot，CgCharaGridUi 全屏窗口）：一排 4 个角色缩略图卡、上下滑动，
@@ -18,10 +23,10 @@
 //
 // /* 2026-11-22 任务 B + 五项修正（真值 = dump.cs UI_ChaInfo TypeDefIndex 805 + uis.bundle
 //    序列化取证 work/tmp/chara_grpass_dump.py，任务书 work/tmp/agent_reports/viewer_fix_briefs_2026-11-22.md） */
-//   - 默认摆位（修2）：contain-fit 居中——baseScale=min(1, min((720-80)/bw,(1600-104-80)/bh))，
-//     localScale=(baseScale×zoomFactor)，bounds 中心平移 → SpineCenter(0,-52)（顶栏下空区
-//     中心）。推断项：游戏 SPINE_DEFAULT_SCALE 是 readonly ctor 赋值、静态不可得；旧「原样
-//     scale=1」实测立绘 1432×1823（宽 2 倍屏）占满全屏裁切，已废。
+//   - 默认摆位（2026-11-25 固定比例）：baseScale 恒 = SpineUnitFix（0.761，游戏 scale=1 的
+//     播放器等效值），localScale = baseScale×zoomFactor；位置按骨架原点钉在 SpineOriginY=153
+//     （乌鲁塔对齐反推；各 cb prefab 的 pivot 高度不同，脚底天然不齐）。旧 contain-fit
+//     会把每个角色撑到同一可视高度，抹平乌鲁塔/艾可等角色间的原生大小差异，已废。
 //   - 换装：右缘竖排 3 衣架钮（= 游戏 BtnR1/R2/R3）切 cb<id>_<cloth>（cloth=0/1/2）。
 //     可用性 = CgActors.HasClothPrefab（缺变体灰+锁不可点）；换装重跑 ShowChar 等价流程
 //     （对齐游戏 CheckDiffCloth：重建触摸分区、回放当前 diff（新骨架缺档回 0）、
@@ -32,8 +37,9 @@
 //     无 0 档、按钮无数字——游戏 BtnCloth 序列化真值无 Text 子节点；装载即首档 Lv1、
 //     缺档顺延；Lv3 马赛克网格由 SetCharSkin 内部 B2 清理）。
 //   - 缩放：底部 ZoomOut − 滑条 − ZoomIn + 双指捏合（修5，播放器新增入口；游戏无捏合）；
-//     zoomFactor 语义 = 相对 fit 基准的乘数，SPINE_MIN/MAX_SIZE=0.5/2.5、步进
-//     SPINE_SCALE_OFFSET=0.1、默认 1.0 真值不变。
+//     zoomFactor 语义 = 游戏 mZoomScale（绝对倍率，1.0 = 游戏默认），实际 localScale =
+//     SpineUnitFix×zoomFactor；SPINE_MIN/MAX_SIZE=0.5/2.5、步进 SPINE_SCALE_OFFSET=0.1、
+//     默认 1.0 真值不变。
 //   - UI 几何（修1/修4）：右缘 4 钮 anchor=右缘、pivot=中心、中心距右缘 131×0.5797=76
 //     （旧 pivot=(1,0.5)+W/2 写法使衣架/束身衣差 35px，废）；衣架 y=268/161/54、束身衣
 //     y=-54；Icon/数字/锁按序列化真值定矩形（见 BuildSideControls 注释）；Zoom 组距底
@@ -133,9 +139,19 @@ namespace TkfmPlayer
         // spine 显示区（逻辑单位，UiRoot 画布中心为原点：x∈[-360,360] y∈[-800,800]）
         //   2026-11-22 重构：右侧 236px 列表删除 → 立绘居中（x=0）；
         //   顶栏占顶部 104 → 空区 y ∈ [-800, 696]，中心 -52。
-        //   2026-11-22 修2：SpineCenter = 顶栏下空区中心，是 contain-fit 缩放后 bounds 中心
-        //   的平移落点（见 PositionSpine 注释）。
+        //   2026-11-22 修2：SpineCenter = 顶栏下空区中心（仅「未选中」提示文字用；立绘摆位
+        //   自 2026-11-25 起改按骨架原点，见 PositionSpine）。
         static readonly Vector3 SpineCenter = new Vector3(0f, -52f, 0f);
+        // 2026-11-25 固定比例真值（见文件头）：游戏 SPINE_DEFAULT_SCALE=(1,1,1)，不 fit。
+        // SpineUnitFix = 游戏 scale=1 在播放器空间的等效 localScale。先用截图比例估算
+        // 0.767（1593/903 × 旧 fit 0.435），再按渲染实测微调：0.767 时可见高度 1337px，
+        // 游戏折算 1327.5px → 0.767×1327.5/1337 = 0.761。
+        // SpineOriginY = 游戏摆位原点（showPos）的画布 y。由乌鲁塔对齐反推：固定比例
+        // 0.761 下 bounds 底边落在 -778（游戏脚底 1894px）时，baseline.localPosition.y
+        // =257 游戏单位 × UiK(1600/2688) ≈ 153。各角色 pivot 高度不同，脚底自然不齐
+        //（游戏也不齐；高角色允许被下缘裁一点，不做逐人归一化）。
+        const float SpineUnitFix = 0.761f;
+        const float SpineOriginY = 153f;
         // 配色（近黑紫底 + 淡蓝点缀，与首页背景色系一致）
         static readonly Color BarColor = new Color(0.10f, 0.08f, 0.13f, 0.92f);
         static readonly Color RowColor = new Color(1f, 1f, 1f, 0.08f);
@@ -215,8 +231,8 @@ namespace TkfmPlayer
         public GameObject SpineRoot => actor != null ? actor.Root : null;
         public Spine.Unity.SkeletonAnimation SpineSAnim => actor != null ? actor.SAnim : null;
         public Vector3 SpineLocalScale => spineTrans != null ? spineTrans.localScale : Vector3.zero;
-        /// <summary>contain-fit 基准缩放（最近一次 PositionSpine 所定，≤1；bounds 不可用回 1）。
-        /// localScale = SpineBaseScale × ZoomFactor（2026-11-22 修2 口径；冒烟按此对账）。</summary>
+        /// <summary>固定基准缩放（= SpineUnitFix 0.761）。
+        /// localScale = SpineBaseScale × ZoomFactor（2026-11-25 固定比例口径；冒烟按此对账）。</summary>
         public float SpineBaseScale => baseScale;
         public Vector3 SpineLocalPosition => spineTrans != null ? spineTrans.localPosition : Vector3.zero;
 
@@ -262,7 +278,7 @@ namespace TkfmPlayer
         /// <summary>暴露度档位（2026-11-23：1..3=Lv1..Lv3 循环档、无 0 档，装载即首档；
         /// 0 = 骨架没有任何 Lv 档时的兜底态，不进循环）。</summary>
         public int CurrentDiff => currentDiff;
-        /// <summary>手动缩放乘数（UI_ChaInfo SPINE_MIN/MAX_SIZE 钳制；乘在 contain-fit 基准上，1 = fit 基准）。</summary>
+        /// <summary>手动缩放乘数（UI_ChaInfo SPINE_MIN/MAX_SIZE 钳制；乘在固定基准上，1 = 游戏默认）。</summary>
         public float ZoomFactor => zoomFactor;
         /// <summary>当前角色的可用衣架数（cb&lt;id&gt;_0/_1/_2 中实际存在的变体数）。</summary>
         public int ClothCount { get { int n = 0; for (int i = 0; i < 3; i++) if (hangerAvail[i]) n++; return n; } }
@@ -470,7 +486,7 @@ namespace TkfmPlayer
         int currentCloth;                       // 当前 cloth 变体（0..2）
         int currentDiff;                        // 暴露度档位（1..3 循环；0=骨架无 Lv 档的兜底，2026-11-23）
         float zoomFactor = 1f;                  // 手动缩放乘数（SPINE_MIN/MAX 口径 0.5..2.5）
-        float baseScale = 1f;                   // contain-fit 基准（最近一次 PositionSpine 所定；2026-11-22 修2）
+        float baseScale = 0.761f;               // 固定基准（SpineUnitFix；2026-11-25 固定比例）
         readonly bool[] hangerAvail = new bool[3];
         readonly Button[] hangerButtons = new Button[3];
         readonly Image[] hangerIconImgs = new Image[3];     // 衣架图标（亮暗=状态，底板恒透明）
@@ -1148,7 +1164,7 @@ namespace TkfmPlayer
             // 换角色 = 全部复位（2026-11-22 修3：换装/暴露度/缩放状态不跨角色保留）：
             // cloth 恒回 0（装载固定走默认变体 cb<id>_0）、zoom=1；diff 在装载后取该骨架
             // 1..3 的首档（2026-11-23：无 0 档，见 DiffStates），平移/缩放由 PositionSpine
-            // 按新角色 bounds 重新 contain-fit 居中。同角色换装的 diff 回放仍在
+            // 按新角色重钉原点（固定比例不变）。同角色换装的 diff 回放仍在
             // ChangeClothWork（CheckDiffCloth 口径），不受此复位影响。
             ResetDragState();
             currentCloth = 0;
@@ -1181,8 +1197,8 @@ namespace TkfmPlayer
             var diffStates = DiffStates();
             currentDiff = diffStates.Count > 0 ? diffStates[0] : 0;
             if (currentDiff > 0) actors.SetCharSkin(10, currentDiff);   // 内部已重跑 censor 清理 B2
-            PositionSpine(actor);         // contain-fit：定 baseScale 并应用 localScale=baseScale×zoom，bounds 中心 → SpineCenter
-            ApplyZoom();                  // 复写 localScale=baseScale×zoomFactor（zoom=1）+ 滑条同步；装载终态 = fit 缩放 + 居中
+            PositionSpine(actor);         // 固定比例：localScale=SpineUnitFix×zoom，骨架原点钉到 SpineOriginY
+            ApplyZoom();                  // 复写 localScale=baseScale×zoomFactor（zoom=1）+ 滑条同步
             SelectedId = id;
             SelectedIndex = index;
             SpineLoaded = true;
@@ -1212,47 +1228,32 @@ namespace TkfmPlayer
             a.SAnim.LateUpdate();
         }
 
-        // 默认摆位（2026-11-22 修2，替代「原样显示」口径）：contain-fit + 居中——
-        // 按 bounds 与可视区的比率定 baseScale = min(1, min(availW/bw, availH/bh))
-        //（availW = ViewW-80 左右各留 40；availH = ViewH-TopBarH-80 顶栏下空区上下各留 40；
-        // cap 1 = 小立绘不放大），**先应用 localScale = baseScale×zoomFactor，再重取一次
-        // bounds**，平移 bounds 中心 → SpineCenter(0,-52)（= 顶栏下空区中心，见 SpineCenter
-        // 注释）。推断项：游戏 UI_ChaInfo 的 SPINE_DEFAULT_SCALE 是 readonly ctor 赋值、静态
-        // dump 不可得，故以「整体可见+居中」实现默认摆位；SPINE_MIN/MAX_SIZE 0.5/2.5 真值
-        // 只在 SetZoom/ApplyZoom 的乘数层生效，不改这里的 fit 基准。
-        // bounds 拿不到（异常/空 mesh）时保持装载原样并告警，不抛——baseScale 回 1，之后
-        // ApplyZoom 按 zoomFactor×1 写缩放（即旧「原样×zoom」行为），宁可原始显示也不崩。
-        // 单位换算：bounds 是世界单位（UiRoot 下 1 世界单位 = 1 画布像素），而
-        // transChar.localPosition 是游戏 UI 像素（父节点 mActorParentTrans 带 UiK=1600/2688
-        // 桥接缩放）。这里沿用旧 FitSpine 的「世界空间直加 delta」手法（父链
-        // UiRoot→mActorParentTrans 无旋转，见 CgActors ctor），对任意父缩放都正确，
-        // 免去显式 ÷UiK 换算。
+        // 默认摆位（2026-11-25 固定比例；替代 2026-11-22 的 contain-fit）：
+        // 游戏 UI_ChaInfo 真值（反汇编取证）：
+        //   · OnLoadComplete @0x21EDC68 把 SPINE_DEFAULT_SCALE 写成 (1,1,1)（无 fit）；
+        //   · ShowSpine 状态机 @0x21EE908 读 this+0x50..0x58 原样当 showScale；
+        //   · GSpineMgr.CreateSpineChar @0x2865A68 直接 transChar.localScale = showScale；
+        //   · 摆位只写 showPos（骨架原点，脚部中心），不按每个角色的 bounds 撑满屏幕。
+        // 因此这里 baseScale 恒 = SpineUnitFix（只补播放器与游戏 Spine 运行时的单位差），
+        // localScale = baseScale×zoomFactor，位置把骨架原点钉到 (0,SpineOriginY)。
+        // 不能用 bounds 居中：乌鲁塔（cb10018 内部 0.93）与艾可（cb10009 内部 1.0）在游戏里
+        // 就有原生大小差，归一化会把这种差抹平（本次修复的根因）。
         void PositionSpine(CgActor a)
         {
             if (a?.transChar == null) return;
             var b = UnionBounds(a.Root);
-            if (!b.HasValue)
-            {
-                baseScale = 1f;
-                Debug.LogWarning($"[TKFM] [chara] {a.assetName} bounds 不可用，保持装载原样（屏外 (2000,0)）");
-                return;
-            }
-            var bb = b.Value;
-            float availW = ViewW - 80f;                  // 左右各留 40
-            float availH = ViewH - TopBarH - 80f;        // 顶栏下空区，上下各留 40
-            baseScale = Mathf.Min(1f, Mathf.Min(availW / bb.size.x, availH / bb.size.y));
+            baseScale = SpineUnitFix;
             float s = baseScale * zoomFactor;
-            a.transChar.localScale = new Vector3(s, s, 1f);   // 先应用缩放
-            var sb = UnionBounds(a.Root);                     // 再重取 bounds（缩放后的世界尺寸）
-            if (sb.HasValue)
-            {
-                var b2 = sb.Value;
-                var delta = new Vector3(SpineCenter.x - b2.center.x, SpineCenter.y - b2.center.y, 0f);
-                a.transChar.position += delta;
-            }
-            dragBaseline = a.transChar.localPosition;   // 拖动钳制的居中基线（见 ApplyDrag 注释）
+            a.transChar.localScale = new Vector3(s, s, 1f);
+            // 摆位：游戏 showPos 只写骨架原点 —— 原点 (0,SpineOriginY)，不按 bounds 居中、
+            // 也不把脚底拉齐（cb10018 原点在上身，cb10009 更高；各 pivot 不同是 prefab 真值）。
+            // 世界坐标直写（父链 mActorParentTrans 带 UiK=1600/2688 桥接，见 CgActors ctor）。
+            var wp = a.transChar.position;
+            a.transChar.position = new Vector3(0f, SpineOriginY, wp.z);
+            dragBaseline = a.transChar.localPosition;   // 拖动钳制的基线（见 ApplyDrag 注释）
+            var sb = UnionBounds(a.Root);
             float finW = sb.HasValue ? sb.Value.size.x : 0f, finH = sb.HasValue ? sb.Value.size.y : 0f;
-            Debug.Log($"[TKFM] [chara] place {a.assetName} raw={bb.size.x:F0}×{bb.size.y:F0} fit={baseScale:F3} zoom={zoomFactor:F2} final={finW:F0}×{finH:F0} center->({SpineCenter.x:F0},{SpineCenter.y:F0}) scale={a.transChar.localScale.x:F2} baseline=({dragBaseline.x:F0},{dragBaseline.y:F0})");
+            Debug.Log($"[TKFM] [chara] place {a.assetName} raw={(b.HasValue ? b.Value.size.x : 0f):F0}×{(b.HasValue ? b.Value.size.y : 0f):F0} fix={baseScale:F3} zoom={zoomFactor:F2} final={finW:F0}×{finH:F0} origin->(0,{SpineOriginY:F0}) scale={a.transChar.localScale.x:F2} baseline=({dragBaseline.x:F0},{dragBaseline.y:F0})");
         }
 
         static Bounds? UnionBounds(GameObject root)
@@ -1364,7 +1365,7 @@ namespace TkfmPlayer
             var ds = DiffStates();
             if (!ds.Contains(currentDiff)) currentDiff = ds.Count > 0 ? ds[0] : 0;
             if (currentDiff > 0) actors.SetCharSkin(10, currentDiff);   // 内部已重跑 censor 清理 B2
-            PositionSpine(actor);                 // 重定 fit 基准（新变体 bounds）+ bounds 中心 → SpineCenter
+            PositionSpine(actor);                 // 固定比例不变，重钉脚底线（换装只换附件）
             ApplyZoom();                          // 复写 localScale=baseScale×zoomFactor（保持 zoom）+ 滑条同步
             SyncViewerControls();
             for (int i = 0; i < SettleFrames; i++)
@@ -1427,7 +1428,7 @@ namespace TkfmPlayer
 
         // ---- 手动缩放（UI_ChaInfo Zoom 组：ZoomPlus/ZoomMinus ± SPINE_SCALE_OFFSET 并钳制、
         // DragZoomSlider setValue 后更新缩放；播放器等价 = localScale=(baseScale×z, ...)，
-        // zoom 语义 = 相对 contain-fit 基准的乘数（2026-11-22 修2），钳制口径不变）
+        // zoom 语义 = 游戏绝对倍率（2026-11-25 固定比例；1=游戏默认），钳制口径不变）
         void SetZoom(float z)
         {
             zoomFactor = Mathf.Clamp(z, SpineMinSize, SpineMaxSize);
@@ -1438,7 +1439,7 @@ namespace TkfmPlayer
         void PressZoomMinus() => SetZoom(zoomFactor - SpineScaleOffset);
 
         // 缩放落点：只写 localScale 不平移（与游戏一致，缩放绕 transChar 原点进行）；
-        // localScale = baseScale×zoomFactor（修2：zoom 是相对 contain-fit 基准的乘数），
+        // localScale = baseScale×zoomFactor（固定基准 × 游戏倍率），
         // 滑条随之同步（双向：滑条 onValueChanged → zoomFactor → ApplyZoom → 同值回写无环）。
         void ApplyZoom()
         {
