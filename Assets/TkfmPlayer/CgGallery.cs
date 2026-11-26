@@ -149,19 +149,22 @@ namespace TkfmPlayer
         const float StripCardGap = 1f;        // HorizontalLayoutGroup.spacing
         static readonly Color StripPlaceholder = new Color(0.16f, 0.15f, 0.18f);
 
-        readonly Dictionary<int, Texture2D> thumbTex = new Dictionary<int, Texture2D>();   // 角色 id → 缩略图（跨次保留）
-        readonly List<int> thumbLru = new List<int>();                                      // 尾 = 最近使用
+        // 【2026-11-26 复用】已解码贴图移到共享仓库 CgThumbStore（与角色图鉴 CgCharaGridUi
+// 同一份数据源：gallery.json 的 chars[].portrait → gallery/chars/<id>.png）。本类只保留
+// 横向条带自己的窗口/队列/预算；跨界面复用同一张解码结果，不再各存一份。
+        CgThumbStore thumbStore;
         readonly Dictionary<int, RawImage> stripPics = new Dictionary<int, RawImage>();     // 角色 id → 卡内立绘槽
         readonly Dictionary<int, string> stripPortrait = new Dictionary<int, string>();     // 角色 id → portrait 相对路径
         readonly HashSet<int> thumbQueued = new HashSet<int>();                             // 已入队未解码
         readonly Queue<int> thumbQueue = new Queue<int>();
-        readonly HashSet<int> thumbMissing = new HashSet<int>();                            // 确认缺失（避免反复 File.Exists）
-        readonly HashSet<int> thumbKeep = new HashSet<int>();                               // 当前保留集（窗口 25 + 前向 15）
         readonly System.Diagnostics.Stopwatch stripClock = new System.Diagnostics.Stopwatch();
         List<CharEntry> stripVis;          // 当前条带顺序（= 最近一次 BuildStrip 的入参）
         int stripScrollAnchor = -1;        // 上次触发预取时的首可见索引
         int stripLastFirst = -1;           // 上一帧的首可见索引（避免每帧重算窗口）
         bool stripQueueIdle = true;        // 队列空 → Update 早退
+
+        /// <summary>本类在共享仓库里的持有者键（与 CgCharaGridUi 区分开）。</summary>
+        const string OwnerKey = "gallery";
 
         /// <summary>冒烟/截图专用：强制同步解码全部缩略图（edit-mode 默认就是同步）。</summary>
         public bool ForceStripSync;
@@ -197,6 +200,8 @@ namespace TkfmPlayer
                 Debug.LogWarning("[TKFM] [gallery] 找不到 gallery.json（先跑 work/tools/build_gallery.py）");
                 return;
             }
+            // 共享贴图仓库：按数据根取同一实例（与角色图鉴 CgCharaGridUi 共用解码结果）
+            thumbStore = CgThumbStore.For(galleryRoot);
             var jo = JObject.Parse(File.ReadAllText(Path.Combine(galleryRoot, "gallery.json")));
             foreach (var gname in new[] { "element", "rarity", "kind" })
             {
@@ -996,46 +1001,22 @@ namespace TkfmPlayer
 
         Texture2D CachedThumb(int id)
         {
-            if (!thumbTex.TryGetValue(id, out var t) || t == null) return null;
-            TouchThumb(id);
-            return t;
+            return thumbStore != null ? thumbStore.TryGet(id) : null;
         }
 
-        /// <summary>解码一张缩略图（命中缓存直接返回；缺失记入 thumbMissing，不再重试）。</summary>
+        /// <summary>解码一张缩略图（命中共享仓库直接返回；缺失记入仓库 missing，不再重试）。</summary>
         Texture2D LoadThumbNow(int id)
         {
-            var hit = CachedThumb(id);
-            if (hit != null) return hit;
-            if (thumbMissing.Contains(id)) return null;
+            if (thumbStore == null) return null;
             string rel = stripPortrait.TryGetValue(id, out var p) ? p : null;
-            if (string.IsNullOrEmpty(rel) || galleryRoot == null) { thumbMissing.Add(id); return null; }
-            string path = Path.Combine(galleryRoot, rel.Replace('/', Path.DirectorySeparatorChar));
-            if (!File.Exists(path)) { thumbMissing.Add(id); return null; }
-            var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
-            if (!tex.LoadImage(File.ReadAllBytes(path)))
-            {
-                DestroyTex(tex);
-                thumbMissing.Add(id);
-                return null;
-            }
-            tex.wrapMode = TextureWrapMode.Clamp;
-            tex.filterMode = FilterMode.Bilinear;
-            thumbTex[id] = tex;
-            TouchThumb(id);
-            return tex;
-        }
-
-        void TouchThumb(int id)
-        {
-            thumbLru.Remove(id);
-            thumbLru.Add(id);
+            return thumbStore.Load(id, rel, galleryRoot, OwnerKey);
         }
 
         void QueueThumb(CharEntry c)
         {
-            if (c == null) return;
-            if (thumbTex.TryGetValue(c.id, out var t) && t != null) { TouchThumb(c.id); return; }
-            if (thumbMissing.Contains(c.id) || thumbQueued.Contains(c.id)) return;
+            if (c == null || thumbStore == null) return;
+            if (thumbStore.Has(c.id)) { thumbStore.TryGet(c.id); return; }   // 命中顺手 touch LRU
+            if (thumbStore.IsMissing(c.id) || thumbQueued.Contains(c.id)) return;
             thumbQueued.Add(c.id);
             thumbQueue.Enqueue(c.id);
             stripQueueIdle = false;
@@ -1058,8 +1039,7 @@ namespace TkfmPlayer
             }
             stripLastFirst = first;
 
-            var keep = thumbKeep;
-            keep.Clear();
+            var keep = new HashSet<int>();
             int start = Mathf.Max(0, first - 1);
             int end = Mathf.Min(total - 1, start + StripWarmCount - 1);
             for (int i = start; i <= end; i++) { QueueThumb(stripVis[i]); keep.Add(stripVis[i].id); }
@@ -1079,29 +1059,31 @@ namespace TkfmPlayer
             TrimThumbCache(keep);
         }
 
-        /// <summary>驻留上限：只释放保留集（窗口 25 + 前向 15 = 40）之外的旧贴图，
-        /// 并把卡上 RawImage 退回占位色（回滚滚动时会重新入队）。</summary>
+        /// <summary>驻留上限：把本类保留集登记给共享仓库，再按「各持有者并集」淘汰，
+        /// 被淘汰的卡上 RawImage 退回占位色（回滚滚动时会重新入队）。</summary>
         void TrimThumbCache(HashSet<int> keep)
         {
-            if (SyncStripLoad) return;   // 同步直通是冒烟/截图路径，全量保留
-            int guard = 0;
-            while (thumbTex.Count > StripResidentCap && guard++ < 512)
+            if (thumbStore == null) return;
+            thumbStore.SetKeepAll(OwnerKey, SyncStripLoad);   // 同步直通是冒烟/截图路径，全量保留
+            thumbStore.SetKeep(OwnerKey, keep);
+            TrimThumbOnly();
+        }
+
+        /// <summary>只淘汰不重设保留集（泵循环里用：keep 已在窗口移动时登记过）。</summary>
+        void TrimThumbOnly()
+        {
+            if (thumbStore == null) return;
+            var evicted = thumbStore.Trim(OwnerKey, StripResidentCap);
+            for (int i = 0; i < evicted.Count; i++) ResetCardPic(evicted[i]);
+        }
+
+        /// <summary>贴图已被仓库淘汰：RawImage 不能持有失效引用，退回占位色。</summary>
+        void ResetCardPic(int id)
+        {
+            if (stripPics.TryGetValue(id, out var raw) && raw != null)
             {
-                int victim = -1;
-                for (int i = 0; i < thumbLru.Count; i++)
-                    if (!keep.Contains(thumbLru[i])) { victim = thumbLru[i]; thumbLru.RemoveAt(i); break; }
-                if (victim < 0) break;   // 保留集（≤40）全在册：等窗口移动后自然可淘汰
-                if (thumbTex.TryGetValue(victim, out var t))
-                {
-                    thumbTex.Remove(victim);
-                    if (t != null) DestroyTex(t);
-                }
-                if (stripPics.TryGetValue(victim, out var raw) && raw != null)
-                {
-                    // 贴图已销毁：RawImage 不能继续持有失效引用，退回占位色（回滚滚动时会重新入队）
-                    raw.texture = null;
-                    raw.color = StripPlaceholder;
-                }
+                raw.texture = null;
+                raw.color = StripPlaceholder;
             }
         }
 
@@ -1124,7 +1106,8 @@ namespace TkfmPlayer
                     else raw.color = StripPlaceholder;
                 }
                 n++;
-                if (thumbTex.Count > StripResidentCap) TrimThumbCache(thumbKeep);
+                // 每解一张就查一次上限（规则见 CgThumbStore.Trim：本持有者 40 / 全局 80）
+                TrimThumbOnly();
                 if (stripClock.ElapsedMilliseconds >= budgetMs) break;
             }
             if (thumbQueue.Count == 0) stripQueueIdle = true;
@@ -1720,8 +1703,9 @@ namespace TkfmPlayer
         {
             foreach (var t in texCache.Values) if (t != null) Destroy(t);
             texCache.Clear();
-            foreach (var t in thumbTex.Values) if (t != null) DestroyTex(t);
-            thumbTex.Clear(); thumbLru.Clear(); thumbQueued.Clear(); thumbQueue.Clear();
+            // 共享仓库里属于本页的保留集注销（贴图本身留给其他持有者/仓库淘汰）
+            thumbStore?.Release(OwnerKey);
+            thumbQueued.Clear(); thumbQueue.Clear();
             foreach (var s in spriteCache.Values) if (s != null) Destroy(s);
             spriteCache.Clear();
             if (canvasGo != null) Destroy(canvasGo);
@@ -1730,12 +1714,6 @@ namespace TkfmPlayer
         static void DestroyNow(GameObject go)
         {
             if (Application.isPlaying) Destroy(go); else DestroyImmediate(go);
-        }
-
-        static void DestroyTex(Texture2D tex)
-        {
-            if (tex == null) return;
-            if (Application.isPlaying) Destroy(tex); else DestroyImmediate(tex);
         }
 
         // ================================================================ 测试/诊断接口
@@ -1754,9 +1732,18 @@ namespace TkfmPlayer
         public int PopupRareCount => dlgRare.Count;
         public string PopupSearchText => popupSearch != null ? popupSearch.text : null;
         public int LoadedTextureCount => texCache.Count(t => t.Value != null) + ThumbTexCount;
-        public int ThumbTexCount => thumbTex.Count(t => t.Value != null);
+        // 注：自 2026-11-26 起贴图在共享仓库里，**按本页角色 id 集切片计数** ——
+        // 直接报仓库总数会把角色图鉴解码的图也算进来，断言口径就变了。
+        public int ThumbTexCount => stripPortrait.Keys.Count(id => thumbStore != null && thumbStore.Has(id));
         public int ThumbPending => thumbQueue.Count;
         public int StripCardsWithTexture => stripPics.Count(kv => kv.Value != null && kv.Value.texture != null);
+
+        /// <summary>冒烟用：本页解析出的 gallery 数据根（跨界面复用断言取同一仓库实例）。</summary>
+        public string DataRootForTest => galleryRoot;
+
+        /// <summary>冒烟用：条带首卡的角色 id（-1 = 空）。</summary>
+        public int FirstStripCharIdForTest =>
+            stripVis != null && stripVis.Count > 0 ? stripVis[0].id : -1;
         public int ActiveElement => activeElement;
         public int ActiveRarity => activeRarity;
         public int ActiveKind => activeKind;
@@ -1765,16 +1752,15 @@ namespace TkfmPlayer
         public void SelectCharacter(int id) => Select(id);
 
         /// <summary>冒烟专用：清空缩略图缓存（含“缺失”标记、队列与卡上引用），
-        /// 用于断言分批路径真的在解码。</summary>
+        /// 用于断言分批路径真的在解码。
+        /// 注意：贴图在共享仓库里，这里**只清本页角色 id 范围的贴图**——整仓清空会把
+        /// 角色图鉴已经解码的图一并销毁（另一个持有者的状态不该被本页测试影响）。</summary>
         public void ClearThumbCacheForTest()
         {
-            foreach (var t in thumbTex.Values) if (t != null) DestroyTex(t);
-            thumbTex.Clear();
-            thumbLru.Clear();
-            thumbMissing.Clear();
+            foreach (var id in stripPortrait.Keys.ToList())
+                thumbStore?.Drop(id);
             thumbQueued.Clear();
             thumbQueue.Clear();
-            thumbKeep.Clear();
             stripQueueIdle = true;
             stripLastFirst = -1;
             stripScrollAnchor = -1;

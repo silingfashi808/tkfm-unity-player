@@ -25,12 +25,14 @@
 //   rare_r/sr/ssr 卡内右下角小字样（FitSize 23 高，CgGallery 卡口径）；
 //   card_choice（UIbak_035 九宫格）做选中态白色薄纱（最近返回卡）。
 //
-// P1 缩略图分批装载（自 CgGallery.cs 移植，竖向网格改「首可见卡」驱动）：
+// P1 缩略图分批装载（竖向网格按「首可见卡」驱动）：
 //   212 张 256×512 一次 LoadImage 会卡死十几秒（图鉴 P1 的原始动机），本页沿用同一套
-//   thumbTex/thumbLru/thumbQueue/EnsureGridWindow/TrimThumbCache/PumpStripLoad 与常量
+//   thumbQueue/EnsureGridWindow/TrimThumbCache/PumpStripLoad 与常量
 //   （Warm 25 / Prefetch 15 / ResidentCap 40 / FrameBudget 4ms），窗口/预取按竖向
 //   「首可见卡 − 一行(4)」排布；edit-mode 同步直通（SyncStripLoad）口径与图鉴一致：
 //   ForceStripSync || (!isPlaying && !ForceStripAsync)，ForceStripAsync 供冒烟手动泵。
+//   【2026-11-26 复用】已解码贴图改由共享仓库 CgThumbStore 持有（与 CG 图鉴同一份，
+//   同图只解码一次）；本页只保留窗口/队列/预算，见字段区注释。
 //
 // 筛选与搜索弹窗：自 CgGallery.BuildPopup/SectionBar/BuildIconSection/UpdateDlgStates
 //   自包含复制（不改图鉴本体）——UIbak_039 面板 + 顶部搜索框（实时生效，运行时
@@ -154,16 +156,17 @@ namespace TkfmPlayer
         readonly Dictionary<int, string> stripPortrait = new Dictionary<int, string>();
         bool built;
 
-        // ---- P1 缩略图分批装载（CgGallery 同款结构，竖向窗口）
+        // ---- P1 缩略图分批装载（竖向窗口）
+        // 【2026-11-26 复用】已解码贴图移到共享仓库 CgThumbStore（与 CG 图鉴同一份）：
+        // 本页只保留「自己的滚动窗口 + 入队队列 + 每帧预算」，贴图存取/淘汰交给仓库。
+        // 队列与窗口状态必须留在这里 —— 竖向网格的窗口是「首可见卡 − 一行」，与图鉴的
+        // 横向条带（first−1）不同，节奏与排版耦合，不能共享。
         readonly Dictionary<string, Texture2D> texCache = new Dictionary<string, Texture2D>();
         readonly Dictionary<string, Sprite> spriteCache = new Dictionary<string, Sprite>();
         readonly Dictionary<string, Vector4> dlgBorders = new Dictionary<string, Vector4>();
-        readonly Dictionary<int, Texture2D> thumbTex = new Dictionary<int, Texture2D>();
-        readonly List<int> thumbLru = new List<int>();
+        CgThumbStore thumbStore;
         readonly HashSet<int> thumbQueued = new HashSet<int>();
         readonly Queue<int> thumbQueue = new Queue<int>();
-        readonly HashSet<int> thumbMissing = new HashSet<int>();
-        readonly HashSet<int> thumbKeep = new HashSet<int>();
         readonly System.Diagnostics.Stopwatch stripClock = new System.Diagnostics.Stopwatch();
         List<CharEntry> stripVis;
         int stripScrollAnchor = -1;
@@ -185,8 +188,10 @@ namespace TkfmPlayer
         public int ConstraintCount => grid != null ? grid.constraintCount : 0;
         public int SelectedId => selectedId;
 
-        // P1 只读钩子（冒烟断言用，CgGallerySmoke 同名口径）
-        public int ThumbTexCount => thumbTex.Count(t => t.Value != null);
+        // P1 只读钩子（冒烟断言用，CgGallerySmoke 同名口径）。
+        // 注：自 2026-11-26 起贴图在共享仓库里，**按本页角色 id 集切片计数** ——
+        // 直接报仓库总数会把 CG 图鉴解码的图也算进来，断言口径就变了。
+        public int ThumbTexCount => stripPortrait.Keys.Count(id => thumbStore != null && thumbStore.Has(id));
         public int ThumbPending => thumbQueue.Count;
         public int CardsWithTexture => stripPics.Count(kv => kv.Value != null && kv.Value.texture != null);
         public int ActiveElement => activeElement;
@@ -225,6 +230,8 @@ namespace TkfmPlayer
                 Debug.LogWarning("[TKFM] [chargrid] 找不到 gallery.json（先跑 work/tools/build_gallery.py），网格为空");
                 return;
             }
+            // 共享贴图仓库：按数据根取同一实例（与 CG 图鉴共用已解码的 gallery/chars/<id>.png）
+            thumbStore = CgThumbStore.For(galleryRoot);
             var jo = JObject.Parse(File.ReadAllText(Path.Combine(galleryRoot, "gallery.json")));
             foreach (var c in jo["chars"] as JArray ?? new JArray())
             {
@@ -596,46 +603,22 @@ namespace TkfmPlayer
 
         Texture2D CachedThumb(int id)
         {
-            if (!thumbTex.TryGetValue(id, out var t) || t == null) return null;
-            TouchThumb(id);
-            return t;
+            return thumbStore != null ? thumbStore.TryGet(id) : null;
         }
 
-        /// <summary>解码一张缩略图（命中缓存直接返回；缺失记入 thumbMissing，不再重试）。</summary>
+        /// <summary>解码一张缩略图（命中共享仓库直接返回；缺失记入仓库的 missing，不再重试）。</summary>
         Texture2D LoadThumbNow(int id)
         {
-            var hit = CachedThumb(id);
-            if (hit != null) return hit;
-            if (thumbMissing.Contains(id)) return null;
+            if (thumbStore == null) return null;
             string rel = stripPortrait.TryGetValue(id, out var p) ? p : null;
-            if (string.IsNullOrEmpty(rel) || galleryRoot == null) { thumbMissing.Add(id); return null; }
-            string path = Path.Combine(galleryRoot, rel.Replace('/', Path.DirectorySeparatorChar));
-            if (!File.Exists(path)) { thumbMissing.Add(id); return null; }
-            var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
-            if (!tex.LoadImage(File.ReadAllBytes(path)))
-            {
-                DestroyTex(tex);
-                thumbMissing.Add(id);
-                return null;
-            }
-            tex.wrapMode = TextureWrapMode.Clamp;
-            tex.filterMode = FilterMode.Bilinear;
-            thumbTex[id] = tex;
-            TouchThumb(id);
-            return tex;
-        }
-
-        void TouchThumb(int id)
-        {
-            thumbLru.Remove(id);
-            thumbLru.Add(id);
+            return thumbStore.Load(id, rel, galleryRoot, OwnerKey);
         }
 
         void QueueThumb(CharEntry c)
         {
-            if (c == null) return;
-            if (thumbTex.TryGetValue(c.id, out var t) && t != null) { TouchThumb(c.id); return; }
-            if (thumbMissing.Contains(c.id) || thumbQueued.Contains(c.id)) return;
+            if (c == null || thumbStore == null) return;
+            if (thumbStore.Has(c.id)) { thumbStore.TryGet(c.id); return; }   // 命中顺手 touch LRU
+            if (thumbStore.IsMissing(c.id) || thumbQueued.Contains(c.id)) return;
             thumbQueued.Add(c.id);
             thumbQueue.Enqueue(c.id);
             stripQueueIdle = false;
@@ -658,8 +641,7 @@ namespace TkfmPlayer
             }
             stripLastFirst = first;
 
-            var keep = thumbKeep;
-            keep.Clear();
+            var keep = new HashSet<int>();
             int start = Mathf.Max(0, first - Columns);        // 上方垫一行（竖向回滚预取）
             int end = Mathf.Min(total - 1, start + StripWarmCount - 1);
             for (int i = start; i <= end; i++) { QueueThumb(stripVis[i]); keep.Add(stripVis[i].id); }
@@ -679,30 +661,38 @@ namespace TkfmPlayer
             TrimThumbCache(keep);
         }
 
-        /// <summary>驻留上限：只释放保留集之外的旧贴图，并把卡上 RawImage 退回占位色。</summary>
+        /// <summary>驻留上限：把本页保留集登记给共享仓库，再统一淘汰超出部分
+        ///（仓库按「各持有者 keep 并集」判断，跨界面复用的图不会被另一界面挤掉）。</summary>
         void TrimThumbCache(HashSet<int> keep)
         {
-            if (SyncStripLoad) return;   // 同步直通是冒烟/截图路径，全量保留
-            int guard = 0;
-            while (thumbTex.Count > StripResidentCap && guard++ < 512)
+            if (thumbStore == null) return;
+            thumbStore.SetKeepAll(OwnerKey, SyncStripLoad);   // 同步直通是冒烟/截图路径，全量保留
+            thumbStore.SetKeep(OwnerKey, keep);
+            TrimThumbOnly();
+        }
+
+        /// <summary>只淘汰不重设保留集（泵循环里用：keep 已在窗口移动时登记过）。</summary>
+        void TrimThumbOnly()
+        {
+            if (thumbStore == null) return;
+            var evicted = thumbStore.Trim(OwnerKey, StripResidentCap);
+            for (int i = 0; i < evicted.Count; i++)
+                ResetCardPic(evicted[i]);
+        }
+
+        /// <summary>贴图已被仓库淘汰：RawImage 不能持有失效引用，退回占位色
+        ///（回滚滚动时会重新入队）。</summary>
+        void ResetCardPic(int id)
+        {
+            if (stripPics.TryGetValue(id, out var raw) && raw != null)
             {
-                int victim = -1;
-                for (int i = 0; i < thumbLru.Count; i++)
-                    if (!keep.Contains(thumbLru[i])) { victim = thumbLru[i]; thumbLru.RemoveAt(i); break; }
-                if (victim < 0) break;
-                if (thumbTex.TryGetValue(victim, out var t))
-                {
-                    thumbTex.Remove(victim);
-                    if (t != null) DestroyTex(t);
-                }
-                if (stripPics.TryGetValue(victim, out var raw) && raw != null)
-                {
-                    // 贴图已销毁：RawImage 不能继续持有失效引用，退回占位色（回滚滚动时会重新入队）
-                    raw.texture = null;
-                    raw.color = StripPlaceholder;
-                }
+                raw.texture = null;
+                raw.color = StripPlaceholder;
             }
         }
+
+        /// <summary>本页在共享仓库里的持有者键（与 CgGallery 区分开）。</summary>
+        const string OwnerKey = "chargrid";
 
         /// <summary>按毫秒预算解码队列里的若干张；返回本帧解码张数（0 = 队列空）。
         /// 每解一张查一次驻留上限（CgGallery.PumpStripLoad 同口径）。</summary>
@@ -722,7 +712,8 @@ namespace TkfmPlayer
                     else raw.color = StripPlaceholder;
                 }
                 n++;
-                if (thumbTex.Count > StripResidentCap) TrimThumbCache(thumbKeep);
+                // 每解一张就查一次上限（规则见 CgThumbStore.Trim：本持有者 40 / 全局 80）
+                TrimThumbOnly();
                 if (stripClock.ElapsedMilliseconds >= budgetMs) break;
             }
             if (thumbQueue.Count == 0) stripQueueIdle = true;
@@ -1159,16 +1150,15 @@ namespace TkfmPlayer
         public float GridNormalizedPos => scroll != null ? scroll.verticalNormalizedPosition : -1f;
 
         /// <summary>冒烟专用：清空缩略图缓存（含"缺失"标记、队列与卡上引用），
-        /// 用于断言分批路径真的在解码。</summary>
+        /// 用于断言分批路径真的在解码。
+        /// 注意：贴图在共享仓库里，这里**只清本页角色 id 范围的贴图**——整仓清空会把
+        /// CG 图鉴已经解码的图一并销毁（另一个持有者的状态不该被本页测试影响）。</summary>
         public void ClearThumbCacheForTest()
         {
-            foreach (var t in thumbTex.Values) if (t != null) DestroyTex(t);
-            thumbTex.Clear();
-            thumbLru.Clear();
-            thumbMissing.Clear();
+            foreach (var id in stripPortrait.Keys.ToList())
+                thumbStore?.Drop(id);
             thumbQueued.Clear();
             thumbQueue.Clear();
-            thumbKeep.Clear();
             stripQueueIdle = true;
             stripLastFirst = -1;
             stripScrollAnchor = -1;
@@ -1219,8 +1209,9 @@ namespace TkfmPlayer
         {
             foreach (var t in texCache.Values) if (t != null) DestroyTex(t);
             texCache.Clear();
-            foreach (var t in thumbTex.Values) if (t != null) DestroyTex(t);
-            thumbTex.Clear(); thumbLru.Clear(); thumbQueued.Clear(); thumbQueue.Clear();
+            // 共享仓库里属于本页的保留集注销（贴图本身留给其他持有者/仓库淘汰）
+            thumbStore?.Release(OwnerKey);
+            thumbQueued.Clear(); thumbQueue.Clear();
             foreach (var s in spriteCache.Values) if (s != null) DestroySprite(s);
             spriteCache.Clear();
         }

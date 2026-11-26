@@ -102,6 +102,23 @@ public static class CgGallerySmoke
             gallery.ApplyFilter(0, 0, 0, "");        // Refresh(true) 重建条带 → 同步直通重新解满
             Check("thumb-restore-sync", gallery.ThumbTexCount >= 210, gallery.ThumbTexCount);
 
+            /* 【2026-11-26 跨界面复用】角色图鉴（CgCharaGridUi）与 CG 图鉴共用一份已解码贴图。
+             * 断言两件事：
+             *   1) 同一数据根取到的仓库是**同一个实例**（不是各自 new 一份）；
+             *   2) 同 id 的贴图在两边是**同一个 Texture2D 对象**（复用，不是各自解码）。
+             * 第 2 条是复用的定义：若各自 LoadImage 一遍，引用相等就不成立。 */
+            {
+                var storeA = CgThumbStore.For(gallery.DataRootForTest);
+                var storeB = CgThumbStore.For(gallery.DataRootForTest);
+                Check("thumb-store-singleton", ReferenceEquals(storeA, storeB),
+                    $"{storeA != null}/{storeB != null}");
+                int probeId = gallery.FirstStripCharIdForTest;
+                var texA = storeA.TryGet(probeId);
+                var texB = storeB.TryGet(probeId);
+                Check("thumb-store-shared-texture", texA != null && ReferenceEquals(texA, texB),
+                    $"id={probeId} texA={(texA != null)} same={ReferenceEquals(texA, texB)}");
+            }
+
             // 布局：标题在顶部；主区→筛选按钮带→角色条自上而下不重叠（搜索/筛选已并入弹窗）
             var rects = gallery.LayoutRects();
             foreach (var kv in rects)
