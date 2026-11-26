@@ -176,6 +176,86 @@
    "w": 78,
    "h": 40,
    "pathId": 972303330137855094
+  },
+  "card_frame": {
+   "file": "card_frame.png",
+   "name": "Battlebak_001",
+   "atlas": "UI_Battle_O_rgb",
+   "w": 242,
+   "h": 710,
+   "pathId": -4474703042838459280
+  },
+  "card_deco": {
+   "file": "card_deco.png",
+   "name": "UIbak_046a",
+   "atlas": "UI_BakBig_O_rgb",
+   "w": 252,
+   "h": 804,
+   "pathId": -6460572136241079742
+  },
+  "card_choice": {
+   "file": "card_choice.png",
+   "name": "UIbak_035",
+   "atlas": "UI_Bak_O_rgb",
+   "w": 24,
+   "h": 24,
+   "pathId": 7642260421299221710
+  },
+  "btn_back": {
+   "file": "btn_back.png",
+   "name": "UIbtn_043",
+   "atlas": "UI_Btn_O_rgb",
+   "w": 276,
+   "h": 120,
+   "pathId": -7574418279455531252
+  },
+  "hanger": {
+   "file": "hanger.png",
+   "name": "UIbtn_056",
+   "atlas": "UI_Btn_O_rgb",
+   "w": 110,
+   "h": 80,
+   "pathId": -555397135161492223
+  },
+  "cloth_icon": {
+   "file": "cloth_icon.png",
+   "name": "UIbtn_057",
+   "atlas": "UI_Btn_O_rgb",
+   "w": 102,
+   "h": 102,
+   "pathId": -5788724830410794493
+  },
+  "zoom_in": {
+   "file": "zoom_in.png",
+   "name": "UIbtn_026",
+   "atlas": "UI_Btn_O_rgb",
+   "w": 76,
+   "h": 74,
+   "pathId": -4420574407355061547
+  },
+  "zoom_out": {
+   "file": "zoom_out.png",
+   "name": "UIbtn_026a",
+   "atlas": "UI_Btn_O_rgb",
+   "w": 76,
+   "h": 74,
+   "pathId": 5320689324476755645
+  },
+  "slider_handle": {
+   "file": "slider_handle.png",
+   "name": "UIbak_026",
+   "atlas": "UI_Bak_O_rgb",
+   "w": 72,
+   "h": 72,
+   "pathId": -6801448458244306620
+  },
+  "lock_icon": {
+   "file": "lock_icon.png",
+   "name": "UIicon_027",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 86,
+   "h": 102,
+   "pathId": -5446278201409119502
   }
  },
  "borders": {
@@ -310,6 +390,66 @@
    19,
    39,
    8
+  ],
+  "card_frame": [
+   8,
+   355,
+   121,
+   7
+  ],
+  "card_deco": [
+   7,
+   402,
+   126,
+   10
+  ],
+  "card_choice": [
+   2,
+   12,
+   12,
+   2
+  ],
+  "btn_back": [
+   15,
+   60,
+   138,
+   5
+  ],
+  "hanger": [
+   39,
+   40,
+   55,
+   10
+  ],
+  "cloth_icon": [
+   19,
+   51,
+   51,
+   34
+  ],
+  "zoom_in": [
+   13,
+   37,
+   38,
+   8
+  ],
+  "zoom_out": [
+   13,
+   37,
+   38,
+   8
+  ],
+  "slider_handle": [
+   2,
+   36,
+   36,
+   2
+  ],
+  "lock_icon": [
+   12,
+   51,
+   43,
+   11
   ]
  },
  "elementColors": {
