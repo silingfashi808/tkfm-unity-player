@@ -529,14 +529,21 @@ namespace TkfmPlayer
                 if (frameMs > 100f && Time.unscaledTime - perfSpikeAt >= 2f)
                 {
                     perfSpikeAt = Time.unscaledTime;
-                    Log($"[perf] spike {frameMs:F0}ms frame={Time.frameCount} pc={Runner?.pc} page={Stage?.Page?.Meta?.key}");
+                    /* 带上 GC 计数：op23（首个动作）实测单帧 873ms，但 PlayAct 在同名循环下
+                     * 连 SetAnimation 都跳过、ShowPage 只花 23ms —— 可疑的是托管堆 GC。
+                     * g0/g1 在这一帧跳变即可确认。 */
+                    Log($"[perf] spike {frameMs:F0}ms frame={Time.frameCount} pc={Runner?.pc} "
+                        + $"page={Stage?.Page?.Meta?.key} gc={System.GC.CollectionCount(0)}/{System.GC.CollectionCount(1)} "
+                        + $"mem={System.GC.GetTotalMemory(false) / (1024 * 1024)}MB");
                 }
                 if (Time.unscaledTime - perfLogAt >= 2f)
                 {
                     perfLogAt = Time.unscaledTime;
                     var rr = Screen.currentResolution.refreshRateRatio;
                     Log($"[perf] fps={fps:F1} target={Application.targetFrameRate} " +
-                        $"refresh={(rr.numerator / (double)rr.denominator):F1}Hz long33={perfLongFrames} max={perfMaxFrameMs:F0}ms");
+                        $"refresh={(rr.numerator / (double)rr.denominator):F1}Hz long33={perfLongFrames} max={perfMaxFrameMs:F0}ms "
+                        + $"gc={System.GC.CollectionCount(0)}/{System.GC.CollectionCount(1)} "
+                        + $"mem={System.GC.GetTotalMemory(false) / (1024 * 1024)}MB");
                     perfLongFrames = 0; perfMaxFrameMs = 0f;
                 }
             }
@@ -828,7 +835,15 @@ namespace TkfmPlayer
                 // RefreshRate 不是 IFormattable，直接 {…:F1} 会在合成日志时抛 FormatException，
                 // 手动换算成小数 Hz。
                 var rr = Screen.currentResolution.refreshRateRatio;
-                Log($"[fps] target={v} screenRefresh={(rr.numerator / (double)rr.denominator):F1}Hz");
+                double hz = rr.numerator / (double)rr.denominator;
+                /* 【2026-11-26 实测教训】120 档能不能达成，第一道门槛不是引擎也不是 GPU，
+                 * 而是系统「设置 → 显示 → 屏幕刷新率」。该开关为 60 时 targetFrameRate=120
+                 * 只会跑到 60，且应用侧完全无感（Android 不会为此报错）。
+                 * 这里显式把不匹配喊出来，省得下次再花一晚上排查。 */
+                string hint = v > hz + 1
+                    ? $"  ⚠ 系统刷新率低于目标档位：需在「设置→显示→屏幕刷新率」选 {v}Hz（改完可能要重启应用），否则 {v} 档不可能达成"
+                    : "";
+                Log($"[fps] target={v} screenRefresh={hz:F1}Hz{hint}");
             }
             PlayerPrefs.SetInt(CgHomeUi.PrefFps, v);
             PlayerPrefs.Save();
