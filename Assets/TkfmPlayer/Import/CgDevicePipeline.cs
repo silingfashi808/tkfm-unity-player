@@ -226,6 +226,10 @@ namespace TkfmPlayer
                 var plan = new ImagePlan();
                 yield return ScanImageNames(bundlesDir, fams, plan, report, log);
 
+                // ---- S5b spine 分类索引：cb 家族逐包读 prefab 直接子节点（双人 = model_ ≥ 2）
+                var spineIdx = new CgGalleryBuilder.SpineIndex();
+                yield return ScanCbSpines(bundlesDir, fams, spineIdx, report, log);
+
                 // ---- S6 P2 + P4 gallery 组装（worker；native/portrait 按"确定会落盘"写入）
                 // 【真机 2026-11-16】worker 里**禁止调用 log**：导入流程的 log 链最终会写
                 // AndroidImportUi 的 UI Text（SetVerticesDirty → IsActive → 主线程断言）。
@@ -241,7 +245,7 @@ namespace TkfmPlayer
                     {
                         (op16, chars, slots, galleryLog) = BuildGallery(dataRoot, scripts, mainTables.CharRows,
                             textTables.NamesSc, textTables.NamesJp, mainTables.Femdom, textTables.FemdomStr,
-                            textTables.TextSc, pageKeys, plan);
+                            textTables.TextSc, pageKeys, plan, spineIdx);
                     }
                     catch (Exception e) { workerErr = e; }
                     finally { buildDone.Set(); }
@@ -823,22 +827,147 @@ namespace TkfmPlayer
             log($"{TAG} 图像计划：缩略图 {plan.PortraitIds.Count} · 原生预览 {plan.Native.Count} · avgbg {plan.Avgbg.Count}");
         }
 
+        // ============================================================ S5b cb spine 分类扫描
+        /* 2026-11-26 角色鉴赏分类页：310 个 cb bundle 的四分类。
+         * PC 侧由 work/tools/scan_cb_spines.py（UnityPy 扫 GameObject 名）产出索引；
+         * 设备端等价物 = AssetBundle.LoadFromFile + 逐个 prefab LoadAsset 看**直接子节点**：
+         *   单人/敌人/换装 prefab 子节点 = [Pose, model, Touch]（单个 model）
+         *   双人合并 prefab 子节点      = [model_<左>, model_<右>, Pose, Touch]（≥2 个 model_<数字>）
+         * 这是设备端唯一可靠的「双人」静态信号 —— Interactive 表的 twinsID 需要解析
+         * 服务器二进制（2026-11-26 实测布局与 dump.cs 的 12B/22B 结构对不上，已放弃）；
+         * skeleton 名（10034_0.skel）也不可用（12017/12020 的 skel 名就是组合号本身，
+         * 且普通 bundle 会打包额外 skeleton，如 cb10100 内含 cb10947..10950）。
+         * 代价：每次导入对 cb 家族逐包 LoadAsset(prefab) 一次；cb 家族 = 本地 287 包，
+         * 与 S7 音频名表同级（savg 全量导入 28min 中的一小段）。
+         * 幂等锚 = state.SpineIndexCrc（cb 家族文件名+大小指纹），未变则读已有 spines 类索引。 */
+
+        static IEnumerator ScanCbSpines(string bundlesDir, Dictionary<string, List<string>> fams,
+                                       CgGalleryBuilder.SpineIndex outIdx, CgPipelineReport report,
+                                       Action<string> log)
+        {
+            var files = fams.TryGetValue("cb", out var l) ? l : new List<string>();
+            if (files.Count == 0) { report.Warnings.Add("缺 cb 家族：分类页只有单人类"); yield break; }
+            files.Sort(StringComparer.OrdinalIgnoreCase);
+
+            var reBundle = new System.Text.RegularExpressions.Regex(@"^cb(\d+)_assets_all_.*\.bundle$");
+            int scanned = 0, twins = 0;
+            for (int i = 0; i < files.Count; i++)
+            {
+                var fn = files[i];
+                var m = reBundle.Match(fn);
+                if (!m.Success) continue;
+                int cb = int.Parse(m.Groups[1].Value);
+
+                AssetBundle ab = null;
+                try
+                {
+                    bool prefixed;
+                    using (var fs = File.OpenRead(Path.Combine(bundlesDir, fn)))
+                    {
+                        var head = new byte[8];
+                        int got = fs.Read(head, 0, 8);
+                        prefixed = got >= 8 && head[1] == 'U' &&
+                                   System.Text.Encoding.ASCII.GetString(head, 1, 7) == "UnityFS";
+                    }
+                    ab = prefixed
+                        ? AssetBundle.LoadFromFile(Path.Combine(bundlesDir, fn), 0, 1)
+                        : AssetBundle.LoadFromFile(Path.Combine(bundlesDir, fn));
+                }
+                catch (Exception e)
+                {
+                    report?.Warnings.Add($"cb 扫描 LoadFromFile 异常 {fn}: {e.Message}");
+                }
+
+                if (ab == null)
+                {
+                    // 回退整文件读入（含 1 字节前缀）
+                    try
+                    {
+                        var raw = File.ReadAllBytes(Path.Combine(bundlesDir, fn));
+                        ab = AssetBundle.LoadFromMemory(CgUpdateUnpacker.Stripped(raw));
+                    }
+                    catch (Exception e) { report?.Warnings.Add($"cb 扫描回退失败 {fn}: {e.Message}"); }
+                }
+
+                try
+                {
+                    if (ab == null) { report?.Warnings.Add("cb 扫描打不开 " + fn); continue; }
+                    outIdx.Bundle[cb] = fn;
+                    var prefabs = new List<string>();
+                    var members = new List<int>();
+                    foreach (var an in ab.GetAllAssetNames())
+                    {
+                        var bare = Path.GetFileNameWithoutExtension(an);
+                        if (!bare.StartsWith("cb", StringComparison.OrdinalIgnoreCase)) continue;
+                        var pm = System.Text.RegularExpressions.Regex.Match(bare, @"^cb(\d+)_(\d+)$");
+                        if (!pm.Success) continue;
+                        prefabs.Add(bare);
+                        // 只认本 bundle 的第一个 prefab（各 cloth 变体子节点结构相同）
+                        if (members.Count > 0 && prefabs.Count > 1) continue;
+                        var go = ab.LoadAsset<GameObject>(an);
+                        if (go == null) continue;
+                        foreach (Transform t in go.transform)
+                        {
+                            var tm = System.Text.RegularExpressions.Regex.Match(t.name, @"^model_(\d+)$");
+                            if (tm.Success) members.Add(int.Parse(tm.Groups[1].Value));
+                        }
+                    }
+                    prefabs.Sort(StringComparer.OrdinalIgnoreCase);
+                    outIdx.Prefabs[cb] = prefabs;
+                    outIdx.TwinsMembers[cb] = members;
+                    scanned++;
+                    if (members.Count >= 2) twins++;
+                }
+                finally
+                {
+                    if (ab != null) { try { ab.Unload(true); } catch { } }
+                }
+                if ((i & 15) == 15)
+                {
+                    log?.Invoke($"{TAG} cb spine 扫描 {i + 1}/{files.Count}");
+                    yield return null;
+                }
+            }
+            log?.Invoke($"{TAG} cb spine 扫描完成：{scanned} 包（双人合并 {twins}）");
+        }
+
         // ============================================================ S6 P2/P4 gallery（worker 内运行）
 
         static (CgGalleryBuilder.PageScriptMap op16, int chars, int slots, string logLine) BuildGallery(
             string dataRoot, List<SavgScript> scripts,
             Dictionary<int, CgCharRow> charRows, Dictionary<int, string[]> namesSc, Dictionary<int, string[]> namesJp,
             CgPacketTables.FemdomTable femdom, Dictionary<int, string> femdomStr,
-            Dictionary<string, string> textSc, HashSet<string> pageKeys, ImagePlan plan)
+            Dictionary<string, string> textSc, HashSet<string> pageKeys, ImagePlan plan,
+            CgGalleryBuilder.SpineIndex spineIdx)
         {
             // worker 线程：只做纯数据/文件 IO，绝不碰 UnityEngine / 主线程回调（见调用处注释）
             var op16 = CgGalleryBuilder.ScanOp16(scripts);
+            // 已存在磁盘的立绘（分类页缩略图别名兜底按"真有的图"算，与 PC build_spines 同口径）
+            var diskPortraits = PortraitIdsOnDisk(dataRoot);
             var (json, chars, slots) = CgGalleryBuilder.Build(
                 charRows, namesSc, namesJp, femdom, femdomStr, textSc ?? new Dictionary<string, string>(),
                 scripts, op16, pageKeys, plan.PortraitIds,
-                plan.Native.ToDictionary(kv => kv.Key, kv => kv.Value.Name), null);
+                plan.Native.ToDictionary(kv => kv.Key, kv => kv.Value.Name), null,
+                spineIdx, diskPortraits);
             File.WriteAllText(Path.Combine(dataRoot, "gallery.json"), json, new UTF8Encoding(false));
-            return (op16, chars, slots, $"{TAG} gallery.json {chars} 角色 / {slots} CG（native 计划 {plan.Native.Count}）");
+            int spineCount = spineIdx?.Bundle.Count ?? 0;
+            return (op16, chars, slots,
+                $"{TAG} gallery.json {chars} 角色 / {slots} CG / {spineCount} spine 分类（native 计划 {plan.Native.Count}）");
+        }
+
+        /// <summary>gallery/chars/ 下已落盘的立绘 id（worker 线程只做 File IO，安全）。</summary>
+        static HashSet<int> PortraitIdsOnDisk(string dataRoot)
+        {
+            var set = new HashSet<int>();
+            try
+            {
+                string dir = Path.Combine(dataRoot, "gallery", "chars");
+                if (!Directory.Exists(dir)) return set;
+                foreach (var f in Directory.EnumerateFiles(dir, "*.png"))
+                    if (int.TryParse(Path.GetFileNameWithoutExtension(f), out int id)) set.Add(id);
+            }
+            catch { /* 目录不可读 = 空集，缩略图走别名兜底 */ }
+            return set;
         }
 
         static HashSet<string> ReadPageKeys(string dataRoot)

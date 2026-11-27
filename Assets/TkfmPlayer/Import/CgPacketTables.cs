@@ -18,6 +18,9 @@ namespace TkfmPlayer
     {
         public int Id, Npc, Talk, Diff, Rare, Prop, Kind;
         public int SortVal;    // 2026-11-25: TCharData.sortVal @0x92 = 55B 行偏移 47 u16（游戏图鉴官方顺序键）
+        public int IsOpen;     // 2026-11-26: isOpen @0x90 = 55B 行偏移 46 u8
+                               //（游戏可选角色真值 = isOpen==1 && rare>=1 → 214 人；分类页用它
+                               // 区分 solo 与 enemy/NPC/换装。PC parse_character_table 同字段）
     }
 
     public static class CgPacketTables
@@ -102,6 +105,7 @@ namespace TkfmPlayer
                     Prop = d[o + 8],
                     Kind = d[o + 9],
                     SortVal = ReadU16(d, o + 47),
+                    IsOpen = d[o + 46],
                 };
             }
             return true;

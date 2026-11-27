@@ -101,6 +101,37 @@ namespace TkfmPlayer
             IReadOnlyDictionary<(int, int), string> native,
             List<(string sid, string reason)> skipped)
         {
+            return Build(charRows, namesSc, namesJp, femdom, femdomStr, textSc, scripts, op16, pageKeys,
+                         portraitIds, native, skipped, null, null);
+        }
+
+        /// <summary>spine 分类页输入（设备端 = cb bundle 扫描结果，见 CgDevicePipeline.ScanCbSpines）。</summary>
+        public sealed class SpineIndex
+        {
+            /// <summary>cb 号 → bundle 文件名。</summary>
+            public readonly Dictionary<int, string> Bundle = new Dictionary<int, string>();
+            /// <summary>cb 号 → prefab 名列表（cb&lt;号&gt;_0/_1/_2；皮肤容器可能是别的号）。</summary>
+            public readonly Dictionary<int, List<string>> Prefabs = new Dictionary<int, List<string>>();
+            /// <summary>cb 号 → 双人合并骨的成员 ID（model_&lt;成员ID&gt;；非双人为空表）。</summary>
+            public readonly Dictionary<int, List<int>> TwinsMembers = new Dictionary<int, List<int>>();
+        }
+
+        public static (string Json, int Chars, int Slots) Build(
+            IReadOnlyDictionary<int, CgCharRow> charRows,
+            IReadOnlyDictionary<int, string[]> namesSc,
+            IReadOnlyDictionary<int, string[]> namesJp,
+            CgPacketTables.FemdomTable femdom,
+            IReadOnlyDictionary<int, string> femdomStr,
+            IReadOnlyDictionary<string, string> textSc,
+            IReadOnlyList<SavgScript> scripts,
+            PageScriptMap op16,
+            ICollection<string> pageKeys,
+            ICollection<int> portraitIds,
+            IReadOnlyDictionary<(int, int), string> native,
+            List<(string sid, string reason)> skipped,
+            SpineIndex spineIndex,
+            ICollection<int> portraitDiskIds)
+        {
             var rplus = new HashSet<int>(charRows.Where(kv => kv.Value.Rare >= 1).Select(kv => kv.Key));
             var byShort = new Dictionary<string, List<int>>();
             foreach (var cid in rplus)
@@ -313,6 +344,37 @@ namespace TkfmPlayer
                     .Select(kv => new JObject { ["value"] = kv.Key, ["label"] = kv.Value })),
             };
 
+            // ---- spine 分类页（2026-11-26，PC build_gallery.py build_spines 的设备端等价物）
+            // 分类规则与 PC 逐条同构：
+            //   twins（prefab 内 model_<成员ID> ≥ 2）> solo（isOpen==1 && rare>=1）> enemy（有行）> unclassified
+            var spinesArr = new JArray();
+            var spineCounts = new Dictionary<string, int>();
+            if (spineIndex != null)
+            {
+                var items = BuildSpineItems(charRows, namesSc, spineIndex, portraitDiskIds);
+                foreach (var it in items)
+                {
+                    spinesArr.Add(it);
+                    string cat = (string)it["category"];
+                    spineCounts[cat] = (spineCounts.TryGetValue(cat, out var n0) ? n0 : 0) + 1;
+                }
+                filters["spineCategory"] = new JArray(SpineCategoryOrder.Select(c => (object)new JObject
+                {
+                    ["value"] = c,
+                    ["label"] = SpineCategoryLabels[c],
+                    ["count"] = spineCounts.TryGetValue(c, out var cn) ? cn : 0,
+                }));
+                // 0 值项 = "无属性/无职业"（敌人段 20/15 条），前端必须可选中，否则永远筛不到
+                filters["spineElement"] = new JArray(
+                    new object[] { new JObject { ["value"] = 0, ["label"] = "无", ["note"] = "无 Character_C 行或 prop=0" } }
+                    .Concat(PropLabel.OrderBy(kv => kv.Key).Select(kv =>
+                        (object)new JObject { ["value"] = kv.Key, ["label"] = kv.Value })));
+                filters["spineKind"] = new JArray(
+                    new object[] { new JObject { ["value"] = 0, ["label"] = "无", ["note"] = "无 Character_C 行或 kind=0" } }
+                    .Concat(KindLabel.OrderBy(kv => kv.Key).Select(kv =>
+                        (object)new JObject { ["value"] = kv.Key, ["label"] = kv.Value })));
+            }
+
             int nativeCount = 0, portraitCount = 0;
             foreach (JObject ch in charsArr)
             {
@@ -331,6 +393,7 @@ namespace TkfmPlayer
                 ["generator"] = "TkfmPlayer device pipeline",
                 ["source"] = "avgdata/stringdata/maindata bundles · 对齐 work/tools/build_gallery.py v2",
                 ["characters"] = charsArr,
+                ["spines"] = spinesArr,
                 ["filters"] = filters,
                 ["stats"] = new JObject
                 {
@@ -338,11 +401,132 @@ namespace TkfmPlayer
                     ["cgs"] = slotTotal,
                     ["native"] = nativeCount,
                     ["portraits"] = portraitCount,
+                    ["spines"] = spinesArr.Count,
+                    ["spineByCategory"] = new JObject(SpineCategoryOrder.Select(c =>
+                        (object)new JProperty(c, spineCounts.TryGetValue(c, out var n1) ? n1 : 0))),
                 },
                 ["skipped"] = skippedArr,
                 ["chars"] = charsArr,          // 兼容旧前端字段
             };
             return (root.ToString(Newtonsoft.Json.Formatting.None) + "\n", charsArr.Count, slotTotal);
+        }
+
+        // ================================================================ spine 分类（设备端）
+
+        public static readonly string[] SpineCategoryOrder = { "solo", "enemy", "twins", "unclassified" };
+        static readonly IReadOnlyDictionary<string, string> SpineCategoryLabels =
+            new Dictionary<string, string>
+            {
+                { "solo", "单人角色" }, { "enemy", "敌人/NPC/换装" },
+                { "twins", "双人模式" }, { "unclassified", "未归类" },
+            };
+
+        /// <summary>
+        /// 由 cb bundle 扫描索引组装 spines[]（PC build_spines 的设备端等价物）。
+        /// 分类：twins（成员 ≥ 2）&gt; solo（isOpen==1 &amp;&amp; rare&gt;=1）&gt; enemy（有行）&gt; unclassified。
+        /// 名字：CharacterStr 全名；多单位容器（如 cb10931 打包 12002..12005）标注不冒用；
+        /// bundle 号 ≠ prefab 号（cb21771→cb21711_0）按内部号取名。
+        /// 缩略图：portraitDiskIds 里同号优先，否则按全名/短名**唯一**命中别名，歧义留空。
+        /// </summary>
+        static List<JObject> BuildSpineItems(IReadOnlyDictionary<int, CgCharRow> charRows,
+            IReadOnlyDictionary<int, string[]> namesSc, SpineIndex idx, ICollection<int> portraitDiskIds)
+        {
+            var disk = new HashSet<int>(portraitDiskIds ?? new int[0]);
+            var exact = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+            var shortMap = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+            foreach (var id in disk)
+            {
+                if (namesSc == null || !namesSc.TryGetValue(id, out var arr) || arr == null || arr.Length == 0) continue;
+                string full = arr[0] ?? "";
+                if (full.Length == 0) continue;
+                if (!exact.TryGetValue(full, out var l1)) exact[full] = l1 = new List<int>();
+                l1.Add(id);
+                string s = ShortName(full);
+                if (s.Length == 0) continue;
+                if (!shortMap.TryGetValue(s, out var l2)) shortMap[s] = l2 = new List<int>();
+                l2.Add(id);
+            }
+            string AliasThumb(string displayName)
+            {
+                foreach (var key in new[] { displayName, ShortName(displayName) })
+                {
+                    if (string.IsNullOrEmpty(key)) continue;
+                    var hits = (exact.TryGetValue(key, out var a) ? a : null)
+                               ?? (shortMap.TryGetValue(key, out var b) ? b : null);
+                    if (hits == null) continue;
+                    var uniq = hits.Distinct().OrderBy(x => x).ToList();
+                    if (uniq.Count == 1) return "gallery/chars/" + uniq[0] + ".png";
+                }
+                return "";
+            }
+
+            var list = new List<(string cat, int sortVal, int cb, JObject o)>();
+            foreach (var kv in idx.Bundle)
+            {
+                int cb = kv.Key;
+                // 无 Character_C 行的 cb（cb00000 占位 / cb10931 多单位容器 / cb21771 皮肤容器）
+                // 全部字段按 0 处理 → unclassified。显式初值兑现 C# 的确定赋值检查
+                //（`out row` 失败时 row 不是"确定已赋值"，用 default 会报 CS0170）。
+                var row = new CgCharRow { Id = cb, IsOpen = 0, Rare = 0, Prop = 0, Kind = 0, SortVal = 0 };
+                bool hasRow = false;
+                if (charRows != null && charRows.TryGetValue(cb, out var got)) { row = got; hasRow = true; }
+                var members = idx.TwinsMembers.TryGetValue(cb, out var mm) ? mm : new List<int>();
+                var prefabs = idx.Prefabs.TryGetValue(cb, out var pf) ? pf : new List<string>();
+
+                string cat = members.Count >= 2 ? "twins"
+                    : (hasRow && row.IsOpen == 1 && row.Rare >= 1) ? "solo"
+                    : hasRow ? "enemy" : "unclassified";
+
+                // bundle 号 ≠ prefab 号：内部 prefab 的 cb 号（cb21771 → 21711）
+                var inner = new SortedSet<int>();
+                foreach (var p in prefabs)
+                {
+                    var mm2 = System.Text.RegularExpressions.Regex.Match(p, @"^cb(\d+)_\d+$");
+                    if (mm2.Success && int.Parse(mm2.Groups[1].Value) != cb)
+                        inner.Add(int.Parse(mm2.Groups[1].Value));
+                }
+
+                string name = namesSc != null && namesSc.TryGetValue(cb, out var na) && na.Length > 0 ? na[0] : "";
+                if (string.IsNullOrEmpty(name))
+                {
+                    if (inner.Count == 1) name = namesSc != null && namesSc.TryGetValue(inner.Min, out var ni) && ni.Length > 0 ? ni[0] : "";
+                    else if (inner.Count > 1) name = "（多单位容器）";
+                }
+                if (string.IsNullOrEmpty(name)) name = cb == 0 ? "缺失占位立绘" : "（无名）";
+                if (cat == "twins")
+                    name = string.Join(" & ", members.Select(m =>
+                        namesSc != null && namesSc.TryGetValue(m, out var nm2) && nm2.Length > 0 ? nm2[0] : m.ToString()));
+
+                string thumb = disk.Contains(cb) ? "gallery/chars/" + cb + ".png"
+                    : AliasThumb(name.Split(new[] { " & " }, StringSplitOptions.None)[0]);
+
+                var o = new JObject
+                {
+                    ["cb"] = cb,
+                    ["id"] = cb,
+                    ["name"] = name,
+                    ["category"] = cat,
+                    ["rarity"] = hasRow ? row.Rare : 0,
+                    ["rarityLabel"] = RareLabel.TryGetValue(hasRow ? row.Rare : 0, out var rl) ? rl : "N",
+                    ["element"] = hasRow ? row.Prop : 0,
+                    ["elementLabel"] = hasRow && PropLabel.TryGetValue(row.Prop, out var el) ? el : "无",
+                    ["kind"] = hasRow ? row.Kind : 0,
+                    ["kindLabel"] = hasRow && KindLabel.TryGetValue(row.Kind, out var kl) ? kl : "无",
+                    ["sortVal"] = hasRow ? row.SortVal : 0,
+                    ["thumbnail"] = thumb,
+                    ["prefabs"] = new JArray(prefabs.ToArray<object>()),
+                    ["models"] = new JArray(members.Select(m => (object)("model_" + m))),
+                    ["bundle"] = kv.Value ?? "",
+                    ["twinsMembers"] = new JArray(members.Select(m => (object)m)),
+                    ["innerCb"] = inner.Count == 1 ? inner.Min : 0,
+                };
+                int catRank = Array.IndexOf(SpineCategoryOrder, cat);
+                int sv = hasRow && row.SortVal > 0 ? row.SortVal : 999999;
+                list.Add((cat, sv, cb, o));
+            }
+            return list.OrderBy(x => Array.IndexOf(SpineCategoryOrder, x.cat))
+                       .ThenBy(x => x.sortVal).ThenBy(x => x.cb)
+                       .Select(x => x.o).ToList();
         }
 
         /// <summary>short_name：全名按全角空格取末段（build_gallery.py 同款）。</summary>
