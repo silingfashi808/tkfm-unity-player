@@ -23,6 +23,12 @@ namespace TkfmPlayer
         public CgActors actors;                     // op17/63/66 角色层（docs §5.8）
         public Action<string> LogFn = s => { };
 
+        /* 图鉴路径的音频预载交接：PrepareScript 在 loading 窗口内把本剧本的语音/音效包
+         * 分帧装进 bundleClipCache，包名记在这里；StartScript 的 audio.ClearAudioCache("换剧本")
+         * 靠它把刚预载的包排除在销毁名单外，否则一次整包解码会被自己清掉。
+         * 非图鉴入口（开场剧本 / R / N / B）没有这个窗口，字段为 null → StartScript 自行同步预载。 */
+        List<string> pendingAudioBundles;
+
         // ---- 配置（与 web 一致的常量）
         public const int TextTypeMs = 28;           // Com_TypeWriter 字速（近似值，见 docs §16.4）
         public const int FfHoldMs = 1000;
@@ -126,6 +132,10 @@ namespace TkfmPlayer
         readonly Dictionary<string, CgPage> pageCache = new Dictionary<string, CgPage>();
         string preparedSid;                  // 已完成预载、等待 StartScript 接手的剧本
         const int MaxPreloadPages = 8;       // 实测 2262 个剧本的 op16 唯一页数最多 3，留足余量
+        /* 预载阶段做"离屏预热渲染"的页数（2026-11-26）。1 = 只热第一页：
+         * 单页预热要付一次全量贴图上传 + shader 编译，第 2 页起收益递减且会拉长 loading。
+         * 想全热就改 8（最大等于 MaxPreloadPages）。 */
+        const int PrewarmPageCount = 1;
         public int PreloadedPageCount => pageCache.Count;
         public bool IsPrepared(string sid) => preparedSid == sid;
 
@@ -261,6 +271,10 @@ namespace TkfmPlayer
         {
             public string full;
             public int shown;
+            /// <summary>已经写进 target.text 的字数。字速 28ms/字，而 120Hz 下每 8.3ms
+            /// 就来一次 Tick —— 不比对就会每帧 Substring 一次（每秒 120 次无谓分配，
+            /// 而实际只需要 ~36 次）。-1 = 还没写过。</summary>
+            public int rendered = -1;
             public bool done;
             public Text target;
             public TaskCompletionSource<bool> tcs;
@@ -291,7 +305,13 @@ namespace TkfmPlayer
                     return;
                 }
             }
-            if (typing != null && !typing.done) typing.target.text = typing.full.Substring(0, typing.shown);
+            // 只在真正多显示了一个字时才重写文本：Substring 每次都新建字符串，
+            // 且在 120Hz 下这一行原本每帧都会执行（字速 28ms ≈ 每 3~4 帧才变一次）。
+            if (typing != null && !typing.done && typing.shown != typing.rendered)
+            {
+                typing.rendered = typing.shown;
+                typing.target.text = typing.full.Substring(0, typing.shown);
+            }
         }
 
         Typing TypeText(Text el, string text, double perMs)
@@ -602,6 +622,60 @@ namespace TkfmPlayer
             return keys;
         }
 
+        /* 剧本会用到的全部音频 bundle（去重、保持首次出现顺序）。
+         * 【2026-11-27 卡顿归因】真机实测播放期 >400ms 的尖峰全部是音频包首次整包解码，
+         * 与 spine 动作无关（op23 CgAni 甚至在日志里是「同名循环 → 不重启」的空操作）：
+         *   #5  op1 Talk   → se104454_jp  690ms
+         *   #7  op11 Sfx   → se1021       441ms
+         *   #22 op30 Loop3D → se1000125   797ms（无 [voice] 日志 = 走的是整包解码分支）
+         * ID 语义对齐各 op 的调用点（cmds 是展平后的 int[]：c[0]=序号 c[1]=op c[2..]=args）：
+         *   op1   args[3]==1      → 语音名 se{args[2]}（textID 当语音 ID 用，见 CgAudioSys.PlayVoice）
+         *   op1   args[3]>=100001 → 语音名 se{args[3]}
+         *   op11/30/31 args[0]    → se{args[0]}
+         * 同一个 id 同时试 ResolveVoice 与 ResolveSfx：2D/3D 分支走哪个由 CG 状态决定，
+         * 两侧都收才不会漏包；多收的包只多花一次解码，不会错播。 */
+        public static List<string> AllAudioBundles(List<int[]> scriptCmds, CgData data)
+        {
+            var bundles = new List<string>();
+            if (scriptCmds == null || data == null) return bundles;
+            var ids = new HashSet<int>();
+            foreach (var c in scriptCmds)
+            {
+                if (c == null || c.Length < 3) continue;
+                switch (c[1])
+                {
+                    case 1:     // Talk：c[5]=args[3]=soundID 分支选择
+                        if (c.Length > 5)
+                        {
+                            if (c[5] == 1) { if (c[4] > 0) ids.Add(c[4]); }
+                            else if (c[5] >= 100001) ids.Add(c[5]);
+                        }
+                        break;
+                    case 11:    // PlaySound
+                    case 30:    // PlayLoopVoice3D
+                    case 31:    // PlayLoopSound
+                        if (c[2] > 0) ids.Add(c[2]);
+                        break;
+                }
+            }
+            var seen = new HashSet<string>();
+            foreach (var id in ids)
+            {
+                string name = "se" + id;
+                var voice = data.ResolveVoice(name);
+                var sfx = data.ResolveSfx(name);
+                for (int i = 0; i < 2; i++)
+                {
+                    string rel = i == 0 ? voice : sfx;
+                    if (string.IsNullOrEmpty(rel)) continue;
+                    int slash = rel.IndexOf('/');
+                    string b = slash > 0 ? rel.Substring(0, slash) : rel;   // "<bundleFile>/<asset>"
+                    if (!string.IsNullOrEmpty(b) && seen.Add(b)) bundles.Add(b);
+                }
+            }
+            return bundles;
+        }
+
         // ================================================================ 预载（进入剧本前）
 
         /* 由 CgGallery 的「点击预览图 → 显示 loading → 分帧预载 → 起播」协程驱动。
@@ -611,6 +685,7 @@ namespace TkfmPlayer
         public IEnumerator PrepareScript(string sid)
         {
             preparedSid = null;
+            pendingAudioBundles = null;
             StopForPrepare();
             ClearCg();                       // 完整清场：销毁上一剧本的页面实例并释放旧缓存
 
@@ -634,6 +709,17 @@ namespace TkfmPlayer
                     stage.WarmPageBundle(data.GetPage(keys[i]));   // 长同步帧：读盘 + 反序列化
                     for (int f = 0; f < SpinFramesPerStep; f++) yield return null;
                     CreatePageIntoCache(keys[i]);                    // 长同步帧：实例化 + 材质 + PNG
+                    /* 【2026-11-26 首帧预热】只做前 PrewarmPageCount 页。
+                     * 每页要付一次全量贴图上传 + shader 编译（实测单页 ~600ms 级），
+                     * 3 页全做会让 loading 再多 1~2s；而用户感知的"起播卡住"几乎都发生在
+                     * 第一个 op16。后续页切换本身有淡入淡出，能遮住大部分成本。
+                     * 预热失败不影响功能，成本退回 op16 首帧（原来的行为）。 */
+                    if (i < PrewarmPageCount
+                        && pageCache.TryGetValue(keys[i], out var warmPage) && warmPage != null)
+                    {
+                        stage.PrewarmPageRender(warmPage);
+                        for (int f = 0; f < SpinFramesPerStep; f++) yield return null;
+                    }
                 }
                 if (keys.Count > n) LogFn($"[preload] 超过 {MaxPreloadPages} 页，余下 {keys.Count - n} 张留给 ShowPage 兜底");
 
@@ -646,8 +732,33 @@ namespace TkfmPlayer
                     yield return null;
                     stage.LoadPng(p);
                 }
+
+                /* 【2026-11-27 播放期音频预载】真机实测播放期全部 >400ms 的尖峰都出自
+                 * 音频包首次整包解码（ReadAllBytes + LoadFromMemory + LoadAllAssets<AudioClip>，
+                 * 主线程同步）：语音 se104454 690ms、音效 se1021 441ms、循环语音 se1000125 797ms、
+                 * 音效 se1900 175ms —— 而 op23 CgAni / op26 CgPosScale / op22 CgRotate 这些
+                 * spine 侧指令一条 spike 都没有（op23 日志本身就是"同名循环 → 不重启"的空操作）。
+                 * 这里把本剧本用到的包在 loading 窗口内分帧装完，播放期首次发声变成纯字典命中。
+                 * 每包之间让 SpinFramesPerStep 帧，loading 的翻转图标照转 —— 观感是 loading
+                 * 略长，而不是开播后每隔一句冻半秒。音质/音量/播放时序全部不变。 */
+                pendingAudioBundles = AllAudioBundles(loaded, data);
+                if (audio != null && pendingAudioBundles.Count > 0)
+                {
+                    LogFn($"[preload] 音频包 {pendingAudioBundles.Count} 个：[{string.Join(",", pendingAudioBundles)}]");
+                    foreach (var b in pendingAudioBundles)
+                    {
+                        for (int f = 0; f < SpinFramesPerStep; f++) yield return null;
+                        yield return audio.PreloadBundleAsync(b);   // 解码由引擎分帧，图标照转
+                    }
+                }
             }
             yield return null;      // 最后一项装载完也让 UI 再刷一帧
+            /* 【2026-11-27】进播放前主动收一次托管堆。
+             * 图鉴页（300+ 张缩略图 Texture2D、gallery.json、搜索字符串）产生的垃圾如果留到
+             * 播放期，会在某个 op 上触发一次几百 ms 的 GC —— 实测 op23（首个动作）单帧 873ms，
+             * 而那一帧的 PlayAct 连 SetAnimation 都跳过了，高度怀疑就是这个。
+             * 放在 loading 窗口里收，成本被转场吃掉；[perf] 日志的 gc=/mem= 字段可验证。 */
+            System.GC.Collect();
             preparedSid = sid;
             LogFn($"[preload] savg{sid} 完成，缓存 {pageCache.Count} 页（进入剧本前）");
         }
@@ -775,7 +886,7 @@ namespace TkfmPlayer
             // 真值 OnShow(true) @0x2174FD8/0x2175078：清 mIsTalkClosed 并把对白框拉回原位。
             // 手势隐藏态只在剧本边界重置；剧本内每句台词的 Show() 不会强制重新显示。
             Dialog.ResetTalkHidden();
-            audio.ClearAudioCache("换剧本");   // 剧本边界批量回收（docs §2.4-2）：停 BGM/循环轨/单发语音、作废在途异步加载，并销毁上一剧本驻留的 clipCache
+            audio.ClearAudioCache("换剧本", pendingAudioBundles);   // 剧本边界批量回收（docs §2.4-2）：停 BGM/循环轨/单发语音、作废在途异步加载，并销毁上一剧本驻留的 clipCache；pendingAudioBundles = 本条剧本已在 loading 窗口预载好的包，必须排除在销毁名单外
             fx.ResetOverlays();
             lastSceneEff = 0;
             lastSceneColor = Color.black;
@@ -817,6 +928,20 @@ namespace TkfmPlayer
                 }
             }
             preparedSid = null;
+
+            /* 非图鉴入口（开场剧本 / R / N / B）没有 PrepareScript 的 loading 窗口，
+             * 这里在 clear 之后补一次同步预载（此时第一个 await 还没到，成本落在本路径自己的转场里）。
+             * 图鉴路径 pendingAudioBundles 非空 = 已经在 loading 里装完了，直接跳过。 */
+            if (pendingAudioBundles == null && !Headless && audio != null)
+            {
+                var lateBundles = AllAudioBundles(cmds, data);
+                if (lateBundles.Count > 0)
+                {
+                    LogFn($"[preload] 音频包 {lateBundles.Count} 个（无 loading 窗口，同步装载）：[{string.Join(",", lateBundles)}]");
+                    foreach (var b in lateBundles) audio.PreloadBundle(b);
+                }
+            }
+            pendingAudioBundles = null;
 
             // PlayAvg 装载完成态的固定开场（d__321.MoveNext @0x21afadc–0x21afc14，先于任何指令）：
             //   PlayMusic(initBgmID) 无条件（0x24f6a28）；initBgPicID != 0 → SetBGPic(initBg, fadeAlpha:true)
@@ -1535,7 +1660,13 @@ namespace TkfmPlayer
                 if (!CreatePageIntoCache(key)) return false;
                 page = pageCache[key];
             }
+            /* 【2026-11-27 定位用】op16 首次上屏实测 ~800ms（[perf] spike 只报得到 408ms，
+             * 之后还有一段 667ms 静默帧没有日志）。这里把 ShowPage 拆成 4 段计时，
+             * 一次真机就能看出成本落在"激活 OnEnable / 定位 / 清理 / 背景"哪一段。
+             * 定位完可以整段删掉（只在 Development 包里有意义）。 */
+            var swShow = System.Diagnostics.Stopwatch.StartNew();
             if (page.Root != null) page.Root.SetActive(true);
+            long tActive = swShow.ElapsedMilliseconds;
             page.LogFn = LogFn;   // SpineCgEvent 在 CreatePageIntoCache 里已挂一次，避免重复 +=
             /* AttachPage 自己会算 pageBounds（= page.ComputeWorldBounds()）并立刻 ApplyTransform()。
              * 【2026-11-19 回归撤销】这里曾有一行 `stage.pageBounds = null;`，把刚算好的包围盒立刻清空 →
@@ -1543,11 +1674,16 @@ namespace TkfmPlayer
              * spine 按 fov60 + node_scale 裸投 → 用户看到的"只有正方形显示区域"（Bug3）。
              * pageBounds 只该在"画幅切换"时清（CgStage.SetAspect），换页必须留着本页的值。 */
             stage.AttachPage(page);
+            long tAttach = swShow.ElapsedMilliseconds;
             if (page.SAnim != null) page.SAnim.timeScale = 1;   // 速度走 animDt（dt×Speed），见 SetSpeedK 注释
             /* 【B2】从 pageCache 取页后 SetActive(true) 会让 SkeletonRendererCustomMaterials.OnEnable
              * 重新灌回马赛克覆盖，Separator 部件也可能重建 —— 页面真正激活后统一重跑清理。 */
             CgPage.ReapplyCensorStrip(page.SAnim, stage, LogFn, meta.prefab);
+            long tCensor = swShow.ElapsedMilliseconds;
             page.RefreshPageBackgrounds();      // Bug1：复用页补齐当时缺贴图被禁用的背景四边形
+            long tBg = swShow.ElapsedMilliseconds;
+            LogFn($"[t] show {key} active={tActive} attach={tAttach - tActive} "
+                + $"censor={tCensor - tAttach} bg={tBg - tCensor} total={tBg}ms");
             var b = stage.pageBounds;
             LogFn(b != null
                 ? $"[bounds] {key} {b.Value.size.x:F0}x{b.Value.size.y:F0} unit={0.01f * meta.nodeScale:F3}"
