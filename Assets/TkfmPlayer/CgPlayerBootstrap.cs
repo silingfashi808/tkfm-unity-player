@@ -87,6 +87,9 @@ namespace TkfmPlayer
         Font font;
         float nextHud;
         float fpsWindowStart; int fpsFrames; float fps;
+        // 【性能实测 2026-11-26】帧率/长帧埋点：只在真机（非无头）跑，每 2s 一条 [perf]，
+        // 单帧 >100ms 立即打 [perf] spike —— 用来定位"首个动作/首帧上屏"的卡顿尖峰。
+        float perfLogAt; int perfLongFrames; float perfMaxFrameMs; float perfSpikeAt;
         double pressAt = -1;
         int langIdx;
         int aspectIdx = 1;
@@ -517,6 +520,26 @@ namespace TkfmPlayer
             // HUD
             if (!Headless && Runner != null && Time.unscaledTime >= nextHud) { nextHud = Time.unscaledTime + 0.5f; UpdateHud(); }
             fpsFrames++;
+            float frameMs = Time.unscaledDeltaTime * 1000f;
+            if (!Headless && !frozen)
+            {
+                if (frameMs > 33.34f) { perfLongFrames++; if (frameMs > perfMaxFrameMs) perfMaxFrameMs = frameMs; }
+                // 尖峰日志限流：卡顿时本身就慢，再逐条 Debug.Log（Android 同步写 logcat）会雪上加霜；
+                // 2s 内最多一条，连续卡顿只在最后一条里体现（max 字段仍记录真实峰值）。
+                if (frameMs > 100f && Time.unscaledTime - perfSpikeAt >= 2f)
+                {
+                    perfSpikeAt = Time.unscaledTime;
+                    Log($"[perf] spike {frameMs:F0}ms frame={Time.frameCount} pc={Runner?.pc} page={Stage?.Page?.Meta?.key}");
+                }
+                if (Time.unscaledTime - perfLogAt >= 2f)
+                {
+                    perfLogAt = Time.unscaledTime;
+                    var rr = Screen.currentResolution.refreshRateRatio;
+                    Log($"[perf] fps={fps:F1} target={Application.targetFrameRate} " +
+                        $"refresh={(rr.numerator / (double)rr.denominator):F1}Hz long33={perfLongFrames} max={perfMaxFrameMs:F0}ms");
+                    perfLongFrames = 0; perfMaxFrameMs = 0f;
+                }
+            }
             if (Time.unscaledTime - fpsWindowStart >= 1f)
             {
                 fps = fpsFrames / Math.Max(0.001f, Time.unscaledTime - fpsWindowStart);
