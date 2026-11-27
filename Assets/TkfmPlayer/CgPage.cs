@@ -263,6 +263,24 @@ namespace TkfmPlayer
          * 回退 shader + 不透明纯黑 Mosaic 贴图 → 阴部/阴茎位置渲染成黑色实心块，
          * savg11853 实锤）。所以每次页面重新显示/角色显示后都要重跑本方法；
          * 方法本身幂等（只删匹配条目），静态化供 CgActors 复用。 */
+        /* 逐条材质诊断日志（[mat-diag]）开关，默认关。
+         * 排查打码 / shader 回退问题时把 PlayerPrefs 的 tkfm.cg.player.v1.diagMat 设 1 即可
+         * 恢复全量输出（与之前的排查口径完全一致）。
+         * 默认关的原因：Android 上 Debug.Log 是同步写 logcat，实测全局材质扫描 25 条 +
+         * 每次 ShowPage 的 censor 清理 11 条，占掉对应耗时（33ms / 22ms）的大半。
+         * 汇总行（scanned=… 实际替换=…）与异常行始终输出，排查结论不受影响。 */
+        static bool? diagMatLog;
+        public static bool DiagLog
+        {
+            get
+            {
+                if (diagMatLog == null)
+                    diagMatLog = PlayerPrefs.GetInt("tkfm.cg.player.v1.diagMat", 0) == 1;
+                return diagMatLog.Value;
+            }
+            set { diagMatLog = value; }
+        }
+
         /// <summary>censor/mosaic 材质判定：材质名、贴图名、shader 名三条口径。</summary>
         public static bool IsCensorMaterial(Material m)
         {
@@ -282,13 +300,13 @@ namespace TkfmPlayer
         public static void RemoveCensorSlotMaterials(SkeletonAnimation sa, Action<string> log)
         {
             if (sa == null) return;
-            log($"[mat-diag] CustomSlotMaterials 清理前 {sa.CustomSlotMaterials.Count} 条");
+            if (DiagLog) log($"[mat-diag] CustomSlotMaterials 清理前 {sa.CustomSlotMaterials.Count} 条");
             var remove = new List<Spine.Slot>();
             foreach (var kv in sa.CustomSlotMaterials)
             {
                 var m = kv.Value;
                 if (m == null) continue;
-                log($"[mat-diag]   slot={kv.Key.Data.Name} mat={m.name} shader={(m.shader != null ? m.shader.name : "null")} "
+                if (DiagLog) log($"[mat-diag]   slot={kv.Key.Data.Name} mat={m.name} shader={(m.shader != null ? m.shader.name : "null")} "
                     + $"supported={(m.shader != null && m.shader.isSupported)} tex={(m.mainTexture != null ? m.mainTexture.name : "null")}");
                 if (IsCensorMaterial(m)) remove.Add(kv.Key);
             }
@@ -309,7 +327,7 @@ namespace TkfmPlayer
                     {
                         var m = ms[i];
                         if (m == null) continue;
-                        log($"[mat-diag] renderer.submesh[{i}] mat={m.name} shader={(m.shader != null ? m.shader.name : "null")} "
+                        if (DiagLog) log($"[mat-diag] renderer.submesh[{i}] mat={m.name} shader={(m.shader != null ? m.shader.name : "null")} "
                             + $"supported={(m.shader != null && m.shader.isSupported)} tex={(m.mainTexture != null ? m.mainTexture.name : "null")} "
                             + $"censor={IsCensorMaterial(m)}");
                     }
@@ -321,7 +339,7 @@ namespace TkfmPlayer
                         var n = s.Data.Name;
                         if (n.IndexOf("mosaic", StringComparison.OrdinalIgnoreCase) < 0
                             && n.IndexOf("censor", StringComparison.OrdinalIgnoreCase) < 0) continue;
-                        log($"[mat-diag] skeleton slot={n} attachment={(s.Attachment != null ? s.Attachment.Name : "null")}");
+                        if (DiagLog) log($"[mat-diag] skeleton slot={n} attachment={(s.Attachment != null ? s.Attachment.Name : "null")}");
                     }
                 }
             }
@@ -373,7 +391,7 @@ namespace TkfmPlayer
                 if (m == null || m.shader == null) continue;
                 bool censor = IsCensorMaterial(m);
                 if (censor) censorSeen++;
-                log($"[mat-diag] global mat={m.name} shader={m.shader.name} supported={m.shader.isSupported} "
+                if (DiagLog) log($"[mat-diag] global mat={m.name} shader={m.shader.name} supported={m.shader.isSupported} "
                     + $"tex={(m.mainTexture != null ? m.mainTexture.name : "null")} censor={censor}");
                 // 【马赛克修复 2026-11-11】真机 GLES3 上游戏 shader blob 是 supported，
                 // censor / Pixelation 材质被下面原门槛跳过 → 像素化效果原样上屏（所有 CG 都有马赛克）。
