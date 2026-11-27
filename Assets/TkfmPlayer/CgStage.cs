@@ -292,6 +292,10 @@ namespace TkfmPlayer
             var canvasRef = canvas;
             Camera camRef = uiCamera;
             CgStage stageRef = this;
+            /* 【2026-11-26 性能】这个回调每帧都会进，而 canvas.scaleFactor 的 setter 会让
+             * Canvas 变脏 → 整张画布重建（所有 UI 元素重新布局 + 重新合批）。分辨率没变的
+             * 绝大多数帧里这个值根本不变，比一下就能整帧跳过。像素输出完全一致。 */
+            float lastScaleFactor = -1f;
             Canvas.willRenderCanvases += () =>
             {
                 if (canvasRef == null || camRef == null) return;
@@ -301,7 +305,10 @@ namespace TkfmPlayer
                 // 无头 / RT 抓帧仍走原来的 pixelHeight 口径，像素断言不受影响。
                 if (stageRef.ScreenFit && camRef.targetTexture == null)
                     h = Mathf.Max(1f, stageRef.ViewportPixels.height);
-                canvasRef.scaleFactor = h / (float)stageRef.ViewH;
+                float sf = h / (float)stageRef.ViewH;
+                if (Mathf.Approximately(sf, lastScaleFactor)) return;
+                lastScaleFactor = sf;
+                canvasRef.scaleFactor = sf;
             };
             canvas.scaleFactor = Mathf.Max(1f, uiCamera.pixelHeight) / (float)ViewH;
 
@@ -676,6 +683,130 @@ namespace TkfmPlayer
             if (page == null || string.IsNullOrEmpty(page.bundleFile)) return;
             var ab = LoadBundle(page.bundleFile);
             if (ab != null) ab.LoadAllAssets<GameObject>();
+        }
+
+        /* 【2026-11-26 首帧预热 · 实测驱动】
+         * 背景：CgPage 创建后立刻 SetActive(false)，PlayerLoop 一次都不画它 ——
+         * 贴图上传、shader 变体编译、spine mesh 首次提交这三件事全部堆到 op16
+         * 首次上屏那一帧。Redmi 24069RA21C 实测该帧：60Hz 下 634ms、
+         * 120Hz 下 750~1565ms（单帧），是用户感知最强的一段卡顿。
+         *
+         * 做法：在同一帧内「激活 → 手动生成 mesh → 离屏相机渲一次 → 关回」。
+         * 渲染发生在帧末，主相机拍到的已经是关掉之后的状态，屏幕上不会闪。
+         * loading 的 Blocker 是 alpha=0（只吞点击，见 CgLoadingUi.BuildUi），
+         * 靠遮罩挡不住，所以必须离屏渲。
+         *
+         * 观感零损失：像素输出与原来完全一致，只是把成本从"起播首帧"提前到"loading 内"。
+         * 代价是这一帧本身变长（等于原本要付的成本），它落在 loading 里而不是播放中。 */
+        /* rtSize：预热 RT 的边长。**【实测教训 2026-11-27】一开始用 64×64 + 固定正交 size 2400，
+         * 结果预热只花 20ms —— 内容缩到 1 像素以下，片元被裁掉，贴图根本没上传，等于白做
+         * （op16 首帧仍是 815ms）。现在按内容实际包围盒取景 + 1024² RT，保证每个 Renderer
+         * 都真正走完顶点/片元/采样，贴图规模是 2048² × 5~13 张，这点 RT 开销是必要成本。 */
+        public bool PrewarmPageRender(CgPage page, int rtSize = 1024)
+        {
+            if (page == null || page.Root == null) return false;
+            bool prevActive = page.Root.activeSelf;
+            /* 激活会触发 SkeletonAnimation.OnEnable → Initialize(false)。虽然它不推进动画时间，
+             * 但为防任何路径把 Event 时间轴上的音效放出来（真值 OnEvent → PlayCgEventSound），
+             * 预热期间把回调摘掉，结束原样挂回。 */
+            var prevSpineEvent = page.SpineCgEvent;
+            page.SpineCgEvent = null;
+            GameObject camGo = null;
+            RenderTexture rt = null;
+            try
+            {
+                if (!prevActive) page.Root.SetActive(true);
+                /* spine 的 mesh 在 LateUpdate 里生成，预热不等 PlayerLoop，手动推一次。
+                 * SkeletonAnimation.LateUpdate 只重建 mesh，不推进动画时间，因此不会
+                 * 触发 Event 时间轴上的音效（真值 OnEvent → PlayCgEventSound）。 */
+                if (page.SAnim != null && page.SAnim.valid) page.SAnim.LateUpdate();
+
+                // 取所有启用 Renderer 的并集包围盒：页背景的 scale 各页不同（可达 1050），
+                // 固定取景必然有页面框不住。
+                var renderers = page.Root.GetComponentsInChildren<Renderer>(true);
+                var bounds = new Bounds();
+                bool hasBounds = false;
+                foreach (var r in renderers)
+                {
+                    if (r == null || !r.enabled) continue;
+                    if (!hasBounds) { bounds = r.bounds; hasBounds = true; }
+                    else bounds.Encapsulate(r.bounds);
+                }
+                if (!hasBounds) { LogFn($"[prewarm] {page.Meta?.key} 无启用 Renderer，跳过"); return false; }
+
+                rt = RenderTexture.GetTemporary(rtSize, rtSize, 16);
+                camGo = new GameObject("CgPrewarmCam");
+                camGo.hideFlags = HideFlags.HideAndDontSave;
+                var cam = camGo.AddComponent<Camera>();
+                cam.enabled = false;                        // 不进主相机的自动渲染序列
+                cam.cullingMask = 1 << LayerCg;
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.backgroundColor = new Color(0, 0, 0, 0);
+                cam.orthographic = true;
+                // 正方形取景：取宽高较大者，内容至少占 RT 的一半边长。
+                float half = Mathf.Max(Mathf.Max(1f, bounds.extents.x), Mathf.Max(1f, bounds.extents.y));
+                cam.orthographicSize = half * 1.05f;
+                float zSpan = Mathf.Max(500f, bounds.size.z);
+                cam.nearClipPlane = 0.01f;
+                cam.farClipPlane = zSpan * 2f + 200f;
+                cam.transform.position = new Vector3(bounds.center.x, bounds.center.y, -(zSpan + 100f));
+                cam.targetTexture = rt;
+                cam.Render();
+
+                /* 【2026-11-27 反编译对照后的第二轮修正】cam.Render() 只覆盖"当前姿势可见附件"
+                 * 用到的 submesh —— 而 op23 首个动作会换一整套附件，落在别的 submesh / 别的材质上。
+                 * 实测：ShowPage 只花 23ms、整页只有 3 张 atlas 贴图，所以 op23 的 873ms
+                 * 既不是贴图上传也不是顶点重建，最符合"移动端驱动首次管线编译（PSO）"的特征 ——
+                 * 某个材质变体第一次真正被 draw 时才编译。
+                 * 这里把本页**每个材质**都用它自己的 shader Blit 一次，强制所有变体编译 + 贴图上传。
+                 * Blit 只走一次全屏 quad，成本远低于真实渲染，且不改任何画面。 */
+                RenderTexture smallRt = null;
+                var prevRt = RenderTexture.active;
+                try
+                {
+                    smallRt = RenderTexture.GetTemporary(64, 64, 0);
+                    foreach (var r in renderers)
+                    {
+                        if (r == null || !r.enabled) continue;
+                        var ms = r.sharedMaterials;
+                        for (int i = 0; i < ms.Length; i++)
+                        {
+                            var mat = ms[i];
+                            if (mat == null || mat.shader == null) continue;
+                            Graphics.Blit(Texture2D.whiteTexture, smallRt, mat);
+                        }
+                    }
+                }
+                finally
+                {
+                    RenderTexture.active = prevRt;
+                    if (smallRt != null) RenderTexture.ReleaseTemporary(smallRt);
+                }
+
+                int vis = 0, total = 0;
+                foreach (var r in renderers)
+                {
+                    if (r == null) continue;
+                    total++;
+                    if (r.isVisible) vis++;
+                }
+                LogFn($"[prewarm] {page.Meta?.key} 离屏渲 1 帧：可见 Renderer {vis}/{total} "
+                    + $"bounds={bounds.size.x:F0}x{bounds.size.y:F0} camSize={cam.orthographicSize:F0}");
+                return vis > 0;
+            }
+            catch (Exception e)
+            {
+                // 预热失败不影响功能：保持原样，成本退回 op16 首帧（原来的行为）。
+                LogFn($"[prewarm] 失败（忽略，交给 op16 兜底）：{e.GetType().Name}: {e.Message}");
+                return false;
+            }
+            finally
+            {
+                if (camGo != null) UnityEngine.Object.Destroy(camGo);
+                if (rt != null) RenderTexture.ReleaseTemporary(rt);
+                if (!prevActive && page.Root != null) page.Root.SetActive(false);
+                page.SpineCgEvent = prevSpineEvent;
+            }
         }
 
         public GameObject InstantiatePagePrefab(PageMeta page)
