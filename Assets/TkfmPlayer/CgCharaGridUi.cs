@@ -67,12 +67,30 @@ namespace TkfmPlayer
 
         class CharEntry
         {
-            public int id;
+            public int id;                       // = cb 号（spines[] 口径）；chars[] 口径 = charID
             public string name, jp, shortName, tag, portrait;
             public int rarity, element, kind;
             public string rarityLabel, elementLabel, kindLabel;
             public List<CgEntry> cgs = new List<CgEntry>();
+            // ---- 分类页字段（2026-11-26，gallery.json spines[]）
+            public string category = CategorySolo;   // solo / enemy / twins / unclassified
+            public int sortVal;
+            public List<string> prefabs = new List<string>();
+            public List<int> twinsMembers = new List<int>();   // twins：合并骨成员 ID
+            public int innerCb;                                // bundle 号≠prefab 号时的装载号
+            public bool hasSpineRow;                           // false = 由 chars[] 合成的旧数据兜底
         }
+
+        // 分类常量（与 build_gallery.py SPINE_CATEGORIES / CgGalleryBuilder.SpineCategoryOrder 同序）
+        public const string CategoryAll = "all";
+        public const string CategorySolo = "solo";
+        public const string CategoryEnemy = "enemy";
+        public const string CategoryTwins = "twins";
+        public const string CategoryUnclassified = "unclassified";
+        static readonly string[] CategoryOrder =
+            { CategoryAll, CategorySolo, CategoryEnemy, CategoryTwins, CategoryUnclassified };
+        static readonly string[] CategoryLabel =
+            { "全部", "单人", "敌人/换装", "双人", "未归类" };
 
         // 弹窗里的一枚筛选按钮（职业/属性 = 菱形图标，稀有度 = 字样按钮）——CgGallery.DlgToggle 同款
         class DlgToggle
@@ -93,6 +111,25 @@ namespace TkfmPlayer
         // 换算 ×720/1242（=0.5797）→ 槽位 116×417、列距 47.6、行距 58、左 pad 39。
         const float ViewW = 720f, ViewH = 1600f;
         const float HeaderH = 104f;                  // 顶部按钮带高（同 viewer 顶栏）
+        // ---- 顶部分类标签栏（2026-11-26，uis.bundle UI_Material/GrpFilter 序列化真值）
+        // 真值（1242×2688 空间）：BtnAll_0 / BtnGet_1 / BtnNoGet_2 各 360×128，
+        // anchor=(0.5,1)、pivot=中心、pos y=-280、x=-406/0/+406；子节点 Back/Now 为
+        // 底缘 6px 指示条（UIbak_001，选中 Now alpha=1、未选 Back alpha=0.235），
+        // Text 200×100 @ y=-64（48 号 + GradientOutline 描边）。
+        // 换算 720×1600（×0.5797 / ×0.5952）：宽 209 × 高 74、x=∓235/0、距顶 166.6、
+        // 指示条高 3.6、文字 y≈-38。本页 5 个标签（全部/单人/敌人换装/双人/未归类），
+        // 真值只有 3 个 → 等距压缩：可用宽 = 720 − 2×24 = 672，5 槽步进 672/5=134.4。
+        const float TabBarTop = 166.6f;              // 标签中心距顶（280×0.5952）
+        const float TabH = 74f;                      // 128×0.5797…
+        const float TabW = 132f;                     // 5 槽等距（真值 360×0.5797=209，压缩以容纳 5 个）
+        const float TabBarSide = 24f;                // 两侧留白
+        // 右侧无需再让位：筛选按钮在顶栏带内（y=-20..-84），标签栏在 y=166.6，
+        // 纵向完全不重叠（2026-11-26 截图核对）。原先让 92px 导致 5 槽被压到 114/槽。
+        const float TabBarRightPad = 24f;
+        const float TabUnderH = 3.6f;                // Back/Now 指示条 6×0.5952
+        const float TabTextY = -38f;                 // Text 中心 y（-64×0.5952）
+        /// <summary>标签栏占的竖向带宽（顶栏下沿 → 网格上沿）：TabBarTop + TabH/2 + 余量。</summary>
+        const float TabBarBandH = TabBarTop + TabH * 0.5f + 12f;
         const int Columns = 4;                       // 一排 4 卡
         const float CellW = 116f;                    // 槽位 200 × 0.5797（4×116+3×47.6+39+39=720 恰好铺满）
         const float CellH = 417f;                    // 槽位 720 × 0.5797
@@ -134,6 +171,8 @@ namespace TkfmPlayer
         readonly List<CharEntry> chars = new List<CharEntry>();
         int activeElement, activeRarity, activeKind;
         string query = "";
+        // 分类标签（2026-11-26）："" = 全部。与筛选弹窗的分类节双向同步。
+        string activeCategory = CategoryAll;
         bool dirty;
         float rebuildAt;
         bool suppressSearchEvent;
@@ -181,6 +220,11 @@ namespace TkfmPlayer
         /// <summary>卡片点击回调（CgCharaViewerUi 注入：SelectChar(id) 进鉴赏页）。</summary>
         public Action<int> OnCardClicked;
 
+        /// <summary>分类条目点击回调（2026-11-26）：viewer 用它区分装载路径 ——
+        /// 单人走原 ShowChar(charID=cb) 流程；敌人/换装/未归类也是 cb 号直载；
+        /// 双人需要按 twinsMembers 建合并骨（CgActors 支持 model_ 子节点渲染）。</summary>
+        public Action<int, string> OnSpineCardClicked;
+
         public bool Visible => rootGo != null && rootGo.activeSelf;
         public bool IsFilterPopupOpen => popupRoot != null && popupRoot.activeSelf;
         public int TotalChars => chars.Count;
@@ -198,6 +242,24 @@ namespace TkfmPlayer
         public int ActiveRarity => activeRarity;
         public int ActiveKind => activeKind;
         public string Query => query;
+        // ---- 分类页只读钩子（2026-11-26 冒烟断言）
+        public string ActiveCategory => activeCategory;
+        public string[] CategoryTabs => CategoryOrder;
+        public int CategoryCount(string cat) => categoryCounts.TryGetValue(cat ?? CategoryAll, out var n) ? n : 0;
+        /// <summary>条目的分类（-1 = 无此 id）；冒烟核对四类归属用。</summary>
+        public string CategoryOf(int id) => chars.Find(c => c.id == id)?.category ?? "";
+        /// <summary>条目的显示名（含双人合成名）。</summary>
+        public string NameOfSpine(int id) => chars.Find(c => c.id == id)?.name ?? "";
+
+        /// <summary>条目的双人成员（空 = 非双人）。</summary>
+        public int[] TwinsMembersOf(int id) => chars.Find(c => c.id == id)?.twinsMembers.ToArray() ?? new int[0];
+        /// <summary>条目是否为"无属性/无职业"（筛选兜底断言用）。</summary>
+        public bool IsAxislessOf(int id, string axis)
+        {
+            var c = chars.Find(x => x.id == id);
+            if (c == null) return false;
+            return axis == "element" ? c.element == 0 : c.kind == 0;
+        }
         public InputField PopupSearch => popupSearch;
         public int PopupKindCount => dlgKind.Count;
         public int PopupPropCount => dlgProp.Count;
@@ -233,6 +295,75 @@ namespace TkfmPlayer
             // 共享贴图仓库：按数据根取同一实例（与 CG 图鉴共用已解码的 gallery/chars/<id>.png）
             thumbStore = CgThumbStore.For(galleryRoot);
             var jo = JObject.Parse(File.ReadAllText(Path.Combine(galleryRoot, "gallery.json")));
+
+            // 分类真值 = spines[]（310 个 cb bundle，2026-11-26）。本页现在收**全部四类**
+            //（单人 214 + 敌人/NPC/换装 88 + 双人 5 + 未归类 3），旧版只收 chars[] 的 214 人。
+            var spines = jo["spines"] as JArray;
+            if (spines != null && spines.Count > 0)
+            {
+                // chars[] 的 cgs 按 id 索引（分类页里单人条目也带 CG，供搜索用）
+                var cgsById = new Dictionary<int, List<CgEntry>>();
+                foreach (var c in jo["chars"] as JArray ?? new JArray())
+                {
+                    int cid = (int?)c["id"] ?? 0;
+                    if (cid <= 0) continue;
+                    var list = new List<CgEntry>();
+                    foreach (var g in c["cgs"] as JArray ?? new JArray())
+                    {
+                        var cg = new CgEntry
+                        {
+                            title = (string)g["title"] ?? "",
+                            script = (string)g["script"] ?? "",
+                        };
+                        foreach (var x in g["cast"] as JArray ?? new JArray())
+                            cg.cast.Add((string)x ?? "");
+                        list.Add(cg);
+                    }
+                    cgsById[cid] = list;
+                }
+
+                foreach (var s in spines)
+                {
+                    var it = new CharEntry
+                    {
+                        id = (int?)s["cb"] ?? (int?)s["id"] ?? 0,
+                        name = (string)s["name"] ?? "",
+                        rarity = (int?)s["rarity"] ?? 0,
+                        rarityLabel = (string)s["rarityLabel"] ?? "N",
+                        element = (int?)s["element"] ?? 0,
+                        elementLabel = (string)s["elementLabel"] ?? "无",
+                        kind = (int?)s["kind"] ?? 0,
+                        kindLabel = (string)s["kindLabel"] ?? "无",
+                        sortVal = (int?)s["sortVal"] ?? 0,
+                        portrait = (string)s["thumbnail"] ?? "",
+                        category = (string)s["category"] ?? CategoryEnemy,
+                        innerCb = (int?)s["innerCb"] ?? 0,
+                        hasSpineRow = true,
+                    };
+                    foreach (var p in s["prefabs"] as JArray ?? new JArray())
+                        it.prefabs.Add((string)p ?? "");
+                    foreach (var m in s["twinsMembers"] as JArray ?? new JArray())
+                        it.twinsMembers.Add((int)m);
+                    // 短名/标签：单人条目沿用 chars[] 的 tag/short（搜索体验一致）；
+                    // 其余按全名切（与 CgGalleryBuilder.ShortName 同口径）
+                    if (cgsById.TryGetValue(it.id, out var cgList)) it.cgs = cgList;
+                    if (string.IsNullOrEmpty(it.tag) && it.name.Contains("\u3000"))
+                        it.tag = it.name.Substring(0, it.name.IndexOf('\u3000'));
+                    it.shortName = it.name.Contains("\u3000")
+                        ? it.name.Substring(it.name.LastIndexOf('\u3000') + 1)
+                        : it.name;
+                    if (it.id > 0) chars.Add(it);
+                }
+                Debug.Log($"[TKFM] [chargrid] 分类条目 {chars.Count}（solo/enemy/twins/unclassified 全覆盖）· root={galleryRoot}");
+                BuildCategoryCounts();
+                LoadDlgBorders();
+                return;
+            }
+
+            // ---- 兜底：旧数据根没有 spines[]（未跑 build_gallery.py / 设备端未升级）
+            // 只收 chars[] 的 R+ 214 人，分类恒为 solo，并显式提示分类不完整。
+            Debug.LogWarning("[TKFM] [chargrid] gallery.json 缺 spines[]（先跑 work/tools/build_gallery.py）：" +
+                             "分类页只有单人类，敌人/换装/双人/未归类为空");
             foreach (var c in jo["chars"] as JArray ?? new JArray())
             {
                 var it = new CharEntry
@@ -249,6 +380,7 @@ namespace TkfmPlayer
                     elementLabel = (string)c["elementLabel"] ?? "",
                     kind = (int?)c["kind"] ?? 0,
                     kindLabel = (string)c["kindLabel"] ?? "",
+                    category = CategorySolo,
                 };
                 foreach (var g in c["cgs"] as JArray ?? new JArray())
                 {
@@ -263,8 +395,19 @@ namespace TkfmPlayer
                 }
                 if (it.id > 0) chars.Add(it);
             }
-            Debug.Log($"[TKFM] [chargrid] 角色网格 {chars.Count} 人 · root={galleryRoot}");
+            Debug.Log($"[TKFM] [chargrid] 角色网格 {chars.Count} 人（无分类数据）· root={galleryRoot}");
+            BuildCategoryCounts();
             LoadDlgBorders();
+        }
+
+        /// <summary>分类 → 条数（标签栏显示用；含"全部"）。</summary>
+        readonly Dictionary<string, int> categoryCounts = new Dictionary<string, int>();
+        void BuildCategoryCounts()
+        {
+            categoryCounts.Clear();
+            categoryCounts[CategoryAll] = chars.Count;
+            foreach (var c in chars)
+                categoryCounts[c.category] = (categoryCounts.TryGetValue(c.category, out var n) ? n : 0) + 1;
         }
 
         // 弹窗 9-slice 边距（gallery/ui/ui.json 的 borders，Unity 语义 (l,b,r,t)）——
@@ -385,12 +528,16 @@ namespace TkfmPlayer
             Stretch((RectTransform)filterBtnLabel.transform);
             filterBtnLabel.text = "筛选与搜索";
 
+            // ---- 分类标签栏（真值 UI_Material/GrpFilter，见 TabBarTop 注释）
+            // 放在顶部按钮带下方、网格之上；网格 viewport 的 offsetMax 相应下压。
+            BuildCategoryTabs(root.transform);
+
             // ---- 滚动网格：单层 GridLayoutGroup(4 列) + ContentSizeFitter
             var sv = new GameObject("GridScroll", typeof(RectTransform), typeof(ScrollRect));
             sv.transform.SetParent(root.transform, false);
             var srt = (RectTransform)sv.transform;
             Stretch(srt);
-            srt.offsetMax = new Vector2(0, -HeaderH);
+            srt.offsetMax = new Vector2(0, -(HeaderH + TabBarBandH));   // 让出标签栏
             scroll = sv.GetComponent<ScrollRect>();
             var vp = new GameObject("Viewport", typeof(RectTransform), typeof(RectMask2D));
             vp.transform.SetParent(sv.transform, false);
@@ -422,10 +569,10 @@ namespace TkfmPlayer
             emptyGo = NewText("Empty", root.transform, font, 28, EmptyColor, TextAnchor.MiddleCenter).gameObject;
             var ert = (RectTransform)emptyGo.transform;
             ert.anchorMin = new Vector2(0.5f, 0.5f); ert.anchorMax = new Vector2(0.5f, 0.5f);
-            ert.sizeDelta = new Vector2(400, 60);
+            ert.sizeDelta = new Vector2(560, 120);
             ert.anchoredPosition = new Vector2(0, -HeaderH / 2f);
             emptyGo.SetActive(false);
-            emptyGo.GetComponent<Text>().text = "没有匹配的角色";
+            emptyGo.GetComponent<Text>().text = "";   // 文案由 UpdateEmptyHint 按状态写
 
             BuildPopup();
         }
@@ -433,13 +580,152 @@ namespace TkfmPlayer
         /// <summary>网格页返回按钮（CgCharaViewerUi 注入：网格页 = OnCloseRequested 落点）。</summary>
         public Action OnBackClicked;
 
+        // ================================================================ 分类标签栏
+        // 真值 = uis.bundle UI_Material/GrpFilter（2026-11-26 序列化取证）：
+        //   按钮底板 UISprite=UIbak_001，m_Color alpha=0（不可见，只作点击热区）；
+        //   子节点 Back / Now 是底缘 6px 指示条（同一 UISprite），未选 Back alpha=0.235、
+        //   选中 Now alpha=1；Text 200×100、48 号、GradientOutline(m_EffectColor=
+        //   (0.729,0.498,1.0,0.235)) 描边。
+        // 本页 5 个标签（全部/单人/敌人换装/双人/未归类）—— 真值 prefab 只有 3 个槽位，
+        // 故按真值的**视觉语法**（透明热区 + 底缘指示条 + 描边文字）等距重排，不做像素照抄。
+        readonly Dictionary<string, GameObject> tabNow = new Dictionary<string, GameObject>();
+        readonly Dictionary<string, Text> tabTexts = new Dictionary<string, Text>();
+
+        void BuildCategoryTabs(Transform parent)
+        {
+            var bar = new GameObject("CategoryTabs", typeof(RectTransform));
+            bar.transform.SetParent(parent, false);
+            var brt = (RectTransform)bar.transform;
+            // 几何只用 sizeDelta 一处定义（不再叠加 offsetMax —— 两者会互相抵消，
+            // 之前让 5 槽整体左偏 13px）：左右各留 TabBarSide，右侧再让出筛选按钮宽度。
+            float barW = ViewW - TabBarSide * 2 - TabBarRightPad;
+            brt.anchorMin = new Vector2(0, 1); brt.anchorMax = new Vector2(1, 1);
+            brt.pivot = new Vector2(0.5f, 1);
+            brt.sizeDelta = new Vector2(-(TabBarSide * 2 + TabBarRightPad), TabH);
+            brt.anchoredPosition = new Vector2(-TabBarRightPad * 0.5f, -TabBarTop + TabH * 0.5f);
+
+            float usable = barW;
+            float step = usable / CategoryOrder.Length;
+            for (int i = 0; i < CategoryOrder.Length; i++)
+            {
+                string cat = CategoryOrder[i];
+                float cx = -usable / 2f + step * (i + 0.5f);
+
+                // 热区：透明 UISprite（真值 m_Color alpha=0），点击不显示任何底板
+                var btnGo = Panel("Tab_" + cat, bar.transform, PlateColor);
+                var rt = (RectTransform)btnGo.transform;
+                rt.anchorMin = new Vector2(0.5f, 0.5f); rt.anchorMax = new Vector2(0.5f, 0.5f);
+                rt.pivot = new Vector2(0.5f, 0.5f);
+                rt.sizeDelta = new Vector2(Mathf.Min(TabW, step - 6f), TabH);
+                rt.anchoredPosition = new Vector2(cx, 0);
+                var btn = btnGo.AddComponent<Button>();
+                btn.targetGraphic = btnGo.GetComponent<Image>();
+                string picked = cat;
+                btn.onClick.AddListener(() => SelectCategory(picked));
+
+                // 底缘指示条 Back（常驻，暗）/ Now（选中，亮）
+                var back = Panel("Back", rt, TabUnderOffColor);
+                var backRt = (RectTransform)back.transform;
+                backRt.anchorMin = new Vector2(0, 0); backRt.anchorMax = new Vector2(1, 0);
+                backRt.pivot = new Vector2(0.5f, 0);
+                backRt.sizeDelta = new Vector2(0, TabUnderH);
+                backRt.anchoredPosition = Vector2.zero;
+                back.GetComponent<Image>().raycastTarget = false;
+
+                var now = Panel("Now", rt, TabUnderOnColor);
+                var nowRt = (RectTransform)now.transform;
+                nowRt.anchorMin = new Vector2(0, 0); nowRt.anchorMax = new Vector2(1, 0);
+                nowRt.pivot = new Vector2(0.5f, 0);
+                nowRt.sizeDelta = new Vector2(0, TabUnderH);
+                nowRt.anchoredPosition = Vector2.zero;
+                now.GetComponent<Image>().raycastTarget = false;
+                tabNow[cat] = now;
+
+                // 文字：48 号 → 画布 28（48×0.5797≈27.8）；描边用 Outline 近似 GradientOutline
+                var txt = NewText("Text", rt, LoadHeavyFont(), 28, TabTextOffColor, TextAnchor.MiddleCenter);
+                var trt = (RectTransform)txt.transform;
+                trt.anchorMin = new Vector2(0.5f, 0.5f); trt.anchorMax = new Vector2(0.5f, 0.5f);
+                trt.pivot = new Vector2(0.5f, 0.5f);
+                trt.sizeDelta = new Vector2(step - 10f, 60);
+                trt.anchoredPosition = new Vector2(0, TabTextY);
+                var outline = txt.gameObject.AddComponent<Outline>();
+                outline.effectColor = TabOutlineColor;
+                outline.effectDistance = new Vector2(1f, -1f);
+                outline.useGraphicAlpha = true;
+                tabTexts[cat] = txt;
+            }
+            SyncCategoryTabs();
+        }
+
+        // 标签栏配色（真值：指示条 UIbak_001 白 × 0.235/1；文字描边 (0.729,0.498,1,0.235)）
+        static readonly Color PlateColor = new Color(1f, 1f, 1f, 0f);          // 透明热区（真值 alpha=0）
+        static readonly Color TabUnderOffColor = new Color(1f, 1f, 1f, 0.235f);
+        static readonly Color TabUnderOnColor = new Color(1f, 1f, 1f, 1f);
+        static readonly Color TabTextOnColor = new Color(1f, 1f, 1f, 1f);
+        static readonly Color TabTextOffColor = new Color(0.80f, 0.78f, 0.86f, 1f);
+        static readonly Color TabOutlineColor = new Color(0.729f, 0.498f, 1f, 0.235f);
+
+        /// <summary>切分类（标签栏点击 / 筛选弹窗分类节共用同一入口）。</summary>
+        public void SelectCategory(string cat)
+        {
+            if (string.IsNullOrEmpty(cat)) cat = CategoryAll;
+            if (cat == activeCategory) return;
+            activeCategory = cat;
+            SyncCategoryTabs();
+            UpdateDlgStates();
+            UpdateFilterBtnLabel();
+            Refresh();
+        }
+
+        void SyncCategoryTabs()
+        {
+            foreach (var cat in CategoryOrder)
+            {
+                bool sel = cat == activeCategory;
+                if (tabNow.TryGetValue(cat, out var now) && now != null) now.SetActive(sel);
+                if (tabTexts.TryGetValue(cat, out var t) && t != null)
+                {
+                    int n = categoryCounts.TryGetValue(cat, out var c) ? c : 0;
+                    // 条数写进标签（真值 Text 只有名字；本页需要它区分"空分类"）
+                    t.text = n > 0 ? $"{CategoryLabel[Array.IndexOf(CategoryOrder, cat)]} {n}"
+                                   : CategoryLabel[Array.IndexOf(CategoryOrder, cat)];
+                    t.color = sel ? TabTextOnColor : TabTextOffColor;
+                }
+            }
+        }
+
         // ================================================================ 卡片
 
         // 当前过滤结果重建卡片壳（贴图分批，见 P1）。CgGallery.BuildStrip 同构。
         void Refresh()
         {
+            // 结构性空轴先收口（分类 + 搜索词之外的三个轴；搜索词不清，那是用户明确输入）
+            PruneEmptyAxes();
             var vis = FilteredChars();
             BuildCards(vis);
+            UpdateEmptyHint(vis.Count);
+        }
+
+        /// <summary>空态提示：区分「筛选组合互斥」与「该分类本来就没有条目」，
+        /// 后者给出"清除筛选"可点的入口（2026-11-26 分类页要求）。</summary>
+        void UpdateEmptyHint(int visCount)
+        {
+            if (emptyGo == null) return;
+            bool empty = visCount == 0;
+            emptyGo.SetActive(empty);
+            if (!empty) return;
+            int catTotal = categoryCounts.TryGetValue(activeCategory, out var ct) ? ct : 0;
+            var t = emptyGo.GetComponent<Text>();
+            if (t == null) return;
+            t.text = catTotal == 0
+                ? $"{CategoryLabelOf(activeCategory)}分类没有条目"
+                : "没有匹配的条目\n（点「筛选与搜索」→「恢复默认」清除条件）";
+        }
+
+        static string CategoryLabelOf(string cat)
+        {
+            int i = Array.IndexOf(CategoryOrder, cat);
+            return i >= 0 ? CategoryLabel[i] : cat;
         }
 
         void BuildCards(List<CharEntry> vis)
@@ -467,7 +753,8 @@ namespace TkfmPlayer
                 BuildCard(c, sync);
             if (contentRt.childCount > 0)
                 LayoutRebuilder.ForceRebuildLayoutImmediate(contentRt);
-            emptyGo.SetActive(vis.Count == 0);
+            // 空态文案由 Refresh 的 UpdateEmptyHint 统一写（此处不再改 SetActive，
+            // 否则 Refresh → BuildCards 的顺序会二次覆盖）
             SetSelectedId(selectedId);
             // 同步直通（edit-mode 冒烟/截图）已解完全部；运行时只排「首可见卡 − 一行起 25 张」
             if (!sync && vis.Count > 0)
@@ -487,7 +774,14 @@ namespace TkfmPlayer
             var btn = card.AddComponent<Button>();
             btn.targetGraphic = fimg;
             int id = c.id;
-            btn.onClick.AddListener(() => OnCardClicked?.Invoke(id));
+            {
+                var entry = c;                        // 分类与 id 一起捕获（双人装载分流用）
+                btn.onClick.AddListener(() =>
+                {
+                    OnCardClicked?.Invoke(entry.id);
+                    OnSpineCardClicked?.Invoke(entry.id, entry.category);
+                });
+            }
             cardFrames[id] = fimg;
 
             // 底板 Battlebak_001 238×700（→138×406），居中（横向溢出槽位，同游戏）
@@ -750,6 +1044,7 @@ namespace TkfmPlayer
             var list = new List<CharEntry>();
             foreach (var c in chars)
             {
+                if (activeCategory != CategoryAll && c.category != activeCategory) continue;
                 if (activeElement != 0 && c.element != activeElement) continue;
                 if (activeRarity != 0 && c.rarity != activeRarity) continue;
                 if (activeKind != 0 && c.kind != activeKind) continue;
@@ -765,6 +1060,50 @@ namespace TkfmPlayer
                     if (CgMatch(cg, q)) { list.Add(c); break; }
             }
             return list;
+        }
+
+        // ---- 结构性空轴（2026-11-26，分类页新增的"无法命中"处理）
+        // 敌人/NPC/换装与未归类条目大量 prop=0 / kind=0 / rare=0：
+        //   · 若把属性=火 + 职业=攻击 + 分类=未归类 一起选上，结果必然为空 —— 这不是 bug，
+        //     而是该分类里没有任何条目带这两个属性；
+        //   · 旧弹窗把 N 档灰禁、且没有"无属性/无职业"图标，这批条目**永远筛不到**。
+        // 处理口径（三层）：
+        //   ① 稀有度 N 在分类页可选（不再 disabled）；属性/职业的 0 值项可显式选中「无」；
+        //   ② 每次筛选变化后做一次"轴可行性"检查：某轴在当前其他轴约束下**只剩 0 个候选**
+        //      时，自动清掉该轴并在控制台说明（避免用户看到"莫名空网格"）；
+        //   ③ 仍为空（多轴互斥造成）→ 空态提示写明当前分类/筛选组合，并给出"清除筛选"入口。
+        /// <summary>某轴在当前分类 + 其他轴约束下还剩多少候选（用于判定"结构性空轴"）。</summary>
+        int CountWith(string axis, int ignoreValue)
+        {
+            int n = 0;
+            foreach (var c in chars)
+            {
+                if (activeCategory != CategoryAll && c.category != activeCategory) continue;
+                if (axis != "element" && activeElement != 0 && c.element != activeElement) continue;
+                if (axis != "rarity" && activeRarity != 0 && c.rarity != activeRarity) continue;
+                if (axis != "kind" && activeKind != 0 && c.kind != activeKind) continue;
+                n++;
+            }
+            _ = ignoreValue;
+            return n;
+        }
+
+        /// <summary>清掉会把结果压成 0 的轴（只清最早让结果为 0 的那一个，逐个复核）。</summary>
+        void PruneEmptyAxes()
+        {
+            for (int guard = 0; guard < 3; guard++)
+            {
+                if (CountWith("none", 0) > 0) return;
+                // 依次尝试放开某一个轴
+                if (activeKind != 0 && CountWith("kind", 0) > 0) { activeKind = 0; continue; }
+                if (activeElement != 0 && CountWith("element", 0) > 0) { activeElement = 0; continue; }
+                if (activeRarity != 0 && CountWith("rarity", 0) > 0) { activeRarity = 0; continue; }
+                // 单轴都救不回来（分类本身为空）
+                if (activeKind != 0) { activeKind = 0; continue; }
+                if (activeElement != 0) { activeElement = 0; continue; }
+                if (activeRarity != 0) { activeRarity = 0; continue; }
+                return;
+            }
         }
 
         static bool CgMatch(CgEntry cg, string q)
@@ -786,11 +1125,36 @@ namespace TkfmPlayer
 
         public void ApplyFilter(int element, int rarity, int kind, string q)
         {
+            ApplyFilter(element, rarity, kind, q, null);
+        }
+
+        /// <summary>含分类的完整筛选入口（冒烟/外部直调）。category 传 null = 不改分类；
+        /// 传 CategoryAll = 回到全部（复位用）。</summary>
+        public void ApplyFilter(int element, int rarity, int kind, string q, string category)
+        {
             activeElement = element; activeRarity = rarity; activeKind = kind;
+            if (!string.IsNullOrEmpty(category)) { activeCategory = category; SyncCategoryTabs(); }
             query = q ?? "";
             dirty = false;
             suppressSearchEvent = true;
             if (popupSearch != null) popupSearch.text = query;
+            suppressSearchEvent = false;
+            UpdateDlgStates();
+            UpdateFilterBtnLabel();
+            Refresh();
+        }
+
+        /// <summary>复位到全量视图（分类=全部 + 三轴清空 + 搜索清空）。与弹窗「恢复默认」同义，
+        /// 供 viewer 回网格页/冒烟用。</summary>
+        public void ResetAllFilters()
+        {
+            activeElement = activeRarity = activeKind = 0;
+            activeCategory = CategoryAll;
+            query = "";
+            dirty = false;
+            SyncCategoryTabs();
+            suppressSearchEvent = true;
+            if (popupSearch != null) popupSearch.text = "";
             suppressSearchEvent = false;
             UpdateDlgStates();
             UpdateFilterBtnLabel();
@@ -828,7 +1192,7 @@ namespace TkfmPlayer
             var popupPanel = popupPanelRt;
             popupPanel.anchorMin = new Vector2(0.5f, 0.5f); popupPanel.anchorMax = new Vector2(0.5f, 0.5f);
             popupPanel.pivot = new Vector2(0.5f, 0.5f);
-            popupPanel.sizeDelta = new Vector2(660, 880);
+            popupPanel.sizeDelta = new Vector2(660, 1000);   // 2026-11-26：新增「分类」节 → 加高 120
             popupPanel.anchoredPosition = new Vector2(0, 10);
             var pimg = panel.GetComponent<Image>();
             var psp = LoadedSprite("dlg_soft");
@@ -879,31 +1243,37 @@ namespace TkfmPlayer
                 else { dirty = true; rebuildAt = Time.unscaledTime + 0.18f; }
             });
 
+            // ---- 分类节（2026-11-26）：全部/单人/敌人换装/双人/未归类，与标签栏双向同步
+            // 位置在搜索框之下、职业节之上；每个按钮直接显示该分类条数（0 = 必然空网格，
+            // 用户一眼能看出来，不用点进去才发现）。
+            BuildCategorySection(-164);
+
             // ---- 三节：职业 / 属性 / 稀有度（游戏弹窗节序 = Class → Type → Rare）
-            BuildIconSection("Kind", "职业", -196, dlgKind, 96f,
+            BuildIconSection("Kind", "职业", -316, dlgKind, 96f,
                 i => $"gallery/ui/kind_{i + 1}.png", i => i + 1, v =>
                 {
                     activeKind = activeKind == v ? 0 : v;
                     AfterPopupToggle();
                 });
-            BuildIconSection("Prop", "属性", -382, dlgProp, 88f,
+            BuildIconSection("Prop", "属性", -502, dlgProp, 88f,
                 i => $"gallery/ui/prop_{i + 1}.png", i => i + 1, v =>
                 {
                     activeElement = activeElement == v ? 0 : v;
                     AfterPopupToggle();
                 });
 
-            // 稀有度：字样按钮（SSR/SR/R 可点，N 灰显）
-            var rareBar = SectionBar("Rare", "稀有度", -568);
+            // 稀有度：字样按钮（SSR/SR/R/N 全可选 —— 2026-11-26 分类页放开 N：
+            // 敌人/NPC/未归类段大量 rare=0 条目，灰禁 N 会让这批条目永远筛不到）
+            var rareBar = SectionBar("Rare", "稀有度", -688);
             var rareRow = new GameObject("RareRow", typeof(RectTransform));
             rareRow.transform.SetParent(popupPanel, false);
             var rrrt = (RectTransform)rareRow.transform;
             rrrt.anchorMin = new Vector2(0, 1); rrrt.anchorMax = new Vector2(1, 1);
             rrrt.pivot = new Vector2(0.5f, 1);
             rrrt.sizeDelta = new Vector2(-48, 72);
-            rrrt.anchoredPosition = new Vector2(0, -640);
+            rrrt.anchoredPosition = new Vector2(0, -760);
             var rareDefs = new[] {
-                ("rare_ssr", 3, false), ("rare_sr", 2, false), ("rare_r", 1, false), ("rare_n", 0, true)
+                ("rare_ssr", 3, false), ("rare_sr", 2, false), ("rare_r", 1, false), ("rare_n", 0, false)
             };
             for (int i = 0; i < rareDefs.Length; i++)
             {
@@ -1015,6 +1385,48 @@ namespace TkfmPlayer
             return brt;
         }
 
+        // 分类节（2026-11-26）：横条 + 5 个字数按钮（全部/单人/敌人换装/双人/未归类），
+        // 每个按钮带该分类条数；与顶部标签栏共用 activeCategory → 双向同步。
+        readonly Dictionary<string, (RectTransform rt, Image bg, Text label)> dlgCategory =
+            new Dictionary<string, (RectTransform, Image, Text)>();
+
+        void BuildCategorySection(float yTop)
+        {
+            SectionBar("Category", "分类", yTop);
+            var row = new GameObject("Row_Category", typeof(RectTransform));
+            row.transform.SetParent(popupPanelRt, false);
+            var rrt = (RectTransform)row.transform;
+            rrt.anchorMin = new Vector2(0, 1); rrt.anchorMax = new Vector2(1, 1);
+            rrt.pivot = new Vector2(0.5f, 1);
+            rrt.sizeDelta = new Vector2(-48, 72);
+            rrt.anchoredPosition = new Vector2(0, yTop - 70);
+
+            for (int i = 0; i < CategoryOrder.Length; i++)
+            {
+                string cat = CategoryOrder[i];
+                int n = categoryCounts.TryGetValue(cat, out var c) ? c : 0;
+                float cx = -306f + 612f * ((i + 0.5f) / CategoryOrder.Length);
+                var btn = Panel("Cat_" + cat, rrt, Color.white);
+                var brt = (RectTransform)btn.transform;
+                brt.anchorMin = new Vector2(0.5f, 0.5f); brt.anchorMax = new Vector2(0.5f, 0.5f);
+                brt.pivot = new Vector2(0.5f, 0.5f);
+                brt.sizeDelta = new Vector2(116, 64);
+                brt.anchoredPosition = new Vector2(cx, 0);
+                var bimg = btn.GetComponent<Image>();
+                var bsp = LoadedSprite("dlg_rarebg");
+                if (bsp != null) { bimg.sprite = bsp; bimg.type = Image.Type.Sliced; }
+                bimg.color = new Color(1, 1, 1, 0.5f);
+                var lab = NewText("Label", brt, LoadHeavyFont(), 24, DlgTextColor, TextAnchor.MiddleCenter);
+                Stretch((RectTransform)lab.transform);
+                lab.text = n > 0 ? $"{CategoryLabel[i]}\n{n}" : CategoryLabel[i];
+                var b = btn.AddComponent<Button>();
+                b.targetGraphic = bimg;
+                string picked = cat;
+                b.onClick.AddListener(() => SelectCategory(picked));
+                dlgCategory[cat] = (brt, bimg, lab);
+            }
+        }
+
         // 图标节（职业/属性）：横条 + 5 枚菱形图标按钮等距排布
         void BuildIconSection(string name, string label, float yTop, List<DlgToggle> sink,
             float iconSize, Func<int, string> texPath, Func<int, int> valueOf, Action<int> onPick)
@@ -1057,6 +1469,8 @@ namespace TkfmPlayer
         void ResetFilters()
         {
             activeElement = activeRarity = activeKind = 0;
+            activeCategory = CategoryAll;        // 分类一并回「全部」——否则"恢复默认"仍被分类卡住
+            SyncCategoryTabs();
             suppressSearchEvent = true;
             if (popupSearch != null) popupSearch.text = "";
             suppressSearchEvent = false;
@@ -1083,21 +1497,30 @@ namespace TkfmPlayer
             UpdateFilterBtnLabel();
         }
 
-        // 选中态：图标 全色+放大 vs 灰暗缩小；稀有度按钮再加底板深浅（N 恒灰、不可点）
+        // 选中态：图标 全色+放大 vs 灰暗缩小；稀有度/分类按钮再加底板深浅
+        //（2026-11-26：N 档不再 disabled —— 分类页里 rare=0 的条目占多数）
         void UpdateDlgStates()
         {
             UpdateGroup(dlgKind, activeKind);
             UpdateGroup(dlgProp, activeElement);
             foreach (var t in dlgRare)
             {
-                bool sel = !t.disabled && t.value == activeRarity;
+                bool sel = t.value == activeRarity;
                 if (t.icon != null)
-                    t.icon.color = t.disabled ? new Color(0.62f, 0.60f, 0.66f, 0.55f)
-                        : sel ? Color.white : new Color(0.72f, 0.70f, 0.76f, 0.85f);
+                    t.icon.color = sel ? Color.white : new Color(0.72f, 0.70f, 0.76f, 0.85f);
                 if (t.bg != null)
-                    t.bg.color = sel ? new Color(1f, 0.92f, 0.62f, 0.95f) : new Color(1, 1, 1, t.disabled ? 0.25f : 0.5f);
+                    t.bg.color = sel ? new Color(1f, 0.92f, 0.62f, 0.95f) : new Color(1, 1, 1, 0.5f);
                 if (t.rt != null)
                     t.rt.localScale = sel ? new Vector3(1.08f, 1.08f, 1f) : Vector3.one;
+            }
+            // 分类按钮：选中 = 金色底 + 深字，未选 = 白底半透明
+            foreach (var kv in dlgCategory)
+            {
+                bool sel = kv.Key == activeCategory;
+                if (kv.Value.bg != null)
+                    kv.Value.bg.color = sel ? new Color(1f, 0.92f, 0.62f, 0.95f) : new Color(1, 1, 1, 0.5f);
+                if (kv.Value.rt != null)
+                    kv.Value.rt.localScale = sel ? new Vector3(1.06f, 1.06f, 1f) : Vector3.one;
             }
         }
 
@@ -1121,6 +1544,7 @@ namespace TkfmPlayer
             if (activeElement != 0) n++;
             if (activeRarity != 0) n++;
             if (activeKind != 0) n++;
+            if (activeCategory != CategoryAll) n++;
             if (!string.IsNullOrEmpty(query)) n++;
             filterBtnLabel.text = n > 0 ? $"筛选与搜索（{n}）" : "筛选与搜索";
         }
