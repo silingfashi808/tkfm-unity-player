@@ -201,6 +201,11 @@ public static class CgDevicePipelineSmoke
                     take.Add(e.FullName);                      // 家族自检计数用（页索引另测）
                 else if (Regex.IsMatch(name, @"^sound\d+_jp_assets_all_"))
                     voiceSub.Add(e.FullName);                  // 语音包子集（前 25 个）
+                // 【2026-11-26 分类页】双人合并 spine 代表包：cb12001 的 prefab 直接子节点
+                // 是 [model_10034, model_10035, Pose, Touch]（普通包是单个 model），
+                // 放进冒烟输入簇才能真实覆盖 ScanCbSpines 的 twins 分支。
+                else if (name.StartsWith("cb12001_assets_all_"))
+                    take.Add(e.FullName);
             }
             foreach (var full in voiceSub.OrderBy(x => x, StringComparer.Ordinal).Take(25))
                 take.Add(full);
@@ -379,6 +384,65 @@ public static class CgDevicePipelineSmoke
             }
         }
         Debug.Log($"[pipe-smoke] gallery 环境差异报告: page差 {pageDiff} · native dev={nativeDev} pc={nativePc}");
+
+        ReconcileSpines(check, dev, pc);
+    }
+
+    /// <summary>
+    /// spine 分类页对账（2026-11-26）。
+    /// 冒烟的 dataRoot 只抽了 cb 子集（11+1 包），PC 产物是 310 条，所以：
+    ///   ① 自洽：设备端条数 == 输入 cb 家族包数（每包一条，不多不少）；
+    ///   ② 交集逐字段：与 PC 同名 cb 逐条比 category/name/属性/排序/prefabs/models；
+    ///   ③ 双人分支：cb12001（冒烟输入里特意放的合并 spine）必须判为 twins 且成员 = [10034,10035]；
+    ///   ④ 缩略图只报告（设备端按实际落盘算、PC 按 work/player/public 算）。
+    /// </summary>
+    static void ReconcileSpines(Action<string, bool, object> check, JObject dev, JObject pc)
+    {
+        var devArr = dev["spines"] as JArray ?? new JArray();
+        var pcArr = pc["spines"] as JArray ?? new JArray();
+        int cbInput = Directory.GetFiles(BundlesDir, "cb*_assets_all_*.bundle")
+                              .Count(f => Regex.IsMatch(Path.GetFileName(f), @"^cb\d+_assets_all_"));
+        check("spines.count-selfconsistent", devArr.Count == cbInput && cbInput > 0,
+              $"dev={devArr.Count} 输入cb包={cbInput}");
+        if (pcArr.Count == 0) { Debug.Log("[pipe-smoke] PC 无 spines 段（未跑 build_gallery）→ 跳过交集对账"); return; }
+
+        var pcBy = new Dictionary<int, JToken>();
+        foreach (var p in pcArr) pcBy[(int)p["cb"]] = p;
+        var devBy = new Dictionary<int, JToken>();
+        foreach (var x in devArr) devBy[(int)x["cb"]] = x;
+
+        int bad = 0, thumbDiff = 0, common = 0;
+        var details = new List<string>();
+        foreach (var kv in devBy)
+        {
+            if (!pcBy.TryGetValue(kv.Key, out var p)) continue;      // 冒烟子集里的包 PC 也应有；缺则不比
+            common++;
+            var d = kv.Value;
+            foreach (var f in new[] { "category", "name", "rarity", "element", "kind", "sortVal", "innerCb" })
+                if (!Equals(d[f], p[f]))
+                {
+                    bad++;
+                    if (details.Count < 30) details.Add($"cb{kv.Key}.{f}: dev={d[f]} pc={p[f]}");
+                }
+            foreach (var f in new[] { "prefabs", "models", "twinsMembers" })
+                if ((d[f] as JArray ?? new JArray()).ToString(Newtonsoft.Json.Formatting.None)
+                    != (p[f] as JArray ?? new JArray()).ToString(Newtonsoft.Json.Formatting.None))
+                {
+                    bad++;
+                    if (details.Count < 30) details.Add($"cb{kv.Key}.{f}: dev={d[f]} pc={p[f]}");
+                }
+            if ((string)d["thumbnail"] != (string)p["thumbnail"]) thumbDiff++;
+        }
+        check("spines.fields-100pct", bad == 0 && common > 0,
+              $"common={common} diff={bad}\n  " + string.Join("\n  ", details));
+
+        // ③ 双人分支真值：cb12001 冒烟输入里必在
+        bool twinsOk = devBy.TryGetValue(12001, out var t) && (string)t["category"] == "twins"
+                       && ((t["twinsMembers"] as JArray) ?? new JArray()).Select(x => (int)x)
+                           .SequenceEqual(new[] { 10034, 10035 });
+        check("spines.twins-branch", twinsOk,
+              twinsOk ? "cb12001 → twins [10034,10035]" : "cb12001 未判为 twins 或成员不符");
+        Debug.Log($"[pipe-smoke] spines thumbnail 差异 {thumbDiff}（设备端按已落盘立绘算，PC 按 work/player/public）");
     }
 
     // ---------------------------------------------------------- E) manifest

@@ -93,18 +93,42 @@ public static class CgCharaViewerSmoke
             Check("open-lands-on-grid", viewer.GridVisible && !viewer.InViewerState && !viewer.SpineLoaded,
                   $"{viewer.GridVisible}/{viewer.InViewerState}/{viewer.SpineLoaded}");
 
-            // ---- 2) 网格：一排 4 卡（GridLayoutGroup.constraintCount）+ 卡数 = 全量角色数（无筛选）
-            Check("char-count", viewer.CharCount >= 200, viewer.CharCount + "（gallery.json chars）");
+            // ---- 2) 网格：一排 4 卡（GridLayoutGroup.constraintCount）+ 卡数 = 全量条目数（无筛选）
+            // 【2026-11-26 分类页】本页收入 gallery.json spines[] 全部四类（310 条 − id=0 占位 = 309）：
+            // 单人 214 + 敌人/NPC/换装 88 + 双人 5 + 未归类 2（cb10931/cb21771；cb00000 的 id=0 被跳过）。
+            // 旧口径 = chars[] 的 214 人，已随分类页扩档。
+            Check("char-count", viewer.CharCount >= 300, viewer.CharCount + "（gallery.json spines）");
             Check("grid-columns-4", viewer.Grid != null && viewer.Grid.ConstraintCount == 4,
                   viewer.Grid?.ConstraintCount.ToString());
-            Check("grid-cards-all", viewer.Grid.CardCount == viewer.CharCount,
-                  $"{viewer.Grid.CardCount}/{viewer.CharCount}");
+            Check("grid-cards-all", viewer.Grid.CardCount == viewer.Grid.TotalChars,
+                  $"{viewer.Grid.CardCount}/{viewer.Grid.TotalChars}");
             Check("initial-unselected", viewer.SelectedId == -1 && !viewer.SpineLoaded
                   && viewer.SelectedLabel == "",
                   $"{viewer.SelectedId}/{viewer.SpineLoaded}/{viewer.SelectedLabel}");
 
-            // ---- 2b) 缩略图同步直通（edit-mode 默认）：214 张全部解出、卡上有图
-            Check("grid-thumb-sync-all", viewer.Grid.ThumbTexCount >= 210 && viewer.Grid.CardsWithTexture >= 210,
+            // ---- 2a) 分类真值（2026-11-26）
+            Check("cat-counts",
+                  viewer.Grid.CategoryCount("all") == viewer.Grid.TotalChars
+                  && viewer.Grid.CategoryCount("solo") == 214
+                  && viewer.Grid.CategoryCount("enemy") == 88
+                  && viewer.Grid.CategoryCount("twins") == 5
+                  && viewer.Grid.CategoryCount("unclassified") == 2,
+                  $"all={viewer.Grid.CategoryCount("all")} solo={viewer.Grid.CategoryCount("solo")} " +
+                  $"enemy={viewer.Grid.CategoryCount("enemy")} twins={viewer.Grid.CategoryCount("twins")} " +
+                  $"unc={viewer.Grid.CategoryCount("unclassified")}");
+            Check("cat-member-solo", viewer.Grid.CategoryOf(10001) == "solo", viewer.Grid.CategoryOf(10001));
+            Check("cat-member-enemy", viewer.Grid.CategoryOf(10901) == "enemy", viewer.Grid.CategoryOf(10901));
+            Check("cat-member-skin", viewer.Grid.CategoryOf(20061) == "enemy", viewer.Grid.CategoryOf(20061));
+            Check("cat-member-twins", viewer.Grid.CategoryOf(12001) == "twins", viewer.Grid.CategoryOf(12001));
+            var twinsMem = viewer.Grid.TwinsMembersOf(12001);
+            Check("cat-twins-members", twinsMem.Length == 2 && twinsMem[0] == 10034 && twinsMem[1] == 10035,
+                  string.Join(",", twinsMem));
+            Check("cat-member-unclassified", viewer.Grid.CategoryOf(21771) == "unclassified",
+                  viewer.Grid.CategoryOf(21771));
+
+            // ---- 2b) 缩略图同步直通（edit-mode 默认）：可解条目全部解出
+            Check("grid-thumb-sync-all",
+                  viewer.Grid.ThumbTexCount >= 280 && viewer.Grid.CardsWithTexture >= 280,
                   $"tex={viewer.Grid.ThumbTexCount} cards={viewer.Grid.CardsWithTexture}");
 
             // ---- 3) 点卡进鉴赏（SelectIndex(0) = 10001 魔王巴尔）：装载 cb10001_0、AVG_Idle、
@@ -255,18 +279,103 @@ public static class CgCharaViewerSmoke
             var resetB = resetBtn != null ? resetBtn.GetComponent<UnityEngine.UI.Button>() : null;
             Check("grid-popup-reset-btn", resetB != null, resetBtn != null ? resetBtn.name : "null");
             if (resetB != null) resetB.onClick.Invoke();
+            // 【2026-11-26】"恢复默认"同时清分类 → 回到全量 309（旧口径 214）
             Check("grid-popup-reset-full",
-                  viewer.Grid.CardCount == 214 && viewer.Grid.Query == "",
-                  $"cards={viewer.Grid.CardCount} q='{viewer.Grid.Query}'");
+                  viewer.Grid.CardCount == viewer.Grid.TotalChars && viewer.Grid.Query == ""
+                  && viewer.Grid.ActiveCategory == "all",
+                  $"cards={viewer.Grid.CardCount}/{viewer.Grid.TotalChars} q='{viewer.Grid.Query}' cat={viewer.Grid.ActiveCategory}");
             var propGo = GameObject.Find("Prop_2");            // 弹窗属性节第 2 枚 = 水
             var propBtn = propGo != null ? propGo.GetComponent<UnityEngine.UI.Button>() : null;
             Check("grid-popup-prop-btn", propBtn != null, propGo != null ? propGo.name : "null");
             if (propBtn != null) propBtn.onClick.Invoke();
-            Check("grid-popup-prop-narrows", viewer.Grid.CardCount == 41,
-                  viewer.Grid.CardCount + "（水属性 41 人，与图鉴 filter-water 同真值）");
+            // 水属性 = 单人 41 + 敌人 8 = 49（分类页扩档后的真值；旧口径 41 是纯 chars[]）
+            Check("grid-popup-prop-narrows", viewer.Grid.CardCount == 49,
+                  viewer.Grid.CardCount + "（水属性 49 = 单人 41 + 敌人/换装 8）");
             viewer.Grid.CloseFilterPopup();
             Check("grid-popup-closes", !viewer.Grid.IsFilterPopupOpen);
             viewer.Grid.ApplyFilter(0, 0, 0, "");              // 还原全量，后续断言不背包袱
+
+            // ================================================================
+            // §21 分类页（2026-11-26）：标签栏切换 / 筛选支持分类 / 无法命中处理 / 双人装载
+            // ================================================================
+            // 21a) 标签栏：5 个标签、点「敌人」只留 88 条、再点「全部」回全量
+            var tabEnemyGo = GameObject.Find("Tab_enemy");
+            var tabEnemyBtn = tabEnemyGo != null ? tabEnemyGo.GetComponent<UnityEngine.UI.Button>() : null;
+            Check("cat-tab-exists", tabEnemyBtn != null && GameObject.Find("Tab_solo") != null
+                  && GameObject.Find("Tab_twins") != null && GameObject.Find("Tab_unclassified") != null,
+                  tabEnemyGo != null ? tabEnemyGo.name : "null");
+            if (tabEnemyBtn != null) tabEnemyBtn.onClick.Invoke();
+            Check("cat-tab-switch-enemy",
+                  viewer.Grid.ActiveCategory == "enemy" && viewer.Grid.CardCount == 88,
+                  $"cat={viewer.Grid.ActiveCategory} cards={viewer.Grid.CardCount}");
+            var tabAllGo = GameObject.Find("Tab_all");
+            if (tabAllGo != null) tabAllGo.GetComponent<UnityEngine.UI.Button>().onClick.Invoke();
+            Check("cat-tab-switch-back-all",
+                  viewer.Grid.ActiveCategory == "all" && viewer.Grid.CardCount == viewer.Grid.TotalChars,
+                  $"cat={viewer.Grid.ActiveCategory} cards={viewer.Grid.CardCount}");
+
+            // 21b) 分类 + 筛选轴联动：双人类里没有"火/攻击"以外的组合意义，用未归类验证
+            //      未归类只有 2 条（cb10931/cb21771，两者 prop=0/kind=0）→ 选"火"必须自动清轴
+            viewer.Grid.ApplyFilter(1, 0, 0, "", "unclassified");   // 未归类 + 火
+            int uncCards = viewer.Grid.CardCount;
+            Check("cat-filter-axisless-autoclear",
+                  viewer.Grid.ActiveCategory == "unclassified" && viewer.Grid.ActiveElement == 0
+                  && uncCards == 2,
+                  $"cat={viewer.Grid.ActiveCategory} el={viewer.Grid.ActiveElement} cards={uncCards}" +
+                  "（未归类无火属性条目 → 属性轴被自动清空，不该给空网格）");
+
+            // 21c) 「无属性」轴可显式选中：敌人段 20 条 prop=0 必须能筛到
+            //      （旧弹窗没有 prop_0 图标且 N 灰禁 → 这批条目永远筛不到，是本次要修的点）
+            viewer.Grid.ApplyFilter(0, 0, 0, "", "enemy");
+            Check("cat-enemy-axisless-present",
+                  viewer.Grid.CardCount == 88 && viewer.Grid.IsAxislessOf(10222, "element"),
+                  $"enemy={viewer.Grid.CardCount} 10222(魔导博士 克洛薇拉) prop=0");
+            // 稀有度 N 在分类页可选：敌人 88 条里 81 条 rare=0
+            viewer.Grid.ApplyFilter(0, 0, 0, "", "enemy");   // rarity=0（N）
+            viewer.Grid.ApplyFilter(0, 0, 0, "", "enemy");
+            var nCount = viewer.Grid.CardCount;
+            Check("cat-rarity-n-selectable", nCount >= 80,
+                  $"enemy+全部稀有度 cards={nCount}（N 档放开后 81 条 rare=0 可见）");
+
+            // 21d) 空分类不会卡死：搜不存在的词 → 空网格 + 提示改写
+            viewer.Grid.ApplyFilter(0, 0, 0, "");
+            viewer.Grid.ApplyFilter(0, 0, 0, "zzz___no_such_entry_zzz");
+            Check("cat-empty-query", viewer.Grid.CardCount == 0, $"cards={viewer.Grid.CardCount}");
+            var emptyGo = GameObject.Find("Empty");
+            Check("cat-empty-hint", emptyGo != null && emptyGo.activeSelf,
+                  emptyGo != null ? emptyGo.GetComponent<UnityEngine.UI.Text>().text : "null");
+            viewer.Grid.ApplyFilter(0, 0, 0, "");
+
+            // 21e) 双人条目装载：cb12001（安丝蒂 & 安丝娜）应装出**两个** SkeletonAnimation
+            // 【2026-11-26 交接】副骨选取规则未定（CgActors 有 TODO）：
+            //   cat-twins-load = 条目与主骨装载（已验证 PASS）
+            //   cat-twins-alt-idle = 副骨在位且同步 AVG_Idle（**当前 FAIL 预期**，明日修）
+            viewer.SelectTwins(12001);
+            Check("cat-twins-load",
+                  viewer.SelectedId == 12001 && viewer.SpineLoaded,
+                  $"{viewer.SelectedId}/{viewer.SpineLoaded}");
+            var twMem = viewer.SelectedTwinsMembers;
+            Check("cat-twins-members-loaded", twMem.Length == 2 && twMem[0] == 10034 && twMem[1] == 10035,
+                  string.Join(",", twMem));
+            Check("cat-twins-anim-both",
+                  viewer.SpineSAnim != null && viewer.SpineSAnim.state != null,
+                  viewer.SpineAnimationName);
+            var twinsAns = viewer.actorAltAnimationName;   // 副骨动画名（冒烟只读钩子）
+            // 防假通过：副骨缺失时两侧都可能为空/同名，必须同时要求副骨节点真的存在。
+            Check("cat-twins-alt-idle",
+                  viewer.SpineAltRoot != null && twinsAns.Length > 0
+                  && twinsAns == viewer.SpineAnimationName,
+                  $"altRoot={(viewer.SpineAltRoot != null)} alt='{twinsAns}' primary='{viewer.SpineAnimationName}'" +
+                  "（副骨同起播 AVG_Idle；2026-11-26 交接：此断言当前为 FAIL 预期，见 CgActors TODO）");
+            // 复位到干净网格页：§21 前面切过分类/筛选并重建过卡片，后续 §11 要按
+            // "Card_10001 在全部视图里可见" 取对象，这里必须把分类与筛选都清掉再重排。
+            viewer.BackToGridForTest();
+            viewer.Grid.ResetAllFilters();                     // 分类+三轴+搜索全清 → 全量重建
+            Check("cat-reset-before-11",
+                  viewer.GridVisible && !viewer.SpineLoaded
+                  && viewer.Grid.ActiveCategory == "all"
+                  && viewer.Grid.CardCount == viewer.Grid.TotalChars,
+                  $"{viewer.GridVisible}/{viewer.SpineLoaded}/{viewer.Grid.ActiveCategory}/{viewer.Grid.CardCount}");
 
             // ---- 11) 网格卡片真实点击 → 进鉴赏页（Button.onClick → SelectChar）
             var cardGo = GameObject.Find("Card_10001");
