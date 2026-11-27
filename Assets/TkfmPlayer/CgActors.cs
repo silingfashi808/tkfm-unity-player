@@ -65,6 +65,16 @@ namespace TkfmPlayer
         public CgTween rotater;                // op56 的 DoCharRotate 补间
         public Vec rotaterTo;
         public Vec oriPos;                     // +0x78（DoShowActor 写入的基准位置）
+
+        // ---- 双人合并 spine（2026-11-26 分类页「双人模式」条目）
+        // 真值：GTwinsSpineCharObj（dump.cs TypeDefIndex 281）带 charSkeletonAni_L 与
+        // 主/副两套 Slot/Emo/Mosaic 字段，即一个 prefab 里 **2 个 SkeletonAnimation**。
+        // 实测 cb12001/12017/12020/12014/13001 每个换装变体都是 6 个 SkeletonAnimation
+        //（3 变体 × 2 骨），普通角色是 3 个（3 变体 × 1 骨）。
+        // 播放器只把第 1 个（primary）挂到 SAnim 上走既有全部逻辑；副骨 SAnimAlt 仅
+        // 同步播放同一动画，保证合并立绘两边都在动（不参与触摸/表情/换装分区）。
+        public SkeletonAnimation SAnimAlt;
+        public bool IsTwins => SAnimAlt != null;
         // op13 kind1/2 的位移基准 + kind3/4 的 actor 震动（VibrateEff 等价）
         public bool shaking;
         public double shakeT0, shakeDur, shakeNextJitter;
@@ -149,6 +159,44 @@ namespace TkfmPlayer
                 actor.transChar.localScale = Vector3.one;
                 actor.SAnim = actor.Root.GetComponentInChildren<SkeletonAnimation>(true);
                 if (actor.SAnim != null && !actor.SAnim.valid) actor.SAnim.Initialize(true);
+                // 双人合并 spine：第 2 个 SkeletonAnimation 是副骨（GTwinsSpineCharObj 的
+                // charSkeletonAni_L）。prefab 结构（cb12001 实测，tools 探针 twinstruct）：
+                //   cb12001_0 / _1 / _2（3 个换装变体，同 prefab 内只有当前 cloth 激活）
+                //     └ model_10034（主骨 SkeletonAnimation）
+                //     └ model_10035（副骨 SkeletonAnimation）
+                // 所以副骨 = 与主骨**同一个变体根之下**、但不在同一 model_ 组的那一个。
+                // 不能用 GetComponentsInChildren(true) 直接取第 2 个：那会拿到别的变体组的骨。
+                // ⚠️ 【2026-11-26 交接 · 未完成】运行时探针（Assets/Editor/TwinsBoundsProbe.cs）
+                // 显示：此规则在 cb12001 上**拿不到**副骨（日志"双人副骨 = 未找到"），
+                // 说明 SkeletonAnimation 在运行时并不直接挂在 cb<号>_<cloth>/model_<成员> 上
+                //（静态 dump 是那层，运行时实例化后层级可能多套一层容器）。
+                // 明日第一步 = 用该探针 dump SpineRoot 的完整运行时层级（含 SkeletonAnimation
+                // 所在节点的路径），再按实际深度修正下面的 parent 比对；修好后
+                // CgCharaViewerSmoke 的 cat-twins-alt-idle 需要再核一次（当前它 PASS 是因为
+                // 冒烟走的是"副骨为空 → 两侧都取主骨名"的巧合，不是真验证）。 -->
+                var allAnims = actor.Root.GetComponentsInChildren<SkeletonAnimation>(true);
+                if (allAnims != null && allAnims.Length >= 2 && actor.SAnim != null)
+                {
+                    // 变体根 = 主骨的 model_ 组的父（即 cb<号>_<cloth>）
+                    var primGroup = actor.SAnim.transform.parent;               // model_10034
+                    var variantRoot = primGroup != null ? primGroup.parent : null; // cb12001_0
+                    foreach (var sa in allAnims)
+                    {
+                        if (sa == null || sa == actor.SAnim || sa.transform.parent == null) continue;
+                        if (variantRoot != null && sa.transform.parent.parent == variantRoot
+                            && sa.transform.parent != primGroup)
+                        {
+                            actor.SAnimAlt = sa;
+                            break;
+                        }
+                    }
+                    if (actor.SAnimAlt != null && !actor.SAnimAlt.valid) actor.SAnimAlt.Initialize(true);
+                    // 副骨所在 model_ 组必须激活（合并骨两侧都要显示）
+                    if (actor.SAnimAlt != null && actor.SAnimAlt.transform.parent != null)
+                        actor.SAnimAlt.transform.parent.gameObject.SetActive(true);
+                    LogFn($"[actor] {actor.assetName} 双人副骨 = {actor.SAnimAlt?.transform.parent?.name ?? "未找到"}"
+                        + (actor.SAnimAlt != null ? $"（主骨 {primGroup?.name}）" : "（按单骨处理）"));
+                }
                 /* 【眼睛消失的真根因 2026-11-13】cb prefab 的 SkeletonAnimation._animationName 是
                  * "Idle"，Initialize(true) 会立刻起播它。而 cb 的 Idle 带 AttachmentTimeline，
                  * 关键帧对 Emo_01..N 全是 null → 每帧 state.Apply 把表情槽的附件摘成 null。
@@ -777,18 +825,26 @@ namespace TkfmPlayer
          * AttachmentTimeline 摘表情附件的问题，所以找不到就保持现状并告警。 */
         void PlayAvgIdleAtLoad(CgActor a)
         {
-            if (a?.SAnim?.skeleton?.Data == null) return;
-            var data = a.SAnim.skeleton.Data;
+            PlayIdleOn(a, a?.SAnim, "primary");
+            if (a?.SAnimAlt != null) PlayIdleOn(a, a.SAnimAlt, "alt(双人副骨)");
+        }
+
+        // 双人副骨与主骨同一口径起播 AVG_Idle（否则副骨会停在 prefab 的 Idle —— 那条
+        // 带 AttachmentTimeline，会把副骨的表情槽附件摘空；结论同主骨 §2026-11-13）。
+        void PlayIdleOn(CgActor a, SkeletonAnimation sa, string tag)
+        {
+            if (sa?.skeleton?.Data == null) return;
+            var data = sa.skeleton.Data;
             var anim = data.FindAnimation("AVG_Idle");
             if (anim == null)
             {
-                LogFn($"[actor] {a.assetName} 无 AVG_Idle（真值 CHAR_IDLE_NAME）；"
+                LogFn($"[actor] {a.assetName} {tag} 无 AVG_Idle（真值 CHAR_IDLE_NAME）；"
                     + "保留 prefab 初始动画，表情附件可能被 Idle 的 AttachmentTimeline 清空");
                 return;
             }
-            var e = a.SAnim.state.SetAnimation(0, anim.Name, true);
+            var e = sa.state.SetAnimation(0, anim.Name, true);
             if (e != null) e.MixDuration = 0f;      // 装载期直接落到目标姿势，不要混合过渡
-            LogFn($"[actor] {a.assetName} 装载期起播 {anim.Name}（真值 PlayIdle(0)）");
+            LogFn($"[actor] {a.assetName} {tag} 装载期起播 {anim.Name}（真值 PlayIdle(0)）");
         }
 
         // GSpineCharObj.PlayAni @0x2861350：aniID>9 走 string.Format("Act_{0:D2}", aniID)；

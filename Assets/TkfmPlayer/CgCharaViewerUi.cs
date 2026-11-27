@@ -557,14 +557,30 @@ namespace TkfmPlayer
             }
             galleryRoot = rootDir;
             var jo = JObject.Parse(File.ReadAllText(Path.Combine(rootDir, "gallery.json")));
-            foreach (var c in jo["chars"] as JArray ?? new JArray())
+            // 【2026-11-26 分类页】列表真值 = spines[]（310 个 cb bundle − id=0 占位 = 309），
+            // 与网格 CgCharaGridUi 同一份；旧口径只读 chars[] 的 214 人，双人/敌人/未归类
+            // 条目 SelectIndex 会找不到下标。spines 缺失时回退 chars[]（旧数据根）。
+            var spines = jo["spines"] as JArray;
+            if (spines != null && spines.Count > 0)
             {
-                var it = new CharItem
+                foreach (var s in spines)
                 {
-                    id = (int?)c["id"] ?? 0,
-                    name = (string)c["name"] ?? "",
-                };
-                if (it.id > 0) chars.Add(it);
+                    int cb = (int?)s["cb"] ?? 0;
+                    if (cb <= 0) continue;              // cb00000 占位（id=0）不进列表
+                    chars.Add(new CharItem { id = cb, name = (string)s["name"] ?? "" });
+                }
+            }
+            else
+            {
+                foreach (var c in jo["chars"] as JArray ?? new JArray())
+                {
+                    var it = new CharItem
+                    {
+                        id = (int?)c["id"] ?? 0,
+                        name = (string)c["name"] ?? "",
+                    };
+                    if (it.id > 0) chars.Add(it);
+                }
             }
             Debug.Log($"[TKFM] [chara] 角色表 {chars.Count} 人 · root={rootDir}");
             LoadUiBorders();
@@ -843,10 +859,19 @@ namespace TkfmPlayer
             grid = gridGo.AddComponent<CgCharaGridUi>();
             grid.Initialize(canvasGo.transform, data, font, OnGridCardClicked);
             grid.OnBackClicked = PressBack;
+            grid.OnSpineCardClicked = OnGridSpineCardClicked;
         }
 
         // 网格卡片点击 → 进鉴赏页（SelectChar 内部按 id 找全量列表下标，与筛选无关）
         void OnGridCardClicked(int charId) => SelectChar(charId);
+
+        // 分类条目点击（2026-11-26）：双人条目走合并骨装载，其余与单人同一路径
+        //（敌人/NPC/换装的 cb 号在 CgActors 里就是 charID=cb，ResolveCb 恒等）。
+        void OnGridSpineCardClicked(int cb, string category)
+        {
+            if (category != CgCharaGridUi.CategoryTwins) return;   // 非双人：SelectChar 已处理
+            SelectTwins(cb);
+        }
 
         void BuildSpineArea()
         {
@@ -1135,6 +1160,38 @@ namespace TkfmPlayer
             SelectIndex(i);
         }
 
+        /* ---- 双人模式条目（2026-11-26 分类页）
+         * cb12001/13001/12014/12017/12020 = 合并 spine：一个 prefab 内 model_<左>+model_<右>
+         * 两组骨，真值 GTwinsSpineCharObj 带 charSkeletonAni_L（副骨）。装载走既有
+         * actors.Load(cb) —— cb 号即 charID，CgActors 会把副骨填到 SAnimAlt 并同步起播
+         * AVG_Idle。鉴赏页的衣架/暴露度/触摸仍只作用于主骨（副骨不参与分区：合并 prefab 的
+         * Touch_NN 挂在 Touch 节点下，天然覆盖整体）。 */
+        public void SelectTwins(int cb)
+        {
+            if (IsHeadless) return;
+            if (SelectedId == cb && SpineLoaded && IsTwinsMode) return;   // 重复点 = no-op
+            ShowChar(cb, -1);
+        }
+
+        /// <summary>当前装载的是双人合并骨架（CgActors.SAnimAlt 在位）。</summary>
+        public bool IsTwinsMode => actor != null && actor.SAnimAlt != null;
+        /// <summary>副骨当前动画名（冒烟断言副骨与主骨同起播 AVG_Idle；非双人 = ""）。</summary>
+        public string actorAltAnimationName =>
+            actor?.SAnimAlt?.state?.GetCurrent(0)?.Animation?.Name ?? "";
+        /// <summary>双人条目副骨节点（诊断用；非双人 = null）。</summary>
+        public GameObject SpineAltRoot => actor?.SAnimAlt != null ? actor.SAnimAlt.gameObject : null;
+        /// <summary>冒烟/截图用：鉴赏页 → 网格页（BackToGrid 的公开直通，语义同返回键）。</summary>
+        public void BackToGridForTest() => BackToGrid();
+        /// <summary>双人条目的成员（gallery.json spines[].twinsMembers；非双人为空）。</summary>
+        public int[] SelectedTwinsMembers
+        {
+            get
+            {
+                var g = grid;
+                return g != null && SelectedId > 0 ? g.TwinsMembersOf(SelectedId) : new int[0];
+            }
+        }
+
         void ShowChar(int id, int index)
         {
             /* 【2026-11-15】长加载窗口（最典型的「0.3s 以上加载」）：actors.Load 会同步反序列化
@@ -1309,8 +1366,21 @@ namespace TkfmPlayer
         {
             grid?.SetSelectedId(SelectedId);      // 网格卡选中态（最近返回/选中的卡）
             if (nameLabel != null)
-                nameLabel.text = SelectedIndex >= 0 && SelectedIndex < chars.Count ? chars[SelectedIndex].name : "";
-            if (hintLabel != null) hintLabel.gameObject.SetActive(SelectedIndex < 0);
+                nameLabel.text = SelectedId > 0 && SelectedIndex >= 0 && SelectedIndex < chars.Count
+                    ? chars[SelectedIndex].name
+                    : TwinsLabelOrEmpty(SelectedId);
+            if (hintLabel != null) hintLabel.gameObject.SetActive(SelectedId < 0);
+        }
+
+        // 双人条目的显示名（不在 chars[] 里，取网格分类条目的全名：
+        // "剪裁之红　安丝蒂 & 缝纫之蓝　安丝娜"）。非双人且不在列表内 = 空串。
+        string TwinsLabelOrEmpty(int id)
+        {
+            if (id <= 0) return "";
+            var g = grid;
+            if (g == null) return "";
+            var members = g.TwinsMembersOf(id);
+            return members.Length >= 2 ? g.NameOfSpine(id) : "";
         }
 
         // ================================================================ 换装 / 暴露度 / 缩放
