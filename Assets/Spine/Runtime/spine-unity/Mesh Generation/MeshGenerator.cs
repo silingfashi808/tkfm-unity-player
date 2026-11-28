@@ -465,10 +465,33 @@ namespace Spine.Unity {
 			bool useClipping = settings.useClipping;
 			#endif
 
-			if (useClipping) {
+			/* [PerfHooks 2026-11-28] 两个探针专用开关，用来把 clipping 成本拆成两段。
+			 * 默认都为 false，关态下只多一次静态 bool 读，不影响生产路径。
+			 *
+			 *   SkipClipStart —— 跳过 Triangulate + Decompose（97 顶点多边形会拆成 51 个凸多边形，
+			 *                    这是 O(n²) 的耳切法，离线实测在 cg10012 上占裁剪成本的 21%）。
+			 *                    跳过时 clipper 保持进入本函数前的状态（可能是上一个 submesh 的残留），
+			 *                    所以只在"测量用、不关心画面"的相位里打开。
+			 *
+			 *   SkipClipTris  —— 跳过逐三角形 Sutherland–Hodgman。注意必须让 clippedVertices
+			 *                    为空，否则后续会把上一次的裁剪结果重复写进缓冲。这里直接把该
+			 *                    附件的 vertexCount 置 0（等价于"这个附件不输出"），
+			 *                    从而单独测出 ClipTriangles 的耗时。 */
+			/* 注意：Skip* 不能挂在 Enabled 上 —— Enabled 只控"计时"，跳过是功能开关。
+			 * 2026-11-28 首轮实测踩过：写成 Enabled && SkipClipStart，而 clipstart/cliptris
+			 * 这两个相位本来就不需要计时（没开 Enabled），开关静默失效、结果与 base 完全一样
+			 * （11.28 vs 11.29ms），差点被误读成"clipping 数学不耗时"。 */
+			if (SkeletonRenderer.PerfHooks.SkipClipStart) {
+				// 不做 ClipStart（跳过 Triangulate+Decompose）。同时显式 ClipEnd 清掉可能残留的
+				// 裁剪态，保证 clipper.IsClipping==false → 后续 ClipTriangles 不执行，
+				// 这样测到的是"慢路径骨架 + 无裁剪数学"的成本。
+				clipper.ClipEnd();
+			} else if (useClipping) {
 				if (instruction.preActiveClippingSlotSource >= 0) {
 					var slot = drawOrderItems[instruction.preActiveClippingSlotSource];
+					long _phCS = SkeletonRenderer.PerfHooks.Start();
 					clipper.ClipStart(slot, slot.attachment as ClippingAttachment);
+					SkeletonRenderer.PerfHooks.Stop(_phCS, ref SkeletonRenderer.PerfHooks.MsClipStart);
 				}
 			}
 
@@ -538,12 +561,20 @@ namespace Spine.Unity {
 				}
 
 				if (useClipping && clipper.IsClipping) {
-					clipper.ClipTriangles(workingVerts, attachmentVertexCount << 1, attachmentTriangleIndices, attachmentIndexCount, uvs);
-					workingVerts = clipper.clippedVertices.Items;
-					attachmentVertexCount = clipper.clippedVertices.Count >> 1;
-					attachmentTriangleIndices = clipper.clippedTriangles.Items;
-					attachmentIndexCount = clipper.clippedTriangles.Count;
-					uvs = clipper.clippedUVs.Items;
+					if (SkeletonRenderer.PerfHooks.SkipClipTris) {
+						// 探针：跳过逐三角形裁剪，等价于该附件不输出（避免把上一次结果重复写入缓冲）
+						attachmentVertexCount = 0;
+						attachmentIndexCount = 0;
+					} else {
+						long _phCT = SkeletonRenderer.PerfHooks.Start();
+						clipper.ClipTriangles(workingVerts, attachmentVertexCount << 1, attachmentTriangleIndices, attachmentIndexCount, uvs);
+						SkeletonRenderer.PerfHooks.Stop(_phCT, ref SkeletonRenderer.PerfHooks.MsClipTris);
+						workingVerts = clipper.clippedVertices.Items;
+						attachmentVertexCount = clipper.clippedVertices.Count >> 1;
+						attachmentTriangleIndices = clipper.clippedTriangles.Items;
+						attachmentIndexCount = clipper.clippedTriangles.Count;
+						uvs = clipper.clippedUVs.Items;
+					}
 				}
 
 				// Actually add slot/attachment data into buffers.

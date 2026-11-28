@@ -368,6 +368,14 @@ namespace Spine.Unity {
 			const bool doMeshOverride = false;
 			if (!meshRenderer.enabled) return;
 			#endif
+
+			// [PerfHooks 2026-11-28] 探针开关：默认全关，关态每条只有一次静态 bool 读。
+			if (PerfHooks.Enabled) {
+				if (PerfHooks.SkipAll) return;
+				PerfHooks.Calls++;
+			}
+			long _phT0 = PerfHooks.Start();
+
 			var currentInstructions = this.currentInstructions;
 			var workingSubmeshInstructions = currentInstructions.submeshInstructions;
 			var currentSmartMesh = rendererBuffers.GetNextMesh(); // Double-buffer for performance.
@@ -376,7 +384,10 @@ namespace Spine.Unity {
 
 			if (this.singleSubmesh) {
 				// STEP 1. Determine a SmartMesh.Instruction. Split up instructions into submeshes. =============================================
-				MeshGenerator.GenerateSingleSubmeshInstruction(currentInstructions, skeleton, skeletonDataAsset.atlasAssets[0].PrimaryMaterial);
+				long _phInstr = PerfHooks.Start();
+				if (!PerfHooks.SkipInstrGen)
+					MeshGenerator.GenerateSingleSubmeshInstruction(currentInstructions, skeleton, skeletonDataAsset.atlasAssets[0].PrimaryMaterial);
+				PerfHooks.Stop(_phInstr, ref PerfHooks.MsInstr);
 
 				// STEP 1.9. Post-process workingInstructions. ==================================================================================
 				#if SPINE_OPTIONAL_MATERIALOVERRIDE
@@ -395,15 +406,22 @@ namespace Spine.Unity {
 				};
 				meshGenerator.Begin();
 				updateTriangles = SkeletonRendererInstruction.GeometryNotEqual(currentInstructions, currentSmartMesh.instructionUsed);
-				if (currentInstructions.hasActiveClipping) {
-					meshGenerator.AddSubmesh(workingSubmeshInstructions.Items[0], updateTriangles);
-				} else {
-					meshGenerator.BuildMeshWithArrays(currentInstructions, updateTriangles);
+				long _phBuild = PerfHooks.Start();
+				if (!PerfHooks.SkipVertBuild) {
+					if (currentInstructions.hasActiveClipping) {
+						meshGenerator.AddSubmesh(workingSubmeshInstructions.Items[0], updateTriangles);
+					} else {
+						meshGenerator.BuildMeshWithArrays(currentInstructions, updateTriangles);
+					}
 				}
+				PerfHooks.Stop(_phBuild, ref PerfHooks.MsBuild);
 
 			} else {
 				// STEP 1. Determine a SmartMesh.Instruction. Split up instructions into submeshes. =============================================
-				MeshGenerator.GenerateSkeletonRendererInstruction(currentInstructions, skeleton, customSlotMaterials, separatorSlots, doMeshOverride, this.immutableTriangles);
+				long _phInstr = PerfHooks.Start();
+				if (!PerfHooks.SkipInstrGen)
+					MeshGenerator.GenerateSkeletonRendererInstruction(currentInstructions, skeleton, customSlotMaterials, separatorSlots, doMeshOverride, this.immutableTriangles);
+				PerfHooks.Stop(_phInstr, ref PerfHooks.MsInstr);
 
 				// STEP 1.9. Post-process workingInstructions. ==================================================================================
 #if SPINE_OPTIONAL_MATERIALOVERRIDE
@@ -430,23 +448,32 @@ namespace Spine.Unity {
 					addNormals = this.addNormals
 				};
 				meshGenerator.Begin();
-				if (currentInstructions.hasActiveClipping)
-					meshGenerator.BuildMesh(currentInstructions, updateTriangles);
-				else
-					meshGenerator.BuildMeshWithArrays(currentInstructions, updateTriangles);
+				long _phBuild2 = PerfHooks.Start();
+				if (!PerfHooks.SkipVertBuild) {
+					if (currentInstructions.hasActiveClipping)
+						meshGenerator.BuildMesh(currentInstructions, updateTriangles);
+					else
+						meshGenerator.BuildMeshWithArrays(currentInstructions, updateTriangles);
+				}
+				PerfHooks.Stop(_phBuild2, ref PerfHooks.MsBuild);
 			}
 
 			if (OnPostProcessVertices != null) OnPostProcessVertices.Invoke(this.meshGenerator.Buffers);
 
 			// STEP 3. Move the mesh data into a UnityEngine.Mesh ===========================================================================
 			var currentMesh = currentSmartMesh.mesh;
+			long _phFill = PerfHooks.Start();
 			meshGenerator.FillVertexData(currentMesh);
+			PerfHooks.Stop(_phFill, ref PerfHooks.MsFillVert);
 
+			long _phMats = PerfHooks.Start();
 			rendererBuffers.UpdateSharedMaterials(workingSubmeshInstructions);
 
 			bool materialsChanged = rendererBuffers.MaterialsChangedInLastUpdate();
 			if (updateTriangles) { // Check if the triangles should also be updated.
+				long _phTris = PerfHooks.Start();
 				meshGenerator.FillTriangles(currentMesh);
+				PerfHooks.Stop(_phTris, ref PerfHooks.MsTris);
 				meshRenderer.sharedMaterials = rendererBuffers.GetUpdatedSharedMaterialsArray();
 			} else if (materialsChanged) {
 				meshRenderer.sharedMaterials = rendererBuffers.GetUpdatedSharedMaterialsArray();
@@ -454,13 +481,19 @@ namespace Spine.Unity {
 			if (materialsChanged && (this.maskMaterials.AnyMaterialCreated)) {
 				this.maskMaterials = new SpriteMaskInteractionMaterials();
 			}
+			PerfHooks.Stop(_phMats, ref PerfHooks.MsMats);
 
+			long _phLate = PerfHooks.Start();
 			meshGenerator.FillLateVertexData(currentMesh);
+			PerfHooks.Stop(_phLate, ref PerfHooks.MsLateVert);
 
 			// STEP 4. The UnityEngine.Mesh is ready. Set it as the MeshFilter's mesh. Store the instructions used for that mesh. ===========
+			long _phAssign = PerfHooks.Start();
 			meshFilter.sharedMesh = currentMesh;
 			currentSmartMesh.instructionUsed.Set(currentInstructions);
+			PerfHooks.Stop(_phAssign, ref PerfHooks.MsAssign);
 
+			long _phTail = PerfHooks.Start();
 			#if BUILT_IN_SPRITE_MASK_COMPONENT
 			if (meshRenderer != null) {
 				AssignSpriteMaskMaterials();
@@ -475,6 +508,8 @@ namespace Spine.Unity {
 
 			if (OnMeshAndMaterialsUpdated != null)
 				OnMeshAndMaterialsUpdated(this);
+			PerfHooks.Stop(_phTail, ref PerfHooks.MsTail);
+			PerfHooks.Stop(_phT0, ref PerfHooks.MsTotal);
 		}
 
 		public void FindAndApplySeparatorSlots (string startsWith, bool clearExistingSeparators = true, bool updateStringArray = false) {
@@ -668,5 +703,62 @@ namespace Spine.Unity {
 			}
 		}
 		#endif
+
+		/* ================= PerfHooks（2026-11-28 探针专用，嵌套类） =================
+		 * 只在 SkeletonRenderer.LateUpdate / MeshGenerator.AddSubmesh 的几个点插桩，
+		 * 默认全关：关态下每个开关只多一次静态 bool 读，Start() 直接返回 0。
+		 *
+		 * 与离线复核（work/out/clipping逐三角形裁剪_离线复核_2026-11-28.md）的对应：
+		 *   离线给出 cg10012 的裁剪成本 = ClipStart 21% + ClipTriangles 79%，
+		 *   真机从未验证过这个拆分。SkipClipStart / SkipClipTris 两个开关就是为此加的：
+		 *     SkipClipStart —— 保留慢路径与 ClipTriangles，只跳过每帧 Triangulate+Decompose
+		 *     SkipClipTris  —— 保留 ClipStart，只跳过逐三角形 Sutherland–Hodgman
+		 * 【注意】正式包必须确保全部为 false（Enabled=false 时全部路径短路）。 */
+		public static class PerfHooks
+		{
+			/// <summary>总开关。false 时所有计时/跳过逻辑短路。</summary>
+			public static bool Enabled;
+
+			// ---------------- 跳过开关（分相 A/B 用） ----------------
+			public static bool SkipAll;
+			public static bool SkipInstrGen;
+			public static bool SkipVertBuild;
+			/// <summary>跳过 ClipStart 的 Triangulate + Decompose（保留慢路径与 ClipTriangles）。</summary>
+			public static bool SkipClipStart;
+			/// <summary>跳过逐三角形 ClipTriangles（保留 ClipStart；被裁附件不输出）。</summary>
+			public static bool SkipClipTris;
+			public static bool SkipMats;
+			public static bool SkipSetVertices;
+			public static bool SkipSetUVs;
+			public static bool SkipSetColors;
+			public static bool SkipBounds;
+			public static bool SkipAssign;
+			public static bool SkipTail;
+
+			// ---------------- 分段累计耗时（毫秒） ----------------
+			public static long Calls;
+			public static double MsTotal, MsInstr, MsBuild, MsFillVert, MsMats,
+								 MsTris, MsLateVert, MsAssign, MsTail,
+								 MsClipStart, MsClipTris;
+
+			static readonly System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+
+			public static void Reset()
+			{
+				Calls = 0;
+				MsTotal = MsInstr = MsBuild = MsFillVert = MsMats = 0;
+				MsTris = MsLateVert = MsAssign = MsTail = 0;
+				MsClipStart = MsClipTris = 0;
+			}
+
+			public static long Start() => Enabled ? sw.ElapsedTicks : 0;
+
+			/// <summary>把 ticks 差值换算成毫秒后累加到 ref。</summary>
+			public static void Stop(long t0, ref double acc)
+			{
+				if (!Enabled || t0 == 0) return;
+				acc += (sw.ElapsedTicks - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+			}
+		}
 	}
 }
