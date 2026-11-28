@@ -49,6 +49,9 @@ namespace TkfmPlayer
         float warmup = 1.5f;
         float sample = 6f;
         bool quitWhenDone = true;
+        // op16 换页可能被前面的对白推得很晚（savg11341 的 op16 在第 44 条），
+        // 原来硬编码 60s 会把这类剧本判成 "page never shown"。改为可配。
+        float showTimeout = 60f;
         List<string> phases = new List<string> { "base", "logoff", "cpu", "gpu", "manual", "halffill", "noui" };
 
         // ---------------------------------------------------------------- 运行时状态
@@ -206,7 +209,7 @@ namespace TkfmPlayer
                     if (stage == null || stage.Page == null || stage.Page.SAnim == null || stage.Page.Root == null
                         || !stage.Page.Root.activeInHierarchy)
                     {
-                        if (clock.Elapsed.TotalSeconds > 60) { Fail("page never shown", null); }
+                        if (clock.Elapsed.TotalSeconds > showTimeout) { Fail("page never shown", null); }
                         return;
                     }
                     CaptureRefs();
@@ -791,6 +794,7 @@ namespace TkfmPlayer
                 switch (k)
                 {
                     case "script": scriptId = v; break;
+                    case "showtimeout": float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out showTimeout); break;
                     case "fps": int.TryParse(v, out fps); break;
                     case "warmup": float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out warmup); break;
                     case "sample": float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out sample); break;
