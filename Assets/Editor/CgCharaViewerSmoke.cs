@@ -314,6 +314,55 @@ public static class CgCharaViewerSmoke
                   viewer.Grid.ActiveCategory == "all" && viewer.Grid.CardCount == viewer.Grid.TotalChars,
                   $"cat={viewer.Grid.ActiveCategory} cards={viewer.Grid.CardCount}");
 
+            // 21a-2) 标签几何（2026-11-28 对齐 uis.bundle UI_Material/GrpFilter 真值 + 游戏
+            //        截图实测）：热区=整槽矩形 step−4 × TabH；Text anchor=(0.5,1)/pivot
+            //        (0.5,0.5)/y=-TabH/2 —— 游戏真值 (0.5,1)/y=-64 → 文字中心=热区中心
+            //        （旧版错挂按钮中心+y=-38 把文字顶出热区，即用户报的"响应区域偏下"）；
+            //        Back/Now = 全槽宽 3.6 底缘线；Now 仅选中态激活。state：此刻分类=all。
+            var tabAllRt = tabAllGo != null ? (RectTransform)tabAllGo.transform : null;
+            var tabAllTextRt = tabAllGo != null ? tabAllGo.transform.Find("Text") as RectTransform : null;
+            float tabStep = (720f - 24f * 2f - 24f) / 5f;      // 可用 648 ÷ 5 槽 = 129.6
+            string geoDetail = tabAllRt == null || tabAllTextRt == null
+                ? $"tabAll={tabAllRt != null} text={tabAllTextRt != null}"
+                : $"hit=({tabAllRt.sizeDelta.x:F1},{tabAllRt.sizeDelta.y:F1}) " +
+                  $"textY={tabAllTextRt.anchoredPosition.y:F1} " +
+                  $"anchorY={tabAllTextRt.anchorMin.y} pivotY={tabAllTextRt.pivot.y}（文字中心=热区中心）";
+            Check("cat-tab-geometry",
+                  tabAllRt != null && tabAllTextRt != null
+                  && Mathf.Abs(tabAllRt.sizeDelta.x - (tabStep - 4f)) < 0.5f
+                  && Mathf.Abs(tabAllRt.sizeDelta.y - 74f) < 0.5f
+                  && Mathf.Approximately(tabAllTextRt.anchorMin.y, 1f)
+                  && Mathf.Approximately(tabAllTextRt.pivot.y, 0.5f)
+                  && Mathf.Abs(tabAllTextRt.anchoredPosition.y - (-37f)) < 0.5f,
+                  geoDetail);
+            bool tabLinesOk = true;
+            var tabAllBack = tabAllGo != null ? tabAllGo.transform.Find("Back") : null;
+            var tabAllNow = tabAllGo != null ? tabAllGo.transform.Find("Now") : null;
+            foreach (var n in new[] { "Back", "Now" })
+            {
+                var lrt = tabAllGo != null ? tabAllGo.transform.Find(n) as RectTransform : null;
+                if (lrt == null || !Mathf.Approximately(lrt.anchorMin.x, 0f)
+                    || !Mathf.Approximately(lrt.anchorMax.x, 1f)
+                    || Mathf.Abs(lrt.sizeDelta.x) > 0.01f
+                    || Mathf.Abs(lrt.sizeDelta.y - 3.6f) > 0.1f)
+                    tabLinesOk = false;
+            }
+            Check("cat-tab-underline",
+                  tabLinesOk && tabAllBack != null && tabAllBack.gameObject.activeSelf
+                  && tabAllNow != null && tabAllNow.gameObject.activeSelf,     // all 选中 → Now 亮、Back 常驻
+                   $"Back={tabAllBack?.gameObject.activeSelf} Now={tabAllNow?.gameObject.activeSelf}（全槽宽 3.6 底缘线）");
+            // 选中态切换 = Now 亮线跟着走（文字两态恒白，不再是旧版未选灰紫）
+            // 注意 inactive 的 Now 不能用 GameObject.Find → 走 transform.Find。
+            var nowEnemyGo = tabEnemyGo != null ? tabEnemyGo.transform.Find("Now") : null;
+            if (tabEnemyBtn != null) tabEnemyBtn.onClick.Invoke();
+            Check("cat-tab-now-swap",
+                  viewer.Grid.ActiveCategory == "enemy"
+                  && (tabAllNow == null || !tabAllNow.gameObject.activeSelf)
+                  && nowEnemyGo != null && nowEnemyGo.gameObject.activeSelf,
+                  $"all.now={(tabAllNow != null ? tabAllNow.gameObject.activeSelf.ToString() : "null")} " +
+                  $"enemy.now={(nowEnemyGo != null ? nowEnemyGo.gameObject.activeSelf.ToString() : "null")}");
+            if (tabAllGo != null) tabAllGo.GetComponent<UnityEngine.UI.Button>().onClick.Invoke();   // 还原到 all
+
             // 21b) 分类 + 筛选轴联动：双人类里没有"火/攻击"以外的组合意义，用未归类验证
             //      未归类只有 2 条（cb10931/cb21771，两者 prop=0/kind=0）→ 选"火"必须自动清轴
             viewer.Grid.ApplyFilter(1, 0, 0, "", "unclassified");   // 未归类 + 火

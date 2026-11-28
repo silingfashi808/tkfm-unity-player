@@ -111,23 +111,37 @@ namespace TkfmPlayer
         // 换算 ×720/1242（=0.5797）→ 槽位 116×417、列距 47.6、行距 58、左 pad 39。
         const float ViewW = 720f, ViewH = 1600f;
         const float HeaderH = 104f;                  // 顶部按钮带高（同 viewer 顶栏）
-        // ---- 顶部分类标签栏（2026-11-26，uis.bundle UI_Material/GrpFilter 序列化真值）
-        // 真值（1242×2688 空间）：BtnAll_0 / BtnGet_1 / BtnNoGet_2 各 360×128，
-        // anchor=(0.5,1)、pivot=中心、pos y=-280、x=-406/0/+406；子节点 Back/Now 为
-        // 底缘 6px 指示条（UIbak_001，选中 Now alpha=1、未选 Back alpha=0.235），
-        // Text 200×100 @ y=-64（48 号 + GradientOutline 描边）。
-        // 换算 720×1600（×0.5797 / ×0.5952）：宽 209 × 高 74、x=∓235/0、距顶 166.6、
-        // 指示条高 3.6、文字 y≈-38。本页 5 个标签（全部/单人/敌人换装/双人/未归类），
-        // 真值只有 3 个 → 等距压缩：可用宽 = 720 − 2×24 = 672，5 槽步进 672/5=134.4。
-        const float TabBarTop = 166.6f;              // 标签中心距顶（280×0.5952）
+        // ---- 顶部分类标签栏（2026-11-26 建，2026-11-28 按截图实测校正）
+        // 游戏真值（uis.bundle UI_Material/GrpFilter 序列化，1242×2688 空间）：
+        //   每个标签 = 1 个 GameObject（UISprite 底板 alpha=0 透明热区 + Button）360×128，
+        //   anchor=(0.5,1)、pivot=中心、pos y=-280、x=-406/0/+406；
+        //   子 Text：anchor=(0.5,1)、pivot=(0.5,0.5)、pos y=-64、size 200×100、48 号
+        //   —— 即文字中心 = 按钮垂直中心（216+64=280）；点击热区就是这整块 360×128。
+        //   子 Back/Now：anchor=(0,0)-(1,0)、pivot=(0.5,0)、pos(0,0)、size (0,6) ——
+        //   底缘装饰线，自按钮底边(344)向上 6px（占 338..344），全标签宽；
+        //   未选 Back alpha=0.235、选中 Now alpha=1（UISprite=UIbak_001 白）。
+        // 【2026-11-28 截图实测复核】game_charlist_ref.jpg（864×1920 = 1080×2400 真机截图
+        //   ×0.8；设计宽铺满屏宽 → scale=0.69565，画布垂直居中 → letterbox 上沿 24.9px，
+        //   实测内容恰从第 25 行开始，映射 image_y = 24.9 + 0.69565×设计y）：
+        //   · 三标签文字墨水中心 image y=221.0 → 设计 281.8（真值 280，±2 吻合）→
+        //     "文字中心=按钮中心" 成立；
+        //   · 横线中心 image 262.3 → 设计 341.3（真值 338..344 中心 341，精确吻合）
+        //     → 线确实在按钮底缘，不是紧贴文字下方；
+        //   · Now 线宽 image 252 → 设计 362 ≈ 槽位 360 全宽（x 25..274 ↔ 槽位 35..395）；
+        //   · 未选暗线 alpha 实测 0.235/0.267（真值 0.235）；线高实测 ~6 设计（含 JPEG 晕）；
+        //   · 选中/未选中文字墨水亮度 mean 226/230 → 游戏两态同白、不加暗。
+        //   → 标签行纵向位置维持 prefab 真值 TabBarTop=166.6，指示线维持按钮底缘。
+        // 换算 720×1600（×0.5797 / ×0.5952）：高 74、距顶 166.6、指示条高 3.6。
+        // 本页 5 个标签（全部/单人/敌人换装/双人/未归类），真值只有 3 个 → 横向等距压缩
+        // （既定决策）：可用宽 = 720 − 2×24 − 24 = 648，5 槽步进 129.6；热区 = 整槽矩形。
+        const float TabBarTop = 166.6f;              // 标签中心距顶（280×0.5952；截图实测 281.8 设计）
         const float TabH = 74f;                      // 128×0.5797…
-        const float TabW = 132f;                     // 5 槽等距（真值 360×0.5797=209，压缩以容纳 5 个）
         const float TabBarSide = 24f;                // 两侧留白
         // 右侧无需再让位：筛选按钮在顶栏带内（y=-20..-84），标签栏在 y=166.6，
         // 纵向完全不重叠（2026-11-26 截图核对）。原先让 92px 导致 5 槽被压到 114/槽。
         const float TabBarRightPad = 24f;
+        const float TabHitGutter = 4f;               // 热区宽 = 槽位步进 − 4（相邻热区留 4px 缝）
         const float TabUnderH = 3.6f;                // Back/Now 指示条 6×0.5952
-        const float TabTextY = -38f;                 // Text 中心 y（-64×0.5952）
         /// <summary>标签栏占的竖向带宽（顶栏下沿 → 网格上沿）：TabBarTop + TabH/2 + 余量。</summary>
         const float TabBarBandH = TabBarTop + TabH * 0.5f + 12f;
         const int Columns = 4;                       // 一排 4 卡
@@ -581,13 +595,21 @@ namespace TkfmPlayer
         public Action OnBackClicked;
 
         // ================================================================ 分类标签栏
-        // 真值 = uis.bundle UI_Material/GrpFilter（2026-11-26 序列化取证）：
-        //   按钮底板 UISprite=UIbak_001，m_Color alpha=0（不可见，只作点击热区）；
-        //   子节点 Back / Now 是底缘 6px 指示条（同一 UISprite），未选 Back alpha=0.235、
-        //   选中 Now alpha=1；Text 200×100、48 号、GradientOutline(m_EffectColor=
-        //   (0.729,0.498,1.0,0.235)) 描边。
+        // 真值 = uis.bundle UI_Material/GrpFilter（2026-11-26 序列化取证，2026-11-28 截图
+        // 复核，两来源逐项吻合——详见常量区注释）：
+        //   按钮底板 UISprite=UIbak_001，m_Color alpha=0（不可见，只作点击热区，
+        //   热区 = 整个标签矩形，文字主体必然落在热区内）；
+        //   子节点 Back / Now 是底缘 6px 指示条（同一 UISprite，全标签宽），未选
+        //   Back alpha=0.235、选中 Now alpha=1；Text anchor=(0.5,1)/y=-64 →
+        //   文字中心 = 按钮中心，48 号 + GradientOutline(effectColor=(0.729,0.498,1,0.235),
+        //   distance (1,-1)) 描边。
         // 本页 5 个标签（全部/单人/敌人换装/双人/未归类）—— 真值 prefab 只有 3 个槽位，
         // 故按真值的**视觉语法**（透明热区 + 底缘指示条 + 描边文字）等距重排，不做像素照抄。
+        // 【2026-11-28 修复（用户报告：响应区域小且偏下）】旧实现把 Text 锚在按钮中心
+        //   (0.5,0.5) 再加 y=TabTextY(-38)——文字中心被顶到热区中心上方 38 画布px，点文字
+        //   打不到按钮；且热区宽 min(TabW,step-6) 缩水。现按真值语义复刻：Text
+        //   anchor=(0.5,1)/pivot=(0.5,0.5)/y=-TabH/2（=游戏 (0.5,1)/y=-64×0.5952≈38），
+        //   文字中心与热区中心重合；热区放开为整槽矩形（步进-4）。
         readonly Dictionary<string, GameObject> tabNow = new Dictionary<string, GameObject>();
         readonly Dictionary<string, Text> tabTexts = new Dictionary<string, Text>();
 
@@ -611,19 +633,24 @@ namespace TkfmPlayer
                 string cat = CategoryOrder[i];
                 float cx = -usable / 2f + step * (i + 0.5f);
 
-                // 热区：透明 UISprite（真值 m_Color alpha=0），点击不显示任何底板
+                // 热区：透明 UISprite（真值 m_Color alpha=0），点击不显示任何底板。
+                // 【2026-11-28】热区 = 整槽矩形（step−4，相邻标签留 4px 缝）——游戏里点
+                // 文字主体的矩形就能响应，不再用 min(TabW, step−6) 缩水。
                 var btnGo = Panel("Tab_" + cat, bar.transform, PlateColor);
                 var rt = (RectTransform)btnGo.transform;
                 rt.anchorMin = new Vector2(0.5f, 0.5f); rt.anchorMax = new Vector2(0.5f, 0.5f);
                 rt.pivot = new Vector2(0.5f, 0.5f);
-                rt.sizeDelta = new Vector2(Mathf.Min(TabW, step - 6f), TabH);
+                rt.sizeDelta = new Vector2(step - TabHitGutter, TabH);
                 rt.anchoredPosition = new Vector2(cx, 0);
                 var btn = btnGo.AddComponent<Button>();
                 btn.targetGraphic = btnGo.GetComponent<Image>();
                 string picked = cat;
                 btn.onClick.AddListener(() => SelectCategory(picked));
 
-                // 底缘指示条 Back（常驻，暗）/ Now（选中，亮）
+                // 底缘指示条 Back（常驻，暗）/ Now（选中，亮）。
+                // 宽度：锚 (0,0)-(1,0) + sizeDelta.x=0 → 自动铺满整个热区槽位宽
+                //（2026-11-28 热区放开为 step−4 后线随之全槽宽；截图实测 Now 线=槽位 360 全宽）；
+                // 位置 = 按钮底缘（真值 pos(0,0)/pivot(0.5,0)，截图实测线中心设计 341.3 vs 真值 341）。
                 var back = Panel("Back", rt, TabUnderOffColor);
                 var backRt = (RectTransform)back.transform;
                 backRt.anchorMin = new Vector2(0, 0); backRt.anchorMax = new Vector2(1, 0);
@@ -641,29 +668,47 @@ namespace TkfmPlayer
                 now.GetComponent<Image>().raycastTarget = false;
                 tabNow[cat] = now;
 
-                // 文字：48 号 → 画布 28（48×0.5797≈27.8）；描边用 Outline 近似 GradientOutline
-                var txt = NewText("Text", rt, LoadHeavyFont(), 28, TabTextOffColor, TextAnchor.MiddleCenter);
+                // 文字：48 号 → 画布 28（48×0.5797≈27.8）。
+                // 【2026-11-28 修复】锚点复刻游戏真值：Text anchor=(0.5,1)、pivot=(0.5,0.5)、
+                // pos y=-TabH/2（游戏真值 (0.5,1)/y=-64，即从按钮顶下移半个按钮高）→
+                // 文字中心精确落在按钮垂直中心 = 热区中心（166.6），点文字即命中。
+                // 旧实现锚按钮中心再加 y=-38，把文字顶出热区（根因）。
+                // 两态颜色：截图实测选中/未选中墨水亮度 mean 226/230 → 游戏恒白不加暗，
+                // 选中态只由 Now 亮线区分（TabTextColor 两态同值）。
+                var txt = NewText("Text", rt, LoadHeavyFont(), 28, TabTextColor, TextAnchor.MiddleCenter);
                 var trt = (RectTransform)txt.transform;
-                trt.anchorMin = new Vector2(0.5f, 0.5f); trt.anchorMax = new Vector2(0.5f, 0.5f);
+                trt.anchorMin = new Vector2(0.5f, 1f); trt.anchorMax = new Vector2(0.5f, 1f);
                 trt.pivot = new Vector2(0.5f, 0.5f);
                 trt.sizeDelta = new Vector2(step - 10f, 60);
-                trt.anchoredPosition = new Vector2(0, TabTextY);
-                var outline = txt.gameObject.AddComponent<Outline>();
-                outline.effectColor = TabOutlineColor;
-                outline.effectDistance = new Vector2(1f, -1f);
-                outline.useGraphicAlpha = true;
+                trt.anchoredPosition = new Vector2(0f, -TabH * 0.5f);
+                // 本页标签带条数（如"敌人/换装 88"）比真值 Text(200×100) 容得下的长，
+                // Wrap 会折成两行错版 → Overflow 单行居中（自定口径，真值文字短无此问题）。
+                txt.horizontalOverflow = HorizontalWrapMode.Overflow;
+                // 描边：游戏是 UIEffect GradientOutline（effectColor (0.729,0.498,1,0.235)、
+                // distance (1,-1)）。用两个 Outline 叠出"上白下紫"的渐变近似：
+                // 下右 = 真值紫，上左 = 低透明白（近似分量，非真值实现）。
+                var outlineLo = txt.gameObject.AddComponent<Outline>();
+                outlineLo.effectColor = TabOutlineColor;
+                outlineLo.effectDistance = new Vector2(1f, -1f);
+                outlineLo.useGraphicAlpha = true;
+                var outlineHi = txt.gameObject.AddComponent<Outline>();
+                outlineHi.effectColor = TabOutlineHiColor;
+                outlineHi.effectDistance = new Vector2(-1f, 1f);
+                outlineHi.useGraphicAlpha = true;
                 tabTexts[cat] = txt;
             }
             SyncCategoryTabs();
         }
 
-        // 标签栏配色（真值：指示条 UIbak_001 白 × 0.235/1；文字描边 (0.729,0.498,1,0.235)）
+        // 标签栏配色（真值：指示条 UIbak_001 白 × 0.235/1；GradientOutline effectColor
+        // (0.729,0.498,1,0.235) distance (1,-1)）。文字两态恒白——2026-11-28 截图实测
+        // 选中/未选中墨水亮度 mean 226/230，游戏不加暗，选中态由 Now 亮线区分。
         static readonly Color PlateColor = new Color(1f, 1f, 1f, 0f);          // 透明热区（真值 alpha=0）
         static readonly Color TabUnderOffColor = new Color(1f, 1f, 1f, 0.235f);
         static readonly Color TabUnderOnColor = new Color(1f, 1f, 1f, 1f);
-        static readonly Color TabTextOnColor = new Color(1f, 1f, 1f, 1f);
-        static readonly Color TabTextOffColor = new Color(0.80f, 0.78f, 0.86f, 1f);
-        static readonly Color TabOutlineColor = new Color(0.729f, 0.498f, 1f, 0.235f);
+        static readonly Color TabTextColor = new Color(1f, 1f, 1f, 1f);
+        static readonly Color TabOutlineColor = new Color(0.729f, 0.498f, 1f, 0.235f);  // 下右描边（真值色）
+        static readonly Color TabOutlineHiColor = new Color(1f, 1f, 1f, 0.20f);         // 上左白描边（渐变近似）
 
         /// <summary>切分类（标签栏点击 / 筛选弹窗分类节共用同一入口）。</summary>
         public void SelectCategory(string cat)
@@ -689,7 +734,8 @@ namespace TkfmPlayer
                     // 条数写进标签（真值 Text 只有名字；本页需要它区分"空分类"）
                     t.text = n > 0 ? $"{CategoryLabel[Array.IndexOf(CategoryOrder, cat)]} {n}"
                                    : CategoryLabel[Array.IndexOf(CategoryOrder, cat)];
-                    t.color = sel ? TabTextOnColor : TabTextOffColor;
+                    // 两态恒白（截图实测游戏不加暗，见 TabTextColor 注释）；sel 只用于 Now 线
+                    t.color = TabTextColor;
                 }
             }
         }
