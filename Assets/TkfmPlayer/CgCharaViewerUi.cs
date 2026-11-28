@@ -1192,6 +1192,20 @@ namespace TkfmPlayer
             }
         }
 
+        /* ---- 副骨修复（2026-11-28）的冒烟只读钩子（只加成员，不改任何既有函数）----
+         * 数据源 = CgActors 的同款只读探针（AltEmoHiddenStats/AltCensorResidueCount），
+         * 消费方 = CgCharaViewerSmoke §21e 的 cat-twins-alt-emo-hidden / cat-twins-alt-no-mosaic。
+         * 鉴赏页恒单 actor（list[0]），op 同款下标 10（InRange 的 -10 归一）。 */
+        /// <summary>副骨非默认表情/腮红/extra 槽中已隐藏（A==0）的个数（cat-twins-alt-emo-hidden；
+        /// 修复后应等于 SpineAltEmoSlotCount；非双人 / 未装载 = 0）。</summary>
+        public int SpineAltEmoHiddenCount => (actors?.AltEmoHiddenStats(10) ?? (0, 0)).hidden;
+        /// <summary>副骨非默认表情/腮红/extra 槽总数（与 SpineAltEmoHiddenCount 配对断言；
+        /// 非双人 = 0，cb12001 副骨有眉毛槽 → 断言 &gt;0 防空转）。</summary>
+        public int SpineAltEmoSlotCount => (actors?.AltEmoHiddenStats(10) ?? (0, 0)).total;
+        /// <summary>副骨残留 censor/mosaic 覆盖数（cat-twins-alt-no-mosaic；修复后应为 0，
+        /// 非双人 / 未装载 = 0）。</summary>
+        public int SpineAltCensorResidueCount => actors?.AltCensorResidueCount(10) ?? 0;
+
         void ShowChar(int id, int index)
         {
             /* 【2026-11-15】长加载窗口（最典型的「0.3s 以上加载」）：actors.Load 会同步反序列化
@@ -1247,6 +1261,10 @@ namespace TkfmPlayer
             yield return null;
 
             actor.Root.SetActive(true);   // 重活 ②（较轻）：定位 / mesh 生成
+            // 【2026-11-28】OnEnable 会把 SkeletonRendererCustomMaterials 序列化覆盖灌回
+            // （D24 二次修机制，主/副骨各自的 SRComponent 都会），装载期清理压不住渲染器级
+            // 的 M_CG_Mosaic override → 与 CG 页 Show()/op2 同口径，激活后主/副骨一起重跑。
+            actors.ReapplyCensorStripAll(actor);
             spineTrans = actor.transChar;
             PumpOneFrame(actor);          // 编辑态没有 PlayerLoop：手动泵一帧生成 mesh（见头注释）
             // 暴露度初始档（2026-11-23：无 0 档）= 该骨架 1..3 中实际存在的首档（恒 Lv1 起步、
@@ -1283,6 +1301,19 @@ namespace TkfmPlayer
             if (!a.SAnim.valid) a.SAnim.Initialize(true);
             a.SAnim.Update(1f / 60f);
             a.SAnim.LateUpdate();
+            PumpAlt(a, 1f / 60f);         // 双人副骨同泵（edit-mode 没人喂它就不生成 mesh）
+        }
+
+        /// <summary>双人副骨的一帧推进（PumpOneFrame / PumpTouchFrame 共用）。非双人 = no-op；
+        /// 副骨不泵的话 edit-mode 下 mesh/bounds 永远不生成（Play 模式 SkeletonAnimation
+        /// 自更新，不受此影响）。dt 与主骨同一口径。</summary>
+        static void PumpAlt(CgActor a, float dt)
+        {
+            var sa = a?.SAnimAlt;
+            if (sa == null) return;
+            if (!sa.valid) sa.Initialize(true);
+            sa.Update(dt);
+            sa.LateUpdate();
         }
 
         // 默认摆位（2026-11-25 固定比例；替代 2026-11-22 的 contain-fit）：
@@ -1423,6 +1454,7 @@ namespace TkfmPlayer
             yield return null;
 
             actor.Root.SetActive(true);
+            actors.ReapplyCensorStripAll(actor);   // 同 ShowCharWork：OnEnable 灌回兜底（主/副骨）
             spineTrans = actor.transChar;
             PumpOneFrame(actor);
             currentCloth = cloth;
@@ -1823,6 +1855,7 @@ namespace TkfmPlayer
                 a.SAnim.Update(dt);
                 a.SAnim.LateUpdate();
             }
+            PumpAlt(a, dt);               // 双人副骨同泵（edit-mode mesh 生成依赖）
             PollReactEnd();
         }
 

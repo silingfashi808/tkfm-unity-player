@@ -396,13 +396,13 @@ public static class CgCharaViewerSmoke
             viewer.Grid.ApplyFilter(0, 0, 0, "");
 
             // 21e) 双人条目装载：cb12001（安丝蒂 & 安丝娜）应装出**两个** SkeletonAnimation
-            // 【2026-11-26 交接】副骨选取规则未定（CgActors 有 TODO）：
-            //   cat-twins-load = 条目与主骨装载（已验证 PASS）
-            //   cat-twins-alt-idle = 副骨在位且同步 AVG_Idle（**当前 FAIL 预期**，明日修）
+            // 【2026-11-28 修复】副骨选取 = 与主骨同一变体根（transform.parent）下的另一个骨；
+            // edit-mode 还必须手动泵副骨（PumpOneFrame/PumpTouchFrame 的 PumpAlt），
+            // 否则 mesh/bounds 永远不生成（Play 模式 SkeletonAnimation 自更新不受影响）。
             viewer.SelectTwins(12001);
             Check("cat-twins-load",
-                  viewer.SelectedId == 12001 && viewer.SpineLoaded,
-                  $"{viewer.SelectedId}/{viewer.SpineLoaded}");
+                  viewer.SelectedId == 12001 && viewer.SpineLoaded && viewer.IsTwinsMode,
+                  $"{viewer.SelectedId}/{viewer.SpineLoaded}/{viewer.IsTwinsMode}");
             var twMem = viewer.SelectedTwinsMembers;
             Check("cat-twins-members-loaded", twMem.Length == 2 && twMem[0] == 10034 && twMem[1] == 10035,
                   string.Join(",", twMem));
@@ -410,16 +410,55 @@ public static class CgCharaViewerSmoke
                   viewer.SpineSAnim != null && viewer.SpineSAnim.state != null,
                   viewer.SpineAnimationName);
             var twinsAns = viewer.actorAltAnimationName;   // 副骨动画名（冒烟只读钩子）
-            // 防假通过：副骨缺失时两侧都可能为空/同名，必须同时要求副骨节点真的存在。
+            // 副骨在位 + 同步起播 AVG_Idle（2026-11-26 那版会因副骨缺失两侧皆空而假通过，
+            // 故强制要求 SpineAltRoot 非空）
             Check("cat-twins-alt-idle",
                   viewer.SpineAltRoot != null && twinsAns.Length > 0
                   && twinsAns == viewer.SpineAnimationName,
-                  $"altRoot={(viewer.SpineAltRoot != null)} alt='{twinsAns}' primary='{viewer.SpineAnimationName}'" +
-                  "（副骨同起播 AVG_Idle；2026-11-26 交接：此断言当前为 FAIL 预期，见 CgActors TODO）");
+                  $"altRoot={(viewer.SpineAltRoot != null)} alt='{twinsAns}' primary='{viewer.SpineAnimationName}'");
+            // 副骨真的渲染出 mesh（edit-mode 泵帧后 bounds 应非空）—— 2026-11-26 缺 PumpAlt
+            // 时 alt bounds 恒为空，这条就是为它补的回归。
+            for (int i = 0; i < 5; i++) viewer.PumpTouchFrame(1f / 60f);
+            var altB = UnionBoundsOf(viewer.SpineAltRoot);
+            var primB = UnionBoundsOf(viewer.SpineRoot);
+            Check("cat-twins-alt-renders",
+                  altB.HasValue && altB.Value.size.x > 10f && altB.Value.size.y > 10f
+                  && primB.HasValue,
+                  altB.HasValue
+                    ? $"alt={altB.Value.size.x:F0}×{altB.Value.size.y:F0} prim={primB.Value.size.x:F0}×{primB.Value.size.y:F0}"
+                    : "alt bounds 为空（mesh 未生成）");
+            // 【2026-11-28 副骨表情修复】装载期对副骨（cb12001 → model_10035 蓝色妹妹）跑
+            // HideNonDefaultEmoInto —— 旧版只处理主骨，副骨表情槽里所有眉毛/表情附件按
+            // setup 默认可见性同时出现（真机 bug 1）。断言：副骨非默认 Emo/Blush/Extra 槽
+            // alpha 全 0，且确实有槽（>0 防空转；对账数据 = CgActors.AltEmoHiddenStats）。
+            Check("cat-twins-alt-emo-hidden",
+                  viewer.SpineAltEmoSlotCount > 0
+                  && viewer.SpineAltEmoHiddenCount == viewer.SpineAltEmoSlotCount,
+                  $"hidden={viewer.SpineAltEmoHiddenCount}/{viewer.SpineAltEmoSlotCount}"
+                  + $" alt='{viewer.SpineAltRoot?.transform?.parent?.name}'（非默认 Emo/Blush 槽应全 alpha=0）");
             // 复位到干净网格页：§21 前面切过分类/筛选并重建过卡片，后续 §11 要按
             // "Card_10001 在全部视图里可见" 取对象，这里必须把分类与筛选都清掉再重排。
             viewer.BackToGridForTest();
             viewer.Grid.ResetAllFilters();                     // 分类+三轴+搜索全清 → 全量重建
+
+            // 21e-2) 【2026-11-28 副骨 censor 修复】cb12014（性感天使 兔姬 & 恶魔猫娘 杏仁咪噜）：
+            // 合并 prefab 的 SkeletonRendererCustomMaterials（Mosaic_Vagina→M_SpineChar_Mosaic）
+            // 灌进**副骨**——旧版只清主骨，且鉴赏页 SetActive(true) 的 OnEnable 重灌没人兜
+            //（现在 ShowCharWork/ChangeClothWork 激活后跑 ReapplyCensorStripAll）。
+            // 运行时主/副与静态层级顺序相反（AltResidueProbe 实测：主骨=model_10122 兔姬、
+            // 副骨=model_10123，M_CG_Mosaic 覆盖实体在副骨 renderer[2]）。断言：副骨在位
+            //（model_10123）且残留覆盖=0（对账数据 = CgActors.AltCensorResidueCount）。
+            viewer.SelectTwins(12014);
+            var alt14Name = viewer.SpineAltRoot != null ? viewer.SpineAltRoot.name : "";
+            Check("cat-twins-alt-no-mosaic",
+                  viewer.SelectedId == 12014 && viewer.SpineLoaded && viewer.IsTwinsMode
+                  && alt14Name == "model_10123"
+                  && viewer.SpineAltCensorResidueCount == 0,
+                  $"alt='{alt14Name}' residue={viewer.SpineAltCensorResidueCount}"
+                  + $" loaded={viewer.SpineLoaded}（副骨=model_10123，马赛克覆盖应全清）");
+            // 第二次复位：把 cb12014 的装载也退干净，下面的 cat-reset-before-11 继续守 §11 前置状态。
+            viewer.BackToGridForTest();
+            viewer.Grid.ResetAllFilters();
             Check("cat-reset-before-11",
                   viewer.GridVisible && !viewer.SpineLoaded
                   && viewer.Grid.ActiveCategory == "all"

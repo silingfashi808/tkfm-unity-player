@@ -75,6 +75,16 @@ namespace TkfmPlayer
         // 同步播放同一动画，保证合并立绘两边都在动（不参与触摸/表情/换装分区）。
         public SkeletonAnimation SAnimAlt;
         public bool IsTwins => SAnimAlt != null;
+        /* 副骨的表情槽表（2026-11-28）：结构与主骨三表完全一致，由装载期的
+         * BuildEmoMapsInto/HideNonDefaultEmoInto(副骨) 填写——此前副骨只被 Initialize +
+         * 起播 AVG_Idle，表情槽里的所有眉毛/表情附件按 setup 默认可见性同时出现
+         * （cb12001 蓝色妹妹 model_10035 眉毛多套可见 = 真机 bug 1 的根因）。
+         * 只服务于装载期隐藏与冒烟只读探针（AltEmoHiddenStats）；op3 ChangeEmo 等运行期
+         * 表情 op 仍只走主骨三表（副骨只待机，真值 GTwinsSpineCharObj 的表情 op 也只
+         * 驱动主骨），因此不设 altNowEmoID 记账。 */
+        public readonly Dictionary<int, int> altEmoSlot = new Dictionary<int, int>();
+        public readonly Dictionary<int, int> altBlushSlot = new Dictionary<int, int>();
+        public readonly Dictionary<int, List<int>> altEmoExtra = new Dictionary<int, List<int>>();
         // op13 kind1/2 的位移基准 + kind3/4 的 actor 震动（VibrateEff 等价）
         public bool shaking;
         public double shakeT0, shakeDur, shakeNextJitter;
@@ -159,43 +169,34 @@ namespace TkfmPlayer
                 actor.transChar.localScale = Vector3.one;
                 actor.SAnim = actor.Root.GetComponentInChildren<SkeletonAnimation>(true);
                 if (actor.SAnim != null && !actor.SAnim.valid) actor.SAnim.Initialize(true);
-                // 双人合并 spine：第 2 个 SkeletonAnimation 是副骨（GTwinsSpineCharObj 的
-                // charSkeletonAni_L）。prefab 结构（cb12001 实测，tools 探针 twinstruct）：
-                //   cb12001_0 / _1 / _2（3 个换装变体，同 prefab 内只有当前 cloth 激活）
-                //     └ model_10034（主骨 SkeletonAnimation）
-                //     └ model_10035（副骨 SkeletonAnimation）
-                // 所以副骨 = 与主骨**同一个变体根之下**、但不在同一 model_ 组的那一个。
-                // 不能用 GetComponentsInChildren(true) 直接取第 2 个：那会拿到别的变体组的骨。
-                // ⚠️ 【2026-11-26 交接 · 未完成】运行时探针（Assets/Editor/TwinsBoundsProbe.cs）
-                // 显示：此规则在 cb12001 上**拿不到**副骨（日志"双人副骨 = 未找到"），
-                // 说明 SkeletonAnimation 在运行时并不直接挂在 cb<号>_<cloth>/model_<成员> 上
-                //（静态 dump 是那层，运行时实例化后层级可能多套一层容器）。
-                // 明日第一步 = 用该探针 dump SpineRoot 的完整运行时层级（含 SkeletonAnimation
-                // 所在节点的路径），再按实际深度修正下面的 parent 比对；修好后
-                // CgCharaViewerSmoke 的 cat-twins-alt-idle 需要再核一次（当前它 PASS 是因为
-                // 冒烟走的是"副骨为空 → 两侧都取主骨名"的巧合，不是真验证）。 -->
+                // 双人合并 spine：副骨 = GTwinsSpineCharObj 的 charSkeletonAni_L。
+                // 运行时层级（2026-11-28 TwinsBoundsProbe 实测，与静态 dump 一致）：
+                //   actor.Root（cb12001_0，名字 = 装载名）
+                //     ├ model_10034  <SkeletonAnimation>   ← 主骨（GetComponentInChildren 命中）
+                //     ├ model_10035  <SkeletonAnimation>   ← 副骨
+                //     ├ Pose / Touch
+                // 即 SkeletonAnimation **直接挂在 model_<成员> 上**，其 transform.parent
+                // 就是变体根（cb<号>_<cloth>）。⇒ 选取规则 = 与主骨**同一个变体根**下的
+                // 另一个 SkeletonAnimation（比 transform.parent，不是 parent.parent ——
+                // 2026-11-26 那版比错一层导致永远选不到，日志"双人副骨 = 未找到"）。
+                // 同 prefab 的另两个换装变体（_1/_2）不实例化，GetComponentsInChildren
+                // 只会看到当前变体的 2 个。
                 var allAnims = actor.Root.GetComponentsInChildren<SkeletonAnimation>(true);
                 if (allAnims != null && allAnims.Length >= 2 && actor.SAnim != null)
                 {
-                    // 变体根 = 主骨的 model_ 组的父（即 cb<号>_<cloth>）
-                    var primGroup = actor.SAnim.transform.parent;               // model_10034
-                    var variantRoot = primGroup != null ? primGroup.parent : null; // cb12001_0
+                    var variantRoot = actor.SAnim.transform.parent;   // cb<号>_<cloth>
                     foreach (var sa in allAnims)
                     {
-                        if (sa == null || sa == actor.SAnim || sa.transform.parent == null) continue;
-                        if (variantRoot != null && sa.transform.parent.parent == variantRoot
-                            && sa.transform.parent != primGroup)
+                        if (sa == null || sa == actor.SAnim) continue;
+                        if (sa.transform.parent == variantRoot)
                         {
                             actor.SAnimAlt = sa;
                             break;
                         }
                     }
                     if (actor.SAnimAlt != null && !actor.SAnimAlt.valid) actor.SAnimAlt.Initialize(true);
-                    // 副骨所在 model_ 组必须激活（合并骨两侧都要显示）
-                    if (actor.SAnimAlt != null && actor.SAnimAlt.transform.parent != null)
-                        actor.SAnimAlt.transform.parent.gameObject.SetActive(true);
                     LogFn($"[actor] {actor.assetName} 双人副骨 = {actor.SAnimAlt?.transform.parent?.name ?? "未找到"}"
-                        + (actor.SAnimAlt != null ? $"（主骨 {primGroup?.name}）" : "（按单骨处理）"));
+                        + $"（主骨 {actor.SAnim.transform.parent?.name}；allAnims={allAnims.Length}）");
                 }
                 /* 【眼睛消失的真根因 2026-11-13】cb prefab 的 SkeletonAnimation._animationName 是
                  * "Idle"，Initialize(true) 会立刻起播它。而 cb 的 Idle 带 AttachmentTimeline，
@@ -232,6 +233,28 @@ namespace TkfmPlayer
                  * 初始化时（Initialize(true)）OnEnable 已跑过一次，此处兜住装载期；显示期
                  * 的重新灌回在 Show()/op2 里再兜。 */
                 if (actor.SAnim != null) CgPage.ReapplyCensorStrip(actor.SAnim, stage, LogFn, actor.assetName);
+                /* 【2026-11-28 副骨补齐】双人条目的副骨此前只被 Initialize + 起播 AVG_Idle，
+                 * 装载期三件套只跑了主骨 → 真机 bug：
+                 *   bug 1  cb12001 蓝色妹妹（副骨 model_10035）眉毛多套同时可见 —— 表情槽里
+                 *          所有附件按 setup 默认可见性出现，HideNonDefaultEmo 没跑；
+                 *   bug 2  cb12014 左侧兔姬（副骨 model_10122）阴部显示马赛克 —— cb prefab 的
+                 *          SkeletonRendererCustomMaterials（Mosaic_Vagina→M_SpineChar_Mosaic）
+                 *          只对主骨清过，副骨骨架的覆盖原样生效。
+                 * 顺序与主骨一致：BuildEmoMaps → HideNonDefaultEmo → ReapplyCensorStrip，全部
+                 * 幂等、只写 A / 摘覆盖，不动附件名与槽位表。槽位表落副骨专用字段
+                 *（altEmoSlot/altBlushSlot/altEmoExtra，见 CgActor 注释），运行期 op3/op4/op19
+                 * 仍只作用于主骨（副骨只待机；鉴赏页衣架/暴露度也只重装主骨）。
+                 * 换装/换角色的重建走 CgCharaViewerUi.ShowCharWork/ChangeClothWork 的
+                 * actors.Load 全量重装（内部 ReleaseAll 销毁旧实例），本段随之原样重跑，副骨
+                 * 无需独立重建路径；显示期的 OnEnable 重新灌回由 PlaceAndShow/SetVisible/
+                 * ProbeShow 的 ReapplyCensorStripAll 同步兜住（同 D24 二次修的幂等口径）。 */
+                if (actor.SAnimAlt != null)
+                {
+                    BuildEmoMapsInto(actor.SAnimAlt, actor.altEmoSlot, actor.altBlushSlot, actor.altEmoExtra,
+                                     actor.assetName, "副骨");
+                    HideNonDefaultEmoInto(actor.SAnimAlt, actor.altEmoSlot, actor.altBlushSlot, actor.altEmoExtra);
+                    CgPage.ReapplyCensorStrip(actor.SAnimAlt, stage, LogFn, actor.assetName);
+                }
             }
             LogFn($"[actor] mActorCharAy={list.Count}");
         }
@@ -321,6 +344,68 @@ namespace TkfmPlayer
             }
             res.Sort();
             return res;
+        }
+
+        /* ---- 2026-11-28 双人副骨修复的两个只读回归探针（同上：只读不改任何状态）----
+         * 消费方 = CgCharaViewerUi 的冒烟只读钩子（SpineAltEmoHiddenCount 等）→
+         * CgCharaViewerSmoke §21e 的 cat-twins-alt-emo-hidden / cat-twins-alt-no-mosaic。 */
+
+        /// <summary>副骨非默认表情/腮红槽统计 (hidden, total)：altEmoSlot/altBlushSlot/altEmoExtra
+        /// 里键≠0 的槽中 Slot.A==0 的个数与总数。2026-11-28 副骨 HideNonDefaultEmoInto 的回归探针
+        /// ——修复前 hidden&lt;total（cb12001 副骨眉毛多套同时可见），修复后 hidden==total；
+        /// 非双人 / 副骨未装载 = (0,0)。actorIdx 走 op 同款 -10 归一（鉴赏页传 10）。</summary>
+        public (int hidden, int total) AltEmoHiddenStats(int actorIdx)
+        {
+            var a = InRange(actorIdx);
+            var sa = a?.SAnimAlt;
+            if (sa?.skeleton == null) return (0, 0);
+            var slots = sa.skeleton.Slots;
+            int hidden = 0, total = 0;
+            void Tally(System.Collections.Generic.KeyValuePair<int, int> kv)
+            {
+                if (kv.Key == 0) return;               // 表情 0 = 默认可见组，不计入
+                total++;
+                if (slots.Items[kv.Value].A <= 0f) hidden++;
+            }
+            foreach (var kv in a.altEmoSlot) Tally(kv);
+            foreach (var kv in a.altBlushSlot) Tally(kv);
+            foreach (var kv in a.altEmoExtra)
+            {
+                if (kv.Key == 0) continue;
+                foreach (var k in kv.Value)
+                {
+                    total++;
+                    if (slots.Items[k].A <= 0f) hidden++;
+                }
+            }
+            return (hidden, total);
+        }
+
+        /// <summary>副骨残留的 **渲染有效** censor/mosaic 覆盖计数（2026-11-28 副骨
+        /// ReapplyCensorStrip 的回归探针，cb12014 副骨阴部马赛克）：CustomMaterialOverride 里的
+        /// censor 材质 + CustomSlotMaterials 里**槽上有在位附件**的 censor 材质 + 名字含
+        /// mosaic/censor 的仍在位附件。修复后应为 0；非双人 / 副骨未装载 = 0。
+        /// 注意"槽上有在位附件"限定：装载期清附件后，actor.Root 重新激活时 OnEnable 会把
+        /// M_SpineChar_Mosaic 灌回空槽（D24 已知机制，同主骨）——空槽无像素、不可见，不计入，
+        /// 否则鉴赏页 SetActive(true) 之后的断言永远误报。</summary>
+        public int AltCensorResidueCount(int actorIdx)
+        {
+            var sa = InRange(actorIdx)?.SAnimAlt;
+            if (sa?.skeleton == null) return 0;
+            int n = 0;
+            foreach (var kv in sa.CustomSlotMaterials)
+                if (kv.Value != null && CgPage.IsCensorMaterial(kv.Value)
+                    && kv.Key != null && kv.Key.Attachment != null) n++;
+            foreach (var kv in sa.CustomMaterialOverride)
+                if (kv.Value != null && CgPage.IsCensorMaterial(kv.Value)) n++;
+            foreach (var s in sa.skeleton.Slots)
+            {
+                var an = s.Attachment?.Name;
+                if (an == null) continue;
+                if (an.IndexOf("mosaic", StringComparison.OrdinalIgnoreCase) >= 0
+                    || an.IndexOf("censor", StringComparison.OrdinalIgnoreCase) >= 0) n++;
+            }
+            return n;
         }
 
         // 只装载 cbNums 里列出的 cb bundle（本剧本 actorAy + 兜底 cb00000）
@@ -697,50 +782,65 @@ namespace TkfmPlayer
             return id < MaxEmoID;
         }
 
+        /* 主骨入口（2026-11-28 重构为薄包装）：调用点（Load 装载期 / ChangeEmo 惰性重建）
+         * 行为与旧实现逐字节一致——字典先清后查、日志原文不变、nowEmoID 归零时机不变。 */
         void BuildEmoMaps(CgActor a)
         {
-            a.emoSlot.Clear(); a.blushSlot.Clear(); a.emoExtra.Clear();
-            if (a?.SAnim?.skeleton == null) return;
-            var slots = a.SAnim.skeleton.Slots;
+            BuildEmoMapsInto(a?.SAnim, a?.emoSlot, a?.blushSlot, a?.emoExtra, a?.assetName ?? "", "");
+        }
+
+        void HideNonDefaultEmo(CgActor a)
+        {
+            if (a?.SAnim?.skeleton == null) return;    // 与旧实现同一短路（nowEmoID 不动）
+            HideNonDefaultEmoInto(a.SAnim, a.emoSlot, a.blushSlot, a.emoExtra);
+            a.nowEmoID = 0;
+        }
+
+        /* 2026-11-28 参数化核心：目标骨架 + 目标槽位表（主骨 emoSlot/blushSlot/emoExtra，
+         * 副骨 altEmoSlot/altBlushSlot/altEmoExtra）。建表/解析逻辑与旧 BuildEmoMaps 一字不变。
+         * tag 仅用于日志区分（主骨传 "" → 日志原文与旧版逐字节一致；副骨传 "副骨"）。 */
+        void BuildEmoMapsInto(SkeletonAnimation sa, Dictionary<int, int> emoSlot,
+                              Dictionary<int, int> blushSlot, Dictionary<int, List<int>> emoExtra,
+                              string logName, string tag)
+        {
+            emoSlot.Clear(); blushSlot.Clear(); emoExtra.Clear();
+            if (sa?.skeleton == null) return;
+            var slots = sa.skeleton.Slots;
             for (int i = 0; i < slots.Count; i++)
             {
                 var nm = slots.Items[i].Data.Name ?? "";
                 if (TryParseEmoExtra(nm, out int ei, out int _))
                 {
-                    if (!a.emoExtra.TryGetValue(ei, out var ex)) a.emoExtra[ei] = ex = new List<int>();
+                    if (!emoExtra.TryGetValue(ei, out var ex)) emoExtra[ei] = ex = new List<int>();
                     ex.Add(i);                       // 槽下标升序 = 真值 List<int> 的遍历序
                 }
                 else if (TryParseEmoBase(nm, out int eb))
                 {
-                    if (!a.emoSlot.ContainsKey(eb)) a.emoSlot[eb] = i;
+                    if (!emoSlot.ContainsKey(eb)) emoSlot[eb] = i;
                 }
                 else if (TryParseBlush(nm, out int bb))
                 {
-                    if (!a.blushSlot.ContainsKey(bb)) a.blushSlot[bb] = i;
+                    if (!blushSlot.ContainsKey(bb)) blushSlot[bb] = i;
                 }
             }
-            LogFn($"[actor] {a.assetName} 表情槽表 emo={a.emoSlot.Count} blush={a.blushSlot.Count}"
-                + $" extra组={a.emoExtra.Count}（子槽 {CountExtra(a)}）");
-        }
-
-        static int CountExtra(CgActor a)
-        {
-            int n = 0;
-            foreach (var kv in a.emoExtra) n += kv.Value.Count;
-            return n;
+            int extraCount = 0;
+            foreach (var kv in emoExtra) extraCount += kv.Value.Count;
+            LogFn($"[actor] {logName} {tag}表情槽表 emo={emoSlot.Count} blush={blushSlot.Count}"
+                + $" extra组={emoExtra.Count}（子槽 {extraCount}）");
         }
 
         /* 装载期等价 GSpineMgr.CreateSpineChar @0x2865f90 的 `if (i != 0) ShowEmo(i,false)`：
-         * emoID 1..49 的 base/blush/extra 全部 A=0（只写 A、不摘附件），表情 0 保持默认可见。 */
-        void HideNonDefaultEmo(CgActor a)
+         * emoID 1..49 的 base/blush/extra 全部 A=0（只写 A、不摘附件），表情 0 保持默认可见。
+         * 2026-11-28 参数化：主/副骨共用（副骨 cb12001 多眉毛 = 漏了这一步）。 */
+        void HideNonDefaultEmoInto(SkeletonAnimation sa, Dictionary<int, int> emoSlot,
+                                   Dictionary<int, int> blushSlot, Dictionary<int, List<int>> emoExtra)
         {
-            if (a?.SAnim?.skeleton == null) return;
-            var slots = a.SAnim.skeleton.Slots;
-            foreach (var kv in a.emoSlot) if (kv.Key != 0) slots.Items[kv.Value].A = 0f;
-            foreach (var kv in a.blushSlot) if (kv.Key != 0) slots.Items[kv.Value].A = 0f;
-            foreach (var kv in a.emoExtra)
+            if (sa?.skeleton == null) return;
+            var slots = sa.skeleton.Slots;
+            foreach (var kv in emoSlot) if (kv.Key != 0) slots.Items[kv.Value].A = 0f;
+            foreach (var kv in blushSlot) if (kv.Key != 0) slots.Items[kv.Value].A = 0f;
+            foreach (var kv in emoExtra)
                 if (kv.Key != 0) foreach (var k in kv.Value) slots.Items[k].A = 0f;
-            a.nowEmoID = 0;
         }
 
         public double ChangeEmo(int actorIdx, int emoID, bool closeBlush)
@@ -925,7 +1025,9 @@ namespace TkfmPlayer
                 sk.SetSkin(skin);
                 for (int i = 0; i < sk.Slots.Count; i++) SetupAttachment(a, i);
                 a.SAnim.state.Apply(sk);
-                // 【B2】换肤（Lv3 会装 Mosaic 网格）生效后统一重跑 censor 清理
+                // 【B2】换肤（Lv3 会装 Mosaic 网格）生效后统一重跑 censor 清理。
+                // 仅主骨需要：op19 不换副骨皮肤（副骨只待机），且此处无 GameObject 激活
+                //（OnEnable 灌回只会发生在显示期入口，那里走 ReapplyCensorStripAll）。
                 CgPage.ReapplyCensorStrip(a.SAnim, stage, LogFn, a.assetName);
                 LogFn($"[op19] {a.assetName} skin={n}");
                 return 0;
@@ -1226,6 +1328,20 @@ namespace TkfmPlayer
          * 写进 GSpineCharObj+0x78，即使 kind3/4 的显示起点是 POS_ACTOR_HIDER（屏外）。
          * 旧实现在 kind3/4 里顺带把 oriPos 写成了屏外点，导致后续 op13 kind1/2 的
          * "先回 oriPos 再补间"把角色瞬移出屏（全量语料 235 条 op13 紧跟 op2 kind3/4）。 */
+        // D24 二次修的副骨补齐（2026-11-28）：actor.Root 每次重新激活，主/副两根骨架各自的
+        // SkeletonRendererCustomMaterials.OnEnable 都会把 M_SpineChar_Mosaic 灌回各自的
+        // CustomSlotMaterials（cb12014 副骨 model_10122 阴部马赛克 = 装载期清完、显示期
+        // 只兜主骨漏的）——显示期入口主/副一起清（ReapplyCensorStrip 幂等；主骨调用的
+        // 时序与参数不变，仅追加副骨一次）。
+        /// <summary>主/副骨一起重跑 censor 清理（鉴赏页 SetActive(true) 后 OnEnable 会把
+        /// SkeletonRendererCustomMaterials 序列化覆盖灌回，装载期清理不管渲染器级覆盖
+        /// —— 与 CG 页 Show()/op2 的 D24 兜底同口径，2026-11-28）。</summary>
+        public void ReapplyCensorStripAll(CgActor a)
+        {
+            if (a?.SAnim != null) CgPage.ReapplyCensorStrip(a.SAnim, stage, LogFn, a.assetName);
+            if (a?.SAnimAlt != null) CgPage.ReapplyCensorStrip(a.SAnimAlt, stage, LogFn, a.assetName);
+        }
+
         void PlaceAndShow(CgActor a, float px, float py, float scaleX, Vec? oriPosOverride = null)
         {
             a.transChar.localPosition = new Vector3(px, py, 0);
@@ -1235,8 +1351,9 @@ namespace TkfmPlayer
             bool wasActive = a.Root.activeSelf;
             a.Root.SetActive(true);
             /* 【D24 二次修】重新激活会触发 SkeletonRendererCustomMaterials.OnEnable 把
-             * M_SpineChar_Mosaic 灌回 CustomSlotMaterials——每次显示后兜一遍（幂等）。 */
-            if (!wasActive && a.SAnim != null) CgPage.ReapplyCensorStrip(a.SAnim, stage, LogFn, a.assetName);
+             * M_SpineChar_Mosaic 灌回 CustomSlotMaterials——每次显示后兜一遍（幂等）。
+             * 【2026-11-28】副骨同样会被灌回（cb12014 bug 2），主/副一起清。 */
+            if (!wasActive) ReapplyCensorStripAll(a);
             a.visible = true;
         }
 
@@ -1259,7 +1376,7 @@ namespace TkfmPlayer
             if (a == null || a.Root == null) return;
             bool wasActive = a.Root.activeSelf;
             a.Root.SetActive(v);
-            if (v && !wasActive && a.SAnim != null) CgPage.ReapplyCensorStrip(a.SAnim, stage, LogFn, a.assetName);
+            if (v && !wasActive) ReapplyCensorStripAll(a);   // 2026-11-28：主/副骨一起（OnEnable 灌回）
             a.visible = v;
         }
 
@@ -1281,7 +1398,7 @@ namespace TkfmPlayer
             {
                 bool wasActive = list[k].Root.activeSelf;
                 list[k].Root.SetActive(true);
-                if (!wasActive && list[k].SAnim != null) CgPage.ReapplyCensorStrip(list[k].SAnim, stage, LogFn, list[k].assetName);
+                if (!wasActive) ReapplyCensorStripAll(list[k]);   // 2026-11-28：主/副骨一起
                 list[k].visible = true;
             }
         }
