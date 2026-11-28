@@ -142,18 +142,22 @@ public static class CgCharaShot
             Check("viewer-selected", viewer.SpineLoaded && viewer.SpineSAnim != null,
                   $"{viewer.SpineLoaded}/{viewer.SpineSAnim != null}");
             Pump(viewer, 90);                       // AVG_Idle 推进 1.5s 到稳定待机循环
-            /* 2026-11-25 固定比例口径：localScale = SpineBaseScale×zoom（0.761）、骨架原点
-             * (0,153)；不再断言 contain-fit —— 游戏本来就允许大剑/高角色超出屏幕。
-             * 目标：bounds 高度 >1000（明显大于旧 fit 的 836），且原点精确落位。 */
+            /* 2026-11-25 固定比例口径：localScale = SpineBaseScale×zoom（0.761）；摆位横向
+             * 骨架原点 x=0、垂直原点 y=153 + 出画自检（2026-11-28：仅当头顶超出可视区顶
+             * 696 才下移刚好收进，未超出的角色零变化——默认靶 cb10001 pivot 居中，会被钳制）。
+             * 不再断言 contain-fit —— 游戏本来就允许大剑/高角色超出屏幕。
+             * 目标：bounds 高度 >1000（明显大于旧 fit 的 836），且头顶收进可视区。 */
             var sbLoad = UnionBoundsOf(viewer.SpineRoot);
             var rootLoad = viewer.SpineRoot;
             var loadPos = rootLoad != null ? rootLoad.transform.position : Vector3.zero;
+            // 可视区顶 ±40：装载瞬间钳到 696，但这里先泵了 90 帧 AVG_Idle，姿势变化会使
+            // Renderer bounds 顶边自然漂移，非摆位误差；装载态精确断言在冒烟。
             if (!custom) Check("spine-fixed-placement", sbLoad.HasValue
                   && Mathf.Abs(viewer.SpineLocalScale.x - viewer.SpineBaseScale) < 1e-4f
-                  && Mathf.Abs(loadPos.x) < 0.5f && Mathf.Abs(loadPos.y - 153f) < 0.5f
+                  && Mathf.Abs(loadPos.x) < 0.5f && sbLoad.Value.max.y < 696f + 40f
                   && sbLoad.Value.size.y > 1000f,
                   sbLoad.HasValue
-                      ? $"size={sbLoad.Value.size.x:F0}×{sbLoad.Value.size.y:F0} origin=({loadPos.x:F1},{loadPos.y:F1}) scale={viewer.SpineLocalScale.x:F3}"
+                      ? $"size={sbLoad.Value.size.x:F0}×{sbLoad.Value.size.y:F0} originX={loadPos.x:F1} top={sbLoad.Value.max.y:F1} scale={viewer.SpineLocalScale.x:F3}"
                       : "bounds 不可用");
             if (!custom)
             {

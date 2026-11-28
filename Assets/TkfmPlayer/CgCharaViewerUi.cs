@@ -23,10 +23,14 @@
 //
 // /* 2026-11-22 任务 B + 五项修正（真值 = dump.cs UI_ChaInfo TypeDefIndex 805 + uis.bundle
 //    序列化取证 work/tmp/chara_grpass_dump.py，任务书 work/tmp/agent_reports/viewer_fix_briefs_2026-11-22.md） */
-//   - 默认摆位（2026-11-25 固定比例）：baseScale 恒 = SpineUnitFix（0.761，游戏 scale=1 的
-//     播放器等效值），localScale = baseScale×zoomFactor；位置按骨架原点钉在 SpineOriginY=153
-//     （乌鲁塔对齐反推；各 cb prefab 的 pivot 高度不同，脚底天然不齐）。旧 contain-fit
-//     会把每个角色撑到同一可视高度，抹平乌鲁塔/艾可等角色间的原生大小差异，已废。
+//   - 默认摆位（2026-11-25 固定比例 + 2026-11-28 出画自检）：baseScale 恒 = SpineUnitFix
+//     （0.761，游戏 scale=1 的播放器等效值），localScale = baseScale×zoomFactor；摆位 =
+//     骨架原点按 showPos 落 (0,SpineOriginY=153)，随后**仅当** bounds 顶超出可视区顶
+//     （SpineViewTopY=696=画布顶−顶栏104）才向下平移刚好收进（出画自检）。cb prefab 的
+//     pivot 不统一，pivot 居中的角色（10001 魔王巴尔 / 47359 待宰海鲜）只钉原点会整幅
+//     顶出屏幕上沿且拖不回来；曾试过统一脚线钉位（16217cc，被 6b62e85 回退）但会强制
+//     改动所有角色的默认摆位（连与游戏对齐的 10018 也挪走），观感被破坏，已否决——
+//     出画自检只动摆错的那几个，其余角色零变化。旧 contain-fit 已废。
 //   - 换装：右缘竖排 3 衣架钮（= 游戏 BtnR1/R2/R3）切 cb<id>_<cloth>（cloth=0/1/2）。
 //     可用性 = CgActors.HasClothPrefab（缺变体灰+锁不可点）；换装重跑 ShowChar 等价流程
 //     （对齐游戏 CheckDiffCloth：重建触摸分区、回放当前 diff（新骨架缺档回 0）、
@@ -46,10 +50,11 @@
 //     360×0.5952=214（y=-586，旧 -740 偏低已废）；滑条 348×35 = 细轨道（高 6/8，Simple
 //     拉伸防 9-slice border 越界）+ 35×35 白圆钮（slider_handle.png=UIbak_026 白圆）。
 //   - 拖动：TouchArea 按下→位移 >10 画布像素判定拖动（抑制本次点击触摸反应），
-//     实时平移 transChar 并按游戏 DRAG_MIN/MAX 真值钳制——口径为「相对居中基线的偏移
+//     实时平移 transChar 并按游戏 DRAG_MIN/MAX 真值钳制——口径为「相对装载基线的偏移
 //     包络」（±860/−870..+2070 游戏 UI 像素；localPosition 就是游戏 UI 像素值，画布像素
-//     位移 ÷UiK 换算。不用绝对值钳的原委见 ApplyDrag 注释：居中基线无真值保证落在界内，
-//     绝对钳会让首次拖动瞬移立绘）。pinch 与 pan 互斥（见 PinchStep 注释）。
+//     位移 ÷UiK 换算。不用绝对值钳的原委见 ApplyDrag 注释：装载基线无真值保证落在界内，
+//     绝对钳会让首次拖动瞬移立绘；出画自检后 pivot 居中角色的基线下移，向下拖 -870
+//     （≈518 画布 px）足以把立绘送进页面下半部）。pinch 与 pan 互斥（见 PinchStep 注释）。
 //
 // 装载复用 CgActors（游戏 GSpineMgr.CreateSpineChar 的一比一等价物），原因：
 //   bundle 加载（剥 1 字节前缀 + CgStage.SharedBundles 进程缓存）、prefab 缺失兜底
@@ -148,10 +153,20 @@ namespace TkfmPlayer
         // 游戏折算 1327.5px → 0.767×1327.5/1337 = 0.761。
         // SpineOriginY = 游戏摆位原点（showPos）的画布 y。由乌鲁塔对齐反推：固定比例
         // 0.761 下 bounds 底边落在 -778（游戏脚底 1894px）时，baseline.localPosition.y
-        // =257 游戏单位 × UiK(1600/2688) ≈ 153。各角色 pivot 高度不同，脚底自然不齐
-        //（游戏也不齐；高角色允许被下缘裁一点，不做逐人归一化）。
+        // =257 游戏单位 × UiK(1600/2688) ≈ 153。
+        // 【2026-11-28 出画自检】pivot 靠中的角色（10001 魔王巴尔 / 47359 待宰海鲜）在原点
+        // 摆位下头顶出顶栏、且下移包络（-870 游戏单位≈518 画布px）拉不回下半页。曾试过
+        // "bounds 底边钉统一脚线 SpineFeetY=-778"（16217cc，后被 6b62e85 回退）——但那会
+        // **强制改动所有角色的默认摆位**，连与游戏逐像素对齐的 10018 等也被挪走，观感被
+        // 破坏（用户明确否决）。新口径 = 原点摆位照旧，量 bounds 后**仅当头顶超出可视区
+        // 顶（SpineViewTopY=696）才向下平移刚好收进**；未超出的角色零变化；底部裁切
+        // （10009 游戏同款）不处理。调查依据：全部 cb prefab 根节点 authored 摆位均为
+        // (0,0)、Character_C 无位置字段 → 游戏对每个角色同一原点，逐角色差异来自骨架
+        // 内部骨骼高度，不存在可读的逐角色摆位数据。
         const float SpineUnitFix = 0.761f;
         const float SpineOriginY = 153f;
+        // spine 可视区顶 = 画布顶(800) − 鉴赏页顶栏(TopBarH=104)；头顶超出此线才触发下移。
+        const float SpineViewTopY = 696f;
         // 配色（近黑紫底 + 淡蓝点缀，与首页背景色系一致）
         static readonly Color BarColor = new Color(0.10f, 0.08f, 0.13f, 0.92f);
         static readonly Color RowColor = new Color(1f, 1f, 1f, 0.08f);
@@ -501,8 +516,10 @@ namespace TkfmPlayer
         Vector3 dragSpineStart;                 // 按下时 transChar.localPosition（游戏 UI 像素）
         bool dragActive;
         bool dragSuppressClick;
-        Vector3 dragBaseline;                   // 居中基线（最近一次 PositionSpine 后的
-                                                // localPosition；钳制 = 相对它的偏移包络）
+        Vector3 dragBaseline;                   // 装载基线（最近一次 PositionSpine 后的
+                                                // localPosition；钳制 = 相对它的偏移包络。
+                                                // 2026-11-28 出画自检后，pivot 居中角色的
+                                                // 基线被下移、不再是固定 153/UiK，见 ApplyDrag 注释）
         // ---- 双指捏合缩放簿记（2026-11-22 修5，见 PinchStep 注释）：activePointers =
         // pointerId → 画布坐标（OnPointerDown 登记 / OnDrag 更新 / OnPointerUp 移除，
         // 全部抬起后必空）；pinch 基线 = 进入时两指间距 + 当时 zoomFactor（pan 与 pinch 互斥）
@@ -783,14 +800,20 @@ namespace TkfmPlayer
         // 增量（×2688/1600）。
         // 钳制口径（2026-11-22 实测校准，与任务书「直接钳 localPosition」的偏差与原因）：
         // DRAG_MIN/MAX 是 UI_ChaInfo 的真值边界，但游戏 ChaInfo 视图自带 SPINE_DEFAULT_SCALE
-        // 缩放，其居中 localPosition 落在边界内；本页的居中基线无此保证（原样显示时代实测
-        // cb10001 y≈-1596，骨架原点在脚部，已在 -870 之外；修2 contain-fit 后基线随 fit
-        // 缩放前移，但同样没有真值保证它落在界内）—— 若按绝对值钳 localPosition，基线一旦
+        // 缩放，其居中 localPosition 落在边界内；本页的装载基线无此保证（原样显示时代实测
+        // cb10001 y≈-1596，骨架原点在脚部，已在 -870 之外；contain-fit 时代基线随 fit
+        // 缩放前移，同样没有真值保证它落在界内）—— 若按绝对值钳 localPosition，基线一旦
         // 越界，首次拖动就会把立绘瞬移（跳变）。且 UI_ChaInfo 的 mDragPos 本就
-        // 是独立累加字段（0x364），偏移语义有据。故把真值边界用作「相对居中基线的拖动偏移」
+        // 是独立累加字段（0x364），偏移语义有据。故把真值边界用作「相对装载基线的拖动偏移」
         // 包络：offset = localPos - dragBaseline ∈ [DRAG_MIN..DRAG_MAX]，落点 = 基线 + 偏移。
         // 横向与向上拖动的落点与绝对值钳制一致（基线在界内或边界足够远）；仅向下方向以
         // 基线为原点延伸 -870（冒烟 drag-clamp-y-min 按偏移断言，AGENTS.md 已记口径）。
+        // 基线语义（2026-11-28 出画自检口径）：dragBaseline = PositionSpine 落位（含出画
+        // 下移）后的骨架 localPosition。多数角色 = 153/UiK≈257（与游戏一致的默认摆位）；
+        // pivot 居中的角色（10001/47359）被下移到头顶贴可视区顶，基线随之更低。相对包络
+        // 下向下拖满 DragMinY=-870（=870×UiK≈518 画布 px）时立绘整体再下移 518 画布 px，
+        // 足以进入页面下半部 —— 保持不改绝对钳（16217cc 时代已论证：绝对钳会让首次拖动
+        // 瞬移，因基线无真值保证落在绝对界内）。
         void ApplyDrag(Vector3 startPos, Vector2 canvasDelta)
         {
             if (spineTrans == null) return;
@@ -1272,7 +1295,7 @@ namespace TkfmPlayer
             var diffStates = DiffStates();
             currentDiff = diffStates.Count > 0 ? diffStates[0] : 0;
             if (currentDiff > 0) actors.SetCharSkin(10, currentDiff);   // 内部已重跑 censor 清理 B2
-            PositionSpine(actor);         // 固定比例：localScale=SpineUnitFix×zoom，骨架原点钉到 SpineOriginY
+            PositionSpine(actor);         // 固定比例：localScale=SpineUnitFix×zoom；原点钉 SpineOriginY + 出画自检（仅头顶超可视区才下移，2026-11-28）
             ApplyZoom();                  // 复写 localScale=baseScale×zoomFactor（zoom=1）+ 滑条同步
             SelectedId = id;
             SelectedIndex = index;
@@ -1323,9 +1346,12 @@ namespace TkfmPlayer
         //   · GSpineMgr.CreateSpineChar @0x2865A68 直接 transChar.localScale = showScale；
         //   · 摆位只写 showPos（骨架原点，脚部中心），不按每个角色的 bounds 撑满屏幕。
         // 因此这里 baseScale 恒 = SpineUnitFix（只补播放器与游戏 Spine 运行时的单位差），
-        // localScale = baseScale×zoomFactor，位置把骨架原点钉到 (0,SpineOriginY)。
-        // 不能用 bounds 居中：乌鲁塔（cb10018 内部 0.93）与艾可（cb10009 内部 1.0）在游戏里
-        // 就有原生大小差，归一化会把这种差抹平（本次修复的根因）。
+        // localScale = baseScale×zoomFactor；摆位 = 骨架原点按 showPos 落到 (0,SpineOriginY)。
+        // 【2026-11-28 出画自检】pivot 靠中的角色（10001/47359）原点摆位下头顶出顶栏、
+        // 且下移包络拉不回下半页 —— 仅对这类角色做最小下移（见 SpineViewTopY 注释）；
+        // 替代被否决的"统一脚线钉位"（会挪走所有本来摆对的角色）。不能用 bounds 居中/
+        // 归一化：乌鲁塔（cb10018 内部 0.93）与艾可（cb10009 内部 1.0）的原生大小差是
+        // 游戏真值，抹平即失真。
         void PositionSpine(CgActor a)
         {
             if (a?.transChar == null) return;
@@ -1334,14 +1360,23 @@ namespace TkfmPlayer
             float s = baseScale * zoomFactor;
             a.transChar.localScale = new Vector3(s, s, 1f);
             // 摆位：游戏 showPos 只写骨架原点 —— 原点 (0,SpineOriginY)，不按 bounds 居中、
-            // 也不把脚底拉齐（cb10018 原点在上身，cb10009 更高；各 pivot 不同是 prefab 真值）。
+            // 也不把脚底拉齐（各 prefab pivot 不同是 prefab 真值）。
             // 世界坐标直写（父链 mActorParentTrans 带 UiK=1600/2688 桥接，见 CgActors ctor）。
             var wp = a.transChar.position;
             a.transChar.position = new Vector3(0f, SpineOriginY, wp.z);
+            // 出画自检：仅当 bounds 顶超出可视区顶（顶栏下沿）才向下平移刚好收进；
+            // 未超出的角色一个都不动（10018 等与游戏对齐的默认摆位完整保留）。
+            var sbFit = UnionBounds(a.Root);
+            float clampDy = 0f;
+            if (sbFit.HasValue && sbFit.Value.max.y > SpineViewTopY)
+            {
+                clampDy = sbFit.Value.max.y - SpineViewTopY;
+                a.transChar.position = new Vector3(0f, SpineOriginY - clampDy, wp.z);
+            }
             dragBaseline = a.transChar.localPosition;   // 拖动钳制的基线（见 ApplyDrag 注释）
-            var sb = UnionBounds(a.Root);
-            float finW = sb.HasValue ? sb.Value.size.x : 0f, finH = sb.HasValue ? sb.Value.size.y : 0f;
-            Debug.Log($"[TKFM] [chara] place {a.assetName} raw={(b.HasValue ? b.Value.size.x : 0f):F0}×{(b.HasValue ? b.Value.size.y : 0f):F0} fix={baseScale:F3} zoom={zoomFactor:F2} final={finW:F0}×{finH:F0} origin->(0,{SpineOriginY:F0}) scale={a.transChar.localScale.x:F2} baseline=({dragBaseline.x:F0},{dragBaseline.y:F0})");
+            var sb2 = UnionBounds(a.Root);
+            float finW = sb2.HasValue ? sb2.Value.size.x : 0f, finH = sb2.HasValue ? sb2.Value.size.y : 0f;
+            Debug.Log($"[TKFM] [chara] place {a.assetName} raw={(b.HasValue ? b.Value.size.x : 0f):F0}×{(b.HasValue ? b.Value.size.y : 0f):F0} fix={baseScale:F3} zoom={zoomFactor:F2} final={finW:F0}×{finH:F0} originY={SpineOriginY:F0} clampDY={clampDy:F0} top={(sb2.HasValue ? sb2.Value.max.y : 0f):F0} scale={a.transChar.localScale.x:F2} baseline=({dragBaseline.x:F0},{dragBaseline.y:F0})");
         }
 
         static Bounds? UnionBounds(GameObject root)

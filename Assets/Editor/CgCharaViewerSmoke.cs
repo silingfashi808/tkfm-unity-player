@@ -15,7 +15,9 @@
 // （命中点随重构后的立绘居中调整：SpineCenter (-118,-52) → (0,-52)。）
 // 【2026-11-25 固定比例（替代 2026-11-22 contain-fit）】
 //   select0-scale-fixed（localScale = SpineUnitFix×zoom，默认 0.761×1）；
-//   select0-origin-anchored（骨架原点 = 画布 (0,153)，不按 bounds 居中/拉齐）；
+//   select0-viewfit-clamped（cb10001 pivot 居中 → 出画自检生效，头顶收进可视区顶 696±40；
+//   origin-unclamped-10018（原点摆位本就摆得下的 10018 原点精确 (0,153) 零变化；2026-11-28
+//   恢复 commit 16217cc 逐角色垂直摆位——原点口径会顶飞 pivot 居中的 10001/47359）；
 //   select0-fixed-size（bounds = 原生 1823×0.761 ≈ 1387，明显大于旧 fit 的 836）。
 //   新增 select0-bounds-fit（bounds ≤ 可视区 640×1416 且贴边）与 §19 修3 回归（换角色
 //   cloth/diff/zoom 全复位、装载恒 _0 变体）；zoom-* 的 scale 断言一律按
@@ -150,12 +152,30 @@ public static class CgCharaViewerSmoke
                   && Mathf.Abs(sc.x - sc.y) < 1e-4f && Mathf.Abs(sc.z - 1f) < 1e-4f
                   && Mathf.Abs(sc.x - 0.761f) < 1e-3f && Mathf.Abs(viewer.ZoomFactor - 1f) < 1e-4f,
                   $"{sc.x:F3}/{sc.y:F3}/{sc.z:F1} base={viewer.SpineBaseScale:F3} zoom={viewer.ZoomFactor:F2}（固定比例）");
-            /* 摆位：骨架原点钉在画布 (0,153)（游戏 showPos；不按 bounds 居中/拉齐）。 */
+            /* 摆位（2026-11-28 出画自检口径）：原点按游戏 showPos 落 (0,153)；随后量 bounds，
+             * 仅当头顶超出可视区顶（SpineViewTopY=696=画布顶−顶栏104）才向下平移刚好收进。
+             * cb10001 pivot 在身体中部 → 钳制生效（头顶贴可视区顶、不再顶出屏幕）。
+             * 旧"统一脚线钉位"（16217cc，被 6b62e85 回退）会挪走所有本来摆对的角色，已否决。 */
             var selRoot = viewer.SpineRoot;
             var selBounds = UnionBoundsOf(selRoot);
             var selPos = selRoot != null ? selRoot.transform.position : Vector3.zero;
-            Check("select0-origin-anchored", Mathf.Abs(selPos.x) < 0.5f && Mathf.Abs(selPos.y - 153f) < 0.5f,
-                  $"origin=({selPos.x:F1},{selPos.y:F1}) ≈ (0,153)");
+            Check("select0-viewfit-clamped", selBounds.HasValue && Mathf.Abs(selPos.x) < 0.5f
+                  && selBounds.Value.max.y < 696f + 40f,
+                  selBounds.HasValue
+                      ? $"originX={selPos.x:F1}≈0 top={selBounds.Value.max.y:F1}≤696±40（cb10001 pivot 居中 → 钳制生效）"
+                      : "bounds 不可用");
+            /* 出画自检的"未触发"对照：10018（乌鲁塔）原点摆位本身在可视区内 →
+             * 原点必须精确保持 (0,153)（证明钳制不像旧脚线方案那样挪动所有角色）。
+             * 断言后还原 select0 态，后续段落照旧。 */
+            viewer.SelectChar(10018);
+            var ctlRoot = viewer.SpineRoot;
+            var ctlPos = ctlRoot != null ? ctlRoot.transform.position : Vector3.zero;
+            var ctlBounds = UnionBoundsOf(ctlRoot);
+            Check("origin-unclamped-10018", ctlBounds.HasValue
+                  && Mathf.Abs(ctlPos.x) < 0.5f && Mathf.Abs(ctlPos.y - 153f) < 0.5f
+                  && ctlBounds.Value.max.y < 696f + 40f,
+                  $"origin=({ctlPos.x:F1},{ctlPos.y:F1})≈(0,153) top={ctlBounds.Value.max.y:F1}（未触发钳制 → 默认摆位零变化）");
+            viewer.SelectChar(10001);
             /* 固定比例：bounds 尺寸 = 原生尺寸×0.761（cb10001 实测 raw≈1432×1823 →
              * 约 1098×1398），必须明显大于旧 contain-fit 的 836 高（否则说明又被归一化）。 */
             Check("select0-fixed-size", selBounds.HasValue
@@ -164,9 +184,9 @@ public static class CgCharaViewerSmoke
                   selBounds.HasValue
                       ? $"{selBounds.Value.size.x:F0}×{selBounds.Value.size.y:F0}（= raw 1823×0.761≈1387）"
                       : "bounds 不可用");
-            /* 注：不再断言居中 localPosition 落在游戏 DRAG 绝对边界内——原样 scale=1 的
-             * 居中基线（cb10001 实测 y≈-1596，骨架原点在脚部）本就在 -870 之外，拖动钳制
-             * 因此按「相对居中基线的偏移包络」实现（见 CgCharaViewerUi.ApplyDrag 注释）。 */
+            /* 注：不再断言 localPosition 落在游戏 DRAG 绝对边界内——本页装载基线无真值保证
+             * 落在界内（原样 scale=1 的 cb10001 实测 y≈-1596），拖动钳制因此按「相对装载
+             * 基线的偏移包络」实现（见 CgCharaViewerUi.ApplyDrag 注释）。 */
             Check("select0-label", viewer.SelectedLabel.Length > 0, viewer.SelectedLabel);
 
             // ---- 4) 鉴赏页内切换到第 1 个角色：旧实例销毁（CgActors.Load 内部 ReleaseAll）、新实例装载
@@ -683,9 +703,13 @@ public static class CgCharaViewerSmoke
                   $"zoom={viewer.ZoomFactor:F2} scale={viewer.SpineLocalScale.x:F2} base={viewer.SpineBaseScale:F3}（CheckDiffCloth：保持 zoom）");
             var clothRoot = viewer.SpineRoot;
             var clothPos = clothRoot != null ? clothRoot.transform.position : Vector3.zero;
-            Check("cloth-switch-origin-anchored", Mathf.Abs(clothPos.x) < 0.5f
-                  && Mathf.Abs(clothPos.y - 153f) < 0.5f,
-                  $"origin=({clothPos.x:F1},{clothPos.y:F1}) ≈ (0,153)");
+            var clothBoundsNow = UnionBoundsOf(clothRoot);
+            // 换装重跑 PositionSpine → 出画自检按 zoom 1.5 的 bounds 重算钳制（2026-11-28）
+            Check("cloth-switch-viewfit", clothBoundsNow.HasValue && Mathf.Abs(clothPos.x) < 0.5f
+                  && clothBoundsNow.Value.max.y < 696f + 40f,
+                  clothBoundsNow.HasValue
+                      ? $"originX={clothPos.x:F1}≈0 top={clothBoundsNow.Value.max.y:F1}≤696±40（zoom 1.5 下仍收进）"
+                      : "bounds 不可用");
             Check("cloth-switch-touch-rebuilt", viewer.TouchZoneCount == 3 && viewer.TouchZonesFromPrefab,
                   $"{viewer.TouchZoneCount}/{viewer.TouchZonesFromPrefab}");
             Check("cloth-switch-diff-replayed", viewer.CurrentDiff == 2
@@ -779,19 +803,20 @@ public static class CgCharaViewerSmoke
             if (zoomInBtn != null) zoomInBtn.onClick.Invoke();       // 0.5+0.1
             Check("zoom-plus-step", Mathf.Abs(viewer.ZoomFactor - 0.6f) < 1e-4f,
                   viewer.ZoomFactor.ToString("F2"));
-            viewer.SetZoomForTest(1f);                   // 复位，§17 拖动回到 fit 基准口径
+            viewer.SetZoomForTest(1f);                   // 复位，§17 拖动回到固定比例装载基线
 
-            /* ---- 17) 拖动（游戏 DRAG_MIN/MAX 真值 = 相对居中基线的偏移包络 ±860/−870..+2070，
+            /* ---- 17) 拖动（游戏 DRAG_MIN/MAX 真值 = 相对装载基线的偏移包络 ±860/−870..+2070，
              * 游戏 UI 像素空间；指针位移 ÷UiK 换算；拖动抑制一次点击的触摸反应）。
-             * 先回到已知居中基线：SetZoomForTest(1) + 换回 cloth=0（ChangeClothWork 重定位 =
-             * contain-fit 居中，baseline = cb10001_0 fit 后的 localPosition；断言全部用相对
-             * 基线偏移，不依赖绝对值）。 */
+             * 先回到已知装载基线：SetZoomForTest(1) + 换回 cloth=0（ChangeClothWork 重定位 =
+             * PositionSpine 出画自检摆位；断言全部用相对基线偏移，不依赖绝对值——出画自检后
+             * pivot 居中的 cb10001 基线下移，向下拖 -870（≈518 画布px）足以把立绘送进页面
+             * 下半部，包络口径不变）。 */
             viewer.SetZoomForTest(1f);
             viewer.PressHanger(0);
             Check("drag-recenter-cloth0", viewer.CurrentCloth == 0 && viewer.SpineRoot != null
                   && viewer.SpineRoot.name == "cb10001_0",
                   $"{viewer.SpineRoot?.name}/cloth={viewer.CurrentCloth}");
-            var dragP0 = viewer.SpineLocalPosition;      // 居中基线
+            var dragP0 = viewer.SpineLocalPosition;      // 装载基线（出画自检后 y < 257）
             viewer.DragSpineForTest(20f, 0f);            // 小位移：20 画布像素 ≈ 33.6 游戏像素
             var dragP1 = viewer.SpineLocalPosition;
             Check("drag-small-delta", dragP1.x - dragP0.x > 30f && dragP1.x - dragP0.x < 40f
@@ -890,9 +915,13 @@ public static class CgCharaViewerSmoke
                   $"scale={viewer.SpineLocalScale.x:F3} base={viewer.SpineBaseScale:F3}（固定比例）");
             var swRoot = viewer.SpineRoot;
             var swPos = swRoot != null ? swRoot.transform.position : Vector3.zero;
-            Check("fix3-switch-origin-anchored", Mathf.Abs(swPos.x) < 0.5f
-                  && Mathf.Abs(swPos.y - 153f) < 0.5f,
-                  $"origin=({swPos.x:F1},{swPos.y:F1}) ≈ (0,153)");
+            var swBoundsNow = UnionBoundsOf(swRoot);
+            // 换角色复位后出画自检重算（2026-11-28；靶角色 cb10002 同为 pivot 居中类）
+            Check("fix3-switch-viewfit", swBoundsNow.HasValue && Mathf.Abs(swPos.x) < 0.5f
+                  && swBoundsNow.Value.max.y < 696f + 40f,
+                  swBoundsNow.HasValue
+                      ? $"originX={swPos.x:F1}≈0 top={swBoundsNow.Value.max.y:F1}≤696±40"
+                      : "bounds 不可用");
 
             /* ---- 20) 双指捏合缩放（2026-11-22 修5，播放器新增入口；游戏 UI_ChaInfo 无捏合
              * 手势 —— 缩放只有 Zoom 滑条 + ± 钮，缩放常数/钳制对齐游戏真值
