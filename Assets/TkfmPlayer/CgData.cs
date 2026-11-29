@@ -409,6 +409,10 @@ namespace TkfmPlayer
         // 解析规则与 web resolveAudio 一致：name -> name_jp -> name_zh
         public string ResolveAudio(string name)
         {
+            /* 调试加速（CgDebugTweaks.NoAudio）：在解析层直接返回 null，
+             * 调用方全都把 null 当"没有这个音频文件"处理 → 既不入账也不装载、不播放。
+             * 比逐个拦截播放函数更彻底（含 BGM/SE/人声/循环轨的全部调用点）。 */
+            if (CgDebugTweaks.NoAudio) return null;
             if (string.IsNullOrEmpty(name)) return null;
             foreach (var c in new[] { name, name + "_jp", name + "_zh" })
                 if (audioIndex.TryGetValue(c, out var rel)) return rel;
@@ -426,6 +430,7 @@ namespace TkfmPlayer
 
         public string ResolveVoice(string name)
         {
+            if (CgDebugTweaks.NoAudio) return null;   // 调试加速：见 ResolveAudio 注释
             if (string.IsNullOrEmpty(name)) return null;
             foreach (var c in new[] { name + "_jp", name + "_zh", name })
                 if (audioIndex.TryGetValue(c, out var rel)) return rel;

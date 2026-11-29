@@ -1482,6 +1482,10 @@ namespace TkfmPlayer
             }
             // auto 的等待：max(1400, 语音时长+300)；语音时长用 manifest 实测值（headless 也一致）
             var autoMs = Math.Max(1400, (voiceDur > 0 ? voiceDur : 2.0) * 1000 + 300);
+            /* 调试加速（CgDebugTweaks.ZeroWait，由 debug.cfg 驱动）：把自动推进门压到 0。
+             * 只影响 auto 计时这一处；op15 显式等待、镜头补间、op12 过场仍按剧本真值走，
+             * 因此不会让"测到的画面时刻"偏离真实时间轴。 */
+            if (CgDebugTweaks.ZeroWait) autoMs = 0;
             await t.tcs.Task;                    // 打完再开始等点击（auto 计时也从这里起）
             if (token != runToken) return;
             await WaitForAdvance(autoMs);
