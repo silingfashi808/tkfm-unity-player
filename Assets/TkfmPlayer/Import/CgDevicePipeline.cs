@@ -571,11 +571,17 @@ namespace TkfmPlayer
                         }
                     }
                     parsed.Sort((a, b) => a.Sid.CompareTo(b.Sid));
-                    if (!skipWrite)
+                    /* 【2026-11-29】avgdata.json 恒重写，不再受 skipWrite(avgdataCrc) 闸门约束。
+                     * 与 StageStringdata 同款修正：nameClr（actorNameClrAy）是后来新增的解析字段，
+                     * 但它来自「并未变化的 avgdata bundle」—— 只要 bundle CRC 不变，旧版 skipWrite
+                     * 就整份跳过、旧 avgdata.json（无 nameClr）原样保留 → 双胞胎/自定义说话人名字色
+                     * 落空（安思娜应蓝却显粉）。avgdata.json 只是 2262 条剧本的小索引、重写成本可忽略，
+                     * 所以无条件重写；skipWrite 仍只用来跳过「逐剧本 savg*.json」的重写。 */
                     {
                         var dir = Path.Combine(dataRoot, "scripts");
                         Directory.CreateDirectory(dir);
-                        foreach (var s in parsed) CgSavgParser.WriteScriptJson(dir, s);
+                        if (!skipWrite)
+                            foreach (var s in parsed) CgSavgParser.WriteScriptJson(dir, s);
                         WriteAvgdataJson(dataRoot, parsed);
                     }
                 }
@@ -610,6 +616,7 @@ namespace TkfmPlayer
                     ["initBgm"] = s.InitBgm,
                     ["actors"] = actors,
                     ["particles"] = new JArray(s.Particles.Select(x => (JToken)x).ToArray()),
+                    ["nameClr"] = new JArray(s.ActorNameClr.Select(x => (JToken)x).ToArray()),
                 };
             }
             File.WriteAllText(Path.Combine(dataRoot, "avgdata.json"),

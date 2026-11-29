@@ -44,7 +44,12 @@ namespace TkfmPlayer
         const float IconW = 58f, IconH = 48f, IconScale = 1.2f;
         const float SkipIconW = 127f, SkipIconH = 58f;
         const float LogLeft = 89f, LogRight = 103f, LogTop = 200f, LogBottom = 140f;
-        const float LogEntryGap = 64f, LogVoiceW = 96f;
+        /* 已播放剧本的行距真值：UI_Avg.CreateLogObj @0x2170D2C 把 InfiniteScrollCtrl.Init 的
+         * 「项高」打成 0x1C2 = 450（LOG_OBJ_Y_SIZE），每个日志块 = 一页固定 450 高的槽位
+         * （prefab TextObj 高 315，余量作块间距）。旧实现按 preferredHeight+64 紧贴堆叠 → 句距过窄。
+         * 名字/正文的字号与颜色沿用对白框（TextName 54 / TextTalk 48）；正文槽位 1050×330。 */
+        const float LogRowPitch = 450f, LogNameH = 60f, LogVoiceW = 96f;
+        const float LogBodyW = 1050f, LogBodyH = 330f;
 
         /* ---- CanvasSkipMsg（SKIP 确认弹窗）几何/颜色/曲线/文案真值已全部迁到 CgConfirmPopup.cs
          * ---- （任务3 抽离，2026-11-15；dump 与反汇编出处见新类文件头）。本类不再持有这些常量，
@@ -60,9 +65,39 @@ namespace TkfmPlayer
         public const float TalkHideOffset = 100f;
         public const float TalkTweenSecs = 0.2f;
 
-        static readonly Color NameColor = new Color(0.8980392f, 0.6627451f, 0.8274510f, 1f); // #E5A9D3
+        public static readonly Color NameColor = new Color(0.8980392f, 0.6627451f, 0.8274510f, 1f); // #E5A9D3
         static readonly Color BodyColor = Color.white;
         static readonly Color OutlineColor = new Color(0f, 0f, 0f, 0.5f);
+
+        /* 名字颜色真值 UI_Avg.GetNameColor(charID, setClr) @0x216CFB8（docs §9.1）。
+         * 播放器旧实现所有名字统一用 prefab 的 #E5A9D3，但真值按角色号分档
+         * （反汇编分支：cbz setClr → 自定义；cmp charID,#1 / #0x2733 / #0x2732 / 两段区间）：
+         *   setClr != 0   → 剧本 actorNameClrAy[actor] 的 BGR 自定义色（先于角色号判断）
+         *   charID == 1    → CLR_CAESAR_NAME  凯萨      (0.51, 0.81, 0.94)
+         *   charID==10035  → CLR_TWINS_10035_NAME 双胞胎 (0.298,0.616,1.0)
+         *   charID==10034  → CLR_TWINS_10034_NAME 双胞胎 (1.0, 0.353,0.678)
+         *   50001..51000 / 10001..11000 → CLR_GIRLS_NAME = prefab 默认 #E5A9D3
+         *   其余角色号        → 纯白 (1,1,1,1)（GetNameColor 末尾 fmov 1.0 分支）
+         * BGR 解码 GetColorFromBGR @0x2792678：r=低字节、g=次、b=高、a=1（D18 字节序）。 */
+        public static readonly Color NameColorCaesar = new Color(0.5100f, 0.8100f, 0.9400f, 1f);
+        public static readonly Color NameColorTwin10035 = new Color(0.2980f, 0.6160f, 1.0000f, 1f);
+        public static readonly Color NameColorTwin10034 = new Color(1.0000f, 0.3530f, 0.6780f, 1f);
+        public static Color NameColorFor(int charID, int setClrBgr = 0)
+        {
+            if (setClrBgr != 0)
+            {
+                // GetColorFromBGR：r=低 8 位、g=次 8 位、b=再 8 位、a 固定 1（忽略第 4 字节）
+                int v = setClrBgr;
+                return new Color((v & 0xff) / 255f, ((v >> 8) & 0xff) / 255f, ((v >> 16) & 0xff) / 255f, 1f);
+            }
+            int cid = charID & 0xffff;
+            if (cid == 1) return NameColorCaesar;                       // 凯萨
+            if (cid == 0x2733) return NameColorTwin10035;               // 双胞胎 10035
+            if (cid == 0x2732) return NameColorTwin10034;               // 双胞胎 10034
+            if (((cid + 0x3caf) & 0xffff) <= 0x3e7) return NameColor;   // 50001..51000 女孩
+            if (((cid - 0x2711) & 0xffff) <= 0x3e7) return NameColor;   // 10001..11000 女孩
+            return Color.white;                                          // 其余（含 50000 段之外的 NPC）
+        }
         /* 自动键的开关态 = 同一个三角图标的颜色，不是换图：
          * UI_Avg.AutoSwitchClick @0x2171378 —— 开→ (1,1,1,1)，关→ GColor.CLR_HALF_WHITE
          * （静态色表 0x220，rodata 0xBE3660 实测 = (1,1,1,0.5)）。
@@ -100,6 +135,7 @@ namespace TkfmPlayer
         public struct LogEntry
         {
             public string speaker, text, voice;
+            public Color nameColor;   // 该句说话人名字色（GetNameColor 真值；无名字句忽略）
         }
 
         readonly List<LogEntry> logEntries = new List<LogEntry>();
@@ -545,7 +581,14 @@ namespace TkfmPlayer
 
         public void AddLog(string speaker, string text, string voice)
         {
-            logEntries.Add(new LogEntry { speaker = speaker ?? "", text = text ?? "", voice = voice });
+            AddLog(speaker, text, voice, NameColor);
+        }
+
+        /// <summary>带名字色的版本：说话人名按 GetNameColor 真值着色（凯萨/双胞胎/女孩/自定义），
+        /// 真值 OnSetLogObj @0x2173010 同样逐条调 GetNameColor。</summary>
+        public void AddLog(string speaker, string text, string voice, Color nameColor)
+        {
+            logEntries.Add(new LogEntry { speaker = speaker ?? "", text = text ?? "", voice = voice, nameColor = nameColor });
             if (LogVisible) RebuildLog();
         }
 
@@ -590,40 +633,40 @@ namespace TkfmPlayer
             logEmpty.gameObject.SetActive(logEntries.Count == 0);
 
             float width = logViewport != null && logViewport.rect.width > 10 ? logViewport.rect.width : 1050f;
+            float bodyW = Mathf.Min(LogBodyW, width - 12f);
             float y = 0f;
             foreach (var e in logEntries)
             {
                 bool hasName = !string.IsNullOrEmpty(e.speaker);
                 bool hasVoice = !string.IsNullOrEmpty(e.voice);
-                float nameH = hasName ? 64f : 0f;
-                float bodyW = width - (hasVoice ? LogVoiceW : 0f) - 8f;
-                var body = NewLogText("Talk", bodyW, TalkSize, BodyColor, TextAnchor.UpperLeft);
-                body.text = e.text;
-                float bodyH = Mathf.Max(TalkSize * 1.5f, body.preferredHeight);
 
+                // 每个日志块占一页固定 450 高的槽位（LOG_OBJ_Y_SIZE），块内自顶排列：
+                //   名字（54 号，有名字时）在下，正文（48 号，1050×330 槽）紧随其后，语音键在名字行右侧。
                 var row = NewUi("Entry", logContent);
                 var rt = (RectTransform)row.transform;
                 rt.anchorMin = new Vector2(0, 1); rt.anchorMax = new Vector2(1, 1);
                 rt.pivot = new Vector2(0.5f, 1);
-                float h = nameH + bodyH + LogEntryGap;
-                rt.sizeDelta = new Vector2(0, h);
+                rt.sizeDelta = new Vector2(0, LogRowPitch);
                 rt.anchoredPosition = new Vector2(0, -y);
 
                 if (hasName)
                 {
-                    var name = NewText("Name", rt, NameSize, NameColor, TextAnchor.UpperLeft,
-                                       new Vector2(0, 0), new Vector2(bodyW, nameH), new Vector2(0, 1),
+                    var name = NewText("Name", rt, NameSize, e.nameColor, TextAnchor.UpperLeft,
+                                       new Vector2(0, 0), new Vector2(bodyW, LogNameH), new Vector2(0, 1),
                                        new Vector2(0, 1));
                     name.text = e.speaker;
                     name.horizontalOverflow = HorizontalWrapMode.Overflow;
                     AddOutline(name.gameObject);
                 }
+
+                var body = NewLogText("Talk", bodyW, TalkSize, BodyColor, TextAnchor.UpperLeft);
                 body.transform.SetParent(rt, false);
+                body.text = e.text;
                 var brt = (RectTransform)body.transform;
                 brt.anchorMin = brt.anchorMax = new Vector2(0, 1);
                 brt.pivot = new Vector2(0, 1);
-                brt.sizeDelta = new Vector2(bodyW, bodyH);
-                brt.anchoredPosition = new Vector2(0, -nameH);
+                brt.sizeDelta = new Vector2(bodyW, LogBodyH);
+                brt.anchoredPosition = new Vector2(0, -(hasName ? LogNameH : 0f));
                 AddOutline(body.gameObject);
 
                 if (hasVoice && spVoice != null)
@@ -633,7 +676,7 @@ namespace TkfmPlayer
                     vrt.anchorMin = vrt.anchorMax = new Vector2(1, 1);
                     vrt.pivot = new Vector2(1, 1);
                     vrt.sizeDelta = new Vector2(76, 62);
-                    vrt.anchoredPosition = new Vector2(-8, -nameH);
+                    vrt.anchoredPosition = new Vector2(-8, 0);
                     var vimg = vgo.AddComponent<Image>();
                     vimg.color = Color.clear;
                     vimg.raycastTarget = true;
@@ -651,7 +694,7 @@ namespace TkfmPlayer
                     string voice = e.voice;
                     vb.onClick.AddListener(() => { if (audioSys != null) audioSys.PlayVoice(voice); });
                 }
-                y += h;
+                y += LogRowPitch;
             }
             logContent.sizeDelta = new Vector2(0, y);
         }
@@ -700,6 +743,21 @@ namespace TkfmPlayer
             if (SkipConfirmVisible) HideSkipConfirm();
             CloseLog();
             if (dialogRoot != null) dialogRoot.gameObject.SetActive(false);
+        }
+
+        /* ---- CG 模式隐藏对白 UI（真值 UI_Avg.HideTalk @0x216DEBC / ShowCGPic 尾 @0x216E834–0x216E83C）
+         * op16 装载/显示 CG 后，ShowCGPic 在 mIsCgMode 门内先 HideAllActor() 再 HideTalk()：
+         *   mBtnMenuObj.SetActive(false)（三键组）+ mTalkObj.SetActive(false)（正文+名字整块）
+         *   + 名字 label Alpha=0。整条对白框因此消失，只留 CG 画面，直到下一句 op1 DoTalk_2
+         *   无条件 mTalkObj.SetActive(true) 重新显示（名字颜色逐句重设）。旧实现从不藏框，
+         *   于是 CG 过场时对白框一直挂在屏底，与游戏不一致。这里用 dialogRoot（=CanvasTextBack，
+         *   三键 / 正文 / 名字的唯一父节点）整体 SetActive 等价复刻，并把说话人清空、颜色复位。*/
+        public void HideTalk()
+        {
+            if (Headless || dialogRoot == null) return;
+            ClearTalk();                                   // mTalkNameLabel Alpha=0（名字+正文清空）
+            if (SkipConfirmVisible) HideSkipConfirm();
+            dialogRoot.gameObject.SetActive(false);        // mBtnMenuObj + mTalkObj 同时隐藏
         }
 
         // ================================================================ 下拉隐藏对白框（UI_Avg 真值）
@@ -824,6 +882,13 @@ namespace TkfmPlayer
             if (SpeakerText != null) SpeakerText.text = s ?? "";
         }
 
+        /// <summary>名字颜色（GetNameColor 真值）：一句对白按角色号/自定义色设置，下一句会再覆盖。
+        /// color == null 表示恢复 prefab 默认 #E5A9D3（ClearTalk / 无名字句）。</summary>
+        public void SetSpeakerColor(Color? color)
+        {
+            if (SpeakerText != null) SpeakerText.color = color ?? NameColor;
+        }
+
         public void SetBody(string s)
         {
             if (BodyText != null) BodyText.text = s ?? "";
@@ -833,6 +898,7 @@ namespace TkfmPlayer
         {
             SetSpeaker("");
             SetBody("");
+            SetSpeakerColor(null);   // 名字颜色复位默认 #E5A9D3（ClearTalk 清名字；下一句再按角色号覆盖）
         }
 
         void Update()

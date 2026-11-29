@@ -10,7 +10,7 @@
 //   u16 evtCount（parse_avg.py 的 `last`，只占位）
 //   事件流 { u16 index, u16 op, u16 argc, i32×argc }*   —— index 必须严格 1,2,3…（否则停）
 //   尾部 i32 dataVer; (ver>=1) u16 particleCount + i32×n particleAy;
-//         (actorCount>0 且剩余够) u8×n actorClothAy（dataVer>1 才另有 actorNameClrAy，图鉴用不到）
+//         (actorCount>0 且剩余够) u8×n actorClothAy；(dataVer>1) i32×n actorNameClrAy（名字自定义色 BGR）
 //
 // 宽容解析（计划 §六）：未知 op/字段只记日志继续，坏条目停流不抛异常。
 // 本文件禁止引用 UnityEngine / UnityEditor（worker 线程 + batchmode 对账两用）。
@@ -39,6 +39,7 @@ namespace TkfmPlayer
         public int DataVer;
         public int[] Particles = Array.Empty<int>();
         public byte[] ActorCloth = Array.Empty<byte>();
+        public int[] ActorNameClr = Array.Empty<int>();   // actorNameClrAy（dataVer>1，每 actor 名字色 BGR，0=无）
 
         public static string AssetIdOf(int sid) => "savg" + sid.ToString();
         public static string FileNameOf(int sid) => "savg" + sid.ToString() + ".json";
@@ -113,7 +114,14 @@ namespace TkfmPlayer
                     {
                         s.ActorCloth = new byte[cnt];
                         Buffer.BlockCopy(d, pos, s.ActorCloth, 0, cnt);
-                        // pos += cnt;   // 尾部若还有 actorNameClrAy（dataVer>1）不影响本管线
+                        pos += cnt;
+                        // dataVer>1：actorNameClrAy（i32×cnt，名字自定义色 BGR）—— GetNameColor 的 setClr 来源
+                        if (s.DataVer > 1 && d.Length - pos >= 4L * cnt)
+                        {
+                            s.ActorNameClr = new int[cnt];
+                            for (int k = 0; k < cnt; k++) s.ActorNameClr[k] = ReadI32(d, pos + 4 * k);
+                            pos += 4 * cnt;
+                        }
                     }
                 }
             }

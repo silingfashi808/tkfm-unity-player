@@ -143,6 +143,7 @@ namespace TkfmPlayer
         public string currentLineTextId, currentLineRaw;
         public string currentSpeaker = "";
         int currentLineActorIdx, currentLineSpCharID;      // 切语言时重算说话人用
+        int currentSpeakerCharID, currentSpeakerSetClr;    // 切语言时重算名字颜色用（GetNameColor 输入）
         Typing typing;
 
         public readonly List<string> debugLog = new List<string>();
@@ -594,6 +595,8 @@ namespace TkfmPlayer
                 currentLineRaw = raw;
                 Dialog.SetBody(CgText.StripTags(raw));
                 SetSpeaker(ResolveSpeaker(currentLineActorIdx, currentLineSpCharID));
+                Dialog.SetSpeakerColor(currentSpeakerCharID > 0
+                    ? CgDialogUi.NameColorFor(currentSpeakerCharID, currentSpeakerSetClr) : CgDialogUi.NameColor);
             }
         }
 
@@ -1403,18 +1406,28 @@ namespace TkfmPlayer
          *   spCharID >= 1            → GData.GetCharName(spCharID)
          *   actorIdx > 9 且无 spChar → mAvgData.actorAy[actorIdx-10] 的 charID（剧本自带角色表）
          *   actorIdx <= 9 且无 spChar → 不写名字（旁白/叙述句）
-         * 真值名字颜色走 GetNameColor(charID)，播放器统一用 prefab 的 #E5A9D3。 */
+         * 名字颜色真值走 GetNameColor(charID, setClr)（CgDialogUi.NameColorFor），
+         * setClr = 剧本 actorNameClrAy[actorIdx-10]（仅 actor 说话路径 + dataVer>1 才有）。 */
         public string ResolveSpeaker(int actorIdx, int spCharID)
         {
-            int charID = 0;
+            int charID = ResolveSpeakerCharID(actorIdx, spCharID, out _);
+            return charID > 0 ? data.GetCharName(charID) : "";
+        }
+
+        int ResolveSpeakerCharID(int actorIdx, int spCharID, out int setClr)
+        {
+            int charID = 0; setClr = 0;
             if (spCharID >= 1) charID = spCharID;
             else if (actorIdx > 9)
             {
-                var ay = data.GetScriptExtra(scriptId)?.actors;
+                var ex = data.GetScriptExtra(scriptId);
                 int idx = actorIdx - 10;
-                if (ay != null && idx >= 0 && idx < ay.Length && ay[idx].Length > 0) charID = ay[idx][0];
+                if (ex?.actors != null && idx >= 0 && idx < ex.actors.Length && ex.actors[idx].Length > 0)
+                    charID = ex.actors[idx][0];
+                // setClr 只在 actor 说话路径取（DoTalk 0x216510c：lhr nameClrAy[actorIdx-10]）
+                if (ex?.nameClr != null && idx >= 0 && idx < ex.nameClr.Length) setClr = ex.nameClr[idx];
             }
-            return charID > 0 ? data.GetCharName(charID) : "";
+            return charID;
         }
 
         /* op1 语音分支（DoTalk @0x21652a4 起，w20 = args[3] = soundID；docs §9.2）：
@@ -1444,9 +1457,19 @@ namespace TkfmPlayer
             int actorIdx = (int)Arg(args, 0), spCharID = (int)Arg(args, 4);
             currentLineActorIdx = actorIdx;
             currentLineSpCharID = spCharID;
-            string speaker = ResolveSpeaker(actorIdx, spCharID);
+            int setClr;
+            int speakerCharID = ResolveSpeakerCharID(actorIdx, spCharID, out setClr);
+            string speaker = speakerCharID > 0 ? data.GetCharName(speakerCharID) : "";
+            currentSpeakerCharID = speakerCharID;
+            currentSpeakerSetClr = setClr;
             ShowDialog("");
             SetSpeaker(speaker);
+            // 名字颜色真值 GetNameColor(charID, setClr)（docs §9.1）：凯萨/双胞胎/女孩/自定义色各不同。
+            // 无名字句（speaker 为空）复位默认色，有名字句按角色号着色。
+            var nameColor = speakerCharID > 0 ? CgDialogUi.NameColorFor(speakerCharID, setClr) : CgDialogUi.NameColor;
+            if (Dialog != null) Dialog.SetSpeakerColor(nameColor);
+            if (speakerCharID > 0)
+                LogFn($"[name] speaker={speaker} charID={speakerCharID} setClrBgr={setClr} color=#{ColorUtility.ToHtmlStringRGB(nameColor)}");
             // DoTalk 的 SetTalkState 双循环（0x2165040 / 0x21653b0，名字标签之后同步执行）：
             // 说话者保持原色、其余 ×0.5；CG 模式整段跳过（mIsCgMode 门，0x2165038/0x2165194）。
             actors.SetTalkState(actorIdx, cgModeOpen);
@@ -1471,8 +1494,8 @@ namespace TkfmPlayer
                 // 归一/回退 0 的语义在 Play3DVoice/CgActors 里，真值 @0x216d44c/@0x216d4a0）
                 else voiceDur = voiceKind == Voice2D ? audio.PlayVoice(voiceName) : audio.PlayVoice3D(voiceName, actorIdx);
             }
-            // 已播放剧本（CanvasLog）：一句一条，带说话人与可重播的语音
-            Dialog.AddLog(speaker, text, voiceName);
+            // 已播放剧本（CanvasLog）：一句一条，带说话人、语音与名字色（OnSetLogObj 同样按 GetNameColor 着色）
+            Dialog.AddLog(speaker, text, voiceName, nameColor);
             // 【P6 设备端音频名表】bundle 名表条目的 manifest 时长恒 0 —— 打字等待期间
             // 语音装载已完成并 CacheDuration 回填，推进门在这里补取真值（装载后取）。
             if (voiceName != null && voiceDur <= 0)
@@ -1564,6 +1587,7 @@ namespace TkfmPlayer
                     cgVisible = true;
                     cgModeOpen = true;
                     actors.HideAll();
+                    if (Dialog != null) Dialog.HideTalk();     // 真值 ShowCGPic 尾 HideTalk：CG 模式藏对白框
                     ApplyCgLoadCamera(args, inDict: true);
                     /* 【D24 二次修 + B2】重新激活会让 SkeletonRendererCustomMaterials.OnEnable 把
                      * M_CG_Mosaic 重新灌回 CustomSlotMaterials；统一走 ReapplyCensorStrip
@@ -1591,6 +1615,7 @@ namespace TkfmPlayer
                 cgModeOpen = true;
                 stage.SetWorldVisible(true);
                 actors.HideAll();                 // OpenCGMode(true) → 固定动作 HideAllActor
+                if (Dialog != null) Dialog.HideTalk();   // 真值 ShowCGPic 尾 HideTalk（同 id 重显示）
                 ApplyCgLoadCamera(args, inDict: true);
                 /* 【D24 二次修 + B2】同上：复用页面重新激活后用统一入口重跑清理 */
                 CgPage.ReapplyCensorStrip(stage.Page.SAnim, stage, LogFn, stage.Page.Meta?.prefab);
@@ -1614,6 +1639,7 @@ namespace TkfmPlayer
             stage.SetWorldVisible(true);
             cgCreated.Add(id);
             actors.HideAll();                 // OpenCGMode(true) 在门之前 → 首载也执行 HideAllActor
+            if (Dialog != null) Dialog.HideTalk();   // 真值 ShowCGPic 尾 HideTalk：首载 CG 藏对白框
             ApplyCgLoadCamera(args, inDict);
             LogFn($"[cg] show {key}{(inDict ? "（重显示：push 写入）" : "（新装载：transCG 从 (0,0,0) 起）")}");
         }

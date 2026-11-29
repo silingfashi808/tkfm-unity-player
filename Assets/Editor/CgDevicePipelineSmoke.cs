@@ -301,7 +301,8 @@ public static class CgDevicePipelineSmoke
             if (d == null || p == null) { mismatch++; if (bad.Count < 5) bad.Add(kv.Key + ":missing"); continue; }
             bool eq = (int)d["initBg"] == (int)p["initBg"] && (int)d["initBgm"] == (int)p["initBgm"]
                       && JArray.DeepEquals(d["particles"], p["particles"])
-                      && JArray.DeepEquals(d["actors"], p["actors"]);
+                      && JArray.DeepEquals(d["actors"], p["actors"])
+                      && JArray.DeepEquals(d["nameClr"], p["nameClr"]);   // 2026-11-29 nameClr（名字自定义色）
             if (!eq)
             {
                 if (!DataVerWhitelist.Contains(kv.Key))
@@ -312,6 +313,13 @@ public static class CgDevicePipelineSmoke
             }
         }
         check("avgdata.100pct", mismatch == 0, $"mismatch={mismatch} 例:{string.Join(",", bad)}（白名单=数据版本较新的 {DataVerWhitelist.Count} 个）");
+        /* 名字自定义色（actorNameClrAy）专项：双胞胎剧本 savg10881 的安丝娜(50089)必须是蓝色
+         * RGB(0.298,0.616,1)=BGR 0xFF9D4C=16751948。设备管线若漏写/被 skipWrite 跳过 nameClr，
+         * 这里会拿到 null 而 FAIL。 */
+        var twins = dev["savg10881"] as JObject;
+        var twinsClr = twins?["nameClr"] as JArray;
+        check("avgdata.twins-nameclr", twinsClr != null && twinsClr.Count == 3 && (int)twinsClr[1] == 16751948,
+              twinsClr == null ? "nameClr 缺失" : twinsClr.ToString(Newtonsoft.Json.Formatting.None));
     }
 
     // ---------------------------------------------------------- D) gallery

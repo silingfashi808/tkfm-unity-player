@@ -88,6 +88,13 @@ public static class CgDialogSmoke
             Check("log-text", dlg.LogCount > 0 && dlg.LogEntries[0].text.Length > 0,
                   dlg.LogCount > 0 ? dlg.LogEntries[0].text : "-");
             Check("dialog-visible", dlg.DialogVisible, dlg.DialogVisible);
+            /* CG 模式隐藏对白 UI（真值 ShowCGPic 尾 HideAllActor+HideTalk @0x216E834/0x216E83C）：
+             * op16 显示 CG 后 HideTalk 整块隐藏对白框；下一句 op1 ShowDialog→Show 重新显示。
+             * 10091 含 op16，跑到某句后应已重显（dialog-visible 已断言）；再验 HideTalk/ShowTalk 往返。 */
+            dlg.HideTalk();
+            Check("cgtalk-hidden", !dlg.DialogVisible && dlg.SpeakerText.text == "", $"visible={dlg.DialogVisible}");
+            dlg.Show();
+            Check("cgtalk-reshown", dlg.DialogVisible, dlg.DialogVisible);
 
             // ============================================================ 版式：1242 设计基准
             // 把舞台画布临时钉成 720x1600（与 CgSettingsSmoke 同法），版式与屏宽解耦、可断言
@@ -134,6 +141,23 @@ public static class CgDialogSmoke
                   && Mathf.Abs(nameRt.anchoredPosition.y - 106f) < 0.5f, nameRt.anchoredPosition.ToString());
             Check("name-color", ColorClose(dlg.SpeakerText.color, new Color(0.898f, 0.663f, 0.827f)),
                   ColorUtility.ToHtmlStringRGB(dlg.SpeakerText.color));
+            /* 名字颜色真值 GetNameColor(charID,setClr) @0x216CFB8：
+             *   凯萨 charID=1 → (0.51,0.81,0.94)；10034 → (1,0.353,0.678)；10035 → (0.298,0.616,1)；
+             *   50009/10009 女孩 → #E5A9D3；其余角色号 → 纯白；setClr!=0 → BGR 自定义色。 */
+            Check("name-color-caesar", ColorClose(CgDialogUi.NameColorFor(1),
+                  new Color(0.51f, 0.81f, 0.94f)), ColorUtility.ToHtmlStringRGB(CgDialogUi.NameColorFor(1)));
+            Check("name-color-twin10034", ColorClose(CgDialogUi.NameColorFor(10034),
+                  new Color(1f, 0.353f, 0.678f)), ColorUtility.ToHtmlStringRGB(CgDialogUi.NameColorFor(10034)));
+            Check("name-color-twin10035", ColorClose(CgDialogUi.NameColorFor(10035),
+                  new Color(0.298f, 0.616f, 1f)), ColorUtility.ToHtmlStringRGB(CgDialogUi.NameColorFor(10035)));
+            Check("name-color-girl", ColorClose(CgDialogUi.NameColorFor(50009), CgDialogUi.NameColor)
+                  && ColorClose(CgDialogUi.NameColorFor(10009), CgDialogUi.NameColor),
+                  ColorUtility.ToHtmlStringRGB(CgDialogUi.NameColorFor(50009)));
+            Check("name-color-other-white", ColorClose(CgDialogUi.NameColorFor(12345), Color.white),
+                  ColorUtility.ToHtmlStringRGB(CgDialogUi.NameColorFor(12345)));
+            // setClr = BGR：0x0000FF00 的低字节=0x00(r) 次=0xFF(g) 再=0x00(b) → 绿（验证 r 取低字节）
+            Check("name-color-custom-bgr", ColorClose(CgDialogUi.NameColorFor(99999, 0x0000FF00),
+                  new Color(0f, 1f, 0f)), ColorUtility.ToHtmlStringRGB(CgDialogUi.NameColorFor(99999, 0x0000FF00)));
             Check("body-color-white", ColorClose(dlg.BodyText.color, Color.white),
                   ColorUtility.ToHtmlStringRGB(dlg.BodyText.color));
             Check("outline-on-text", dlg.BodyText.GetComponent<Outline>() != null
@@ -252,6 +276,16 @@ public static class CgDialogSmoke
                   dlg.LogCountText);
             Check("log-mask-alpha", Mathf.Abs(dlg.LogMaskAlpha - 0.784f) < 1e-3f, dlg.LogMaskAlpha);
             Check("log-voice-button", dlg.LogVoiceButtonCount >= 2, dlg.LogVoiceButtonCount);
+            /* 句间距真值：每块占一页固定 LOG_OBJ_Y_SIZE=450 高（CreateLogObj @0x2170D2C 的
+             * InfiniteScrollCtrl.Init(0x1C2,1)）。断言内容高度 = 句数×450，且块高 450。
+             * 旧实现按 preferredHeight+64 紧贴堆叠，此处会失败（内容高度远小于 句数×450）。 */
+            int rows2 = dlg.LogRowCount;
+            float contentH = dlg.LogContentRect != null ? dlg.LogContentRect.sizeDelta.y : -1f;
+            Check("log-row-pitch-450", rows2 > 0 && Mathf.Abs(contentH - rows2 * 450f) < 1f,
+                  $"rows={rows2} contentH={contentH:F1} expect={rows2 * 450f}");
+            float firstRowH = dlg.LogContentRect != null && dlg.LogContentRect.childCount > 0
+                ? ((RectTransform)dlg.LogContentRect.GetChild(0)).sizeDelta.y : -1f;
+            Check("log-entry-height-450", Mathf.Abs(firstRowH - 450f) < 1f, firstRowH);
             Canvas.ForceUpdateCanvases();
             RenderUi(stage, W, H, "log_panel", out var logPng);
             dlg.CloseLog();

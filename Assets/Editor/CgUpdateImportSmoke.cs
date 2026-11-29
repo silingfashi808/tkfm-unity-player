@@ -230,6 +230,12 @@ public static class CgUpdateImportSmoke
                 File.WriteAllBytes(Path.Combine(trBundles, OldBundle),
                     BuildTextDataBundle(projDir, OldBundle,
                         FakeTextData((1001, "旧台词一"), (1002, "旧台词二"))));
+                // 同步放一个 avgdata bundle（savg1001，安丝娜 50089 名字色=蓝 16751948），
+                // 用来回归 avgdata.json 的 nameClr 恒重写（字段不随 bundle CRC 变化而补不进旧文件）。
+                const string AvgBundle = "avgdata_assets_all_nameclr.bundle";
+                File.WriteAllBytes(Path.Combine(trBundles, AvgBundle),
+                    BuildTextAssetBundle(projDir, AvgBundle, "savg1001",
+                        FakeSavg(1001, 4, 5, 50089, 16751948)));
 
                 var trReport1 = new CgPipelineReport();
                 PumpPipeline(CgDevicePipeline.Run(trRoot, new CgPipelineOptions
@@ -298,6 +304,31 @@ public static class CgUpdateImportSmoke
                       $"{sc1.Count}条; 175182={(string)sc1["175182"] ?? "(缺失)"}");
                 Check("refresh.sc-keeps-old", (string)sc1["1001"] == "旧台词一",
                       (string)sc1["1001"] ?? "(缺失)");
+
+                // ---- avgdata.json 的 nameClr 恒重写（2026-11-29 实机 bug 回归）----
+                // 现场：设备旧 avgdata.json 无 nameClr（双胞胎/自定义说话人显示粉而非蓝）。
+                // 把基线产物剥成"旧版无 nameClr"，再跑一次管线——此时 avgdata bundle 未变，
+                // 旧实现 skipWrite=true 会整份跳过 avgdata.json → nameClr 永远补不进 → FAIL。
+                var avgPath = Path.Combine(trRoot, "avgdata.json");
+                var avgObj = JObject.Parse(File.ReadAllText(avgPath));
+                var s1 = avgObj["savg1001"] as JObject;
+                Check("refresh.nameclr.baseline",
+                      s1?["nameClr"] is JArray a0 && a0.Count == 1 && (int)a0[0] == 16751948,
+                      s1 == null ? "savg1001 缺失" : s1.ToString(Newtonsoft.Json.Formatting.None));
+                s1.Remove("nameClr");                       // 模拟旧版文件（无该字段）
+                File.WriteAllText(avgPath, avgObj.ToString(Newtonsoft.Json.Formatting.Indented));
+                var trReport3 = new CgPipelineReport();
+                PumpPipeline(CgDevicePipeline.Run(trRoot, new CgPipelineOptions
+                {
+                    SkipImages = true,
+                    Log = m => Debug.Log("[pipe] " + m),
+                }, trReport3));
+                Check("refresh.nameclr.run3.no-error", trReport3.Error == null,
+                      trReport3.Error ?? "");
+                var avg2 = JObject.Parse(File.ReadAllText(avgPath));
+                Check("refresh.nameclr-restored",
+                      avg2["savg1001"]?["nameClr"] is JArray a1 && a1.Count == 1 && (int)a1[0] == 16751948,
+                      avg2["savg1001"]?["nameClr"]?.ToString(Newtonsoft.Json.Formatting.None) ?? "(缺失)");
             }
             finally
             {
@@ -368,12 +399,18 @@ public static class CgUpdateImportSmoke
     /// </summary>
     static byte[] BuildTextDataBundle(string projDir, string bundleName, byte[] textData)
     {
+        return BuildTextAssetBundle(projDir, bundleName, "TextData_sc", textData);
+    }
+
+    /// <summary>通用：内部一个 TextAsset（assetName，无扩展名→.bytes）。返回带 1 字节前缀的 bundle。</summary>
+    static byte[] BuildTextAssetBundle(string projDir, string bundleName, string assetName, byte[] bytes)
+    {
         string outDir = Path.Combine(TMP, "bundle_build");
         Directory.CreateDirectory(outDir);
         if (Directory.Exists(projDir)) AssetDatabase.DeleteAsset(projDir);
         Directory.CreateDirectory(projDir);
-        string assetPath = projDir + "/TextData_sc.bytes";
-        File.WriteAllBytes(assetPath, textData);
+        string assetPath = projDir + "/" + assetName + ".bytes";
+        File.WriteAllBytes(assetPath, bytes);
         AssetDatabase.ImportAsset(assetPath, ImportAssetOptions.ForceSynchronousImport);
         try
         {
@@ -398,6 +435,26 @@ public static class CgUpdateImportSmoke
         finally
         {
             AssetDatabase.DeleteAsset(projDir);
+        }
+    }
+
+    /// <summary>造最小合法 savg 二进制（CgSavgParser 布局）：头部 4×u16（sid,bg,bgm,actorCnt=1）
+    /// + actorAy(u16) + evtCount(u16=0) + 尾部 dataVer=2 / particleCount=0 / actorClothAy(1B)
+    /// / actorNameClrAy(1×i32=nameClr)。让解析器产出 actors=[[cid,0]]、nameClr=[nameClr]。</summary>
+    static byte[] FakeSavg(int sid, int bg, int bgm, int charID, int nameClr)
+    {
+        using (var ms = new MemoryStream())
+        using (var w = new BinaryWriter(ms))
+        {
+            w.Write((ushort)sid); w.Write((ushort)bg); w.Write((ushort)bgm); w.Write((ushort)1);
+            w.Write((ushort)charID);   // actorAy[0]
+            w.Write((ushort)0);        // evtCount
+            w.Write(2);                // dataVer
+            w.Write((ushort)0);        // particleCount
+            w.Write((byte)0);          // actorClothAy[0]
+            w.Write(nameClr);          // actorNameClrAy[0]
+            w.Flush();
+            return ms.ToArray();
         }
     }
 

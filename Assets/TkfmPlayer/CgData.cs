@@ -60,6 +60,7 @@ namespace TkfmPlayer
         public class ScriptExtra
         {
             public int[][] actors = new int[0][];      // [charID, cloth]
+            public int[] nameClr = new int[0];         // actorNameClrAy：每 actor 的名字自定义色 BGR（0=无）
             public int[] particles = new int[0];       // effID[]
             public int initBg;                         // savg 头部 initBgPicID（TAvgData+0x16）
             public int initBgm;                        // savg 头部 initBgmID（TAvgData+0x18）
@@ -212,6 +213,11 @@ namespace TkfmPlayer
                         {
                             se.particles = new int[pt.Count];
                             for (int i = 0; i < pt.Count; i++) se.particles[i] = (int)pt[i];
+                        }
+                        if (o["nameClr"] is JArray ncl)
+                        {
+                            se.nameClr = new int[ncl.Count];
+                            for (int i = 0; i < ncl.Count; i++) se.nameClr[i] = (int)ncl[i];
                         }
                         se.initBg = (int?)o["initBg"] ?? 0;
                         se.initBgm = (int?)o["initBgm"] ?? 0;
