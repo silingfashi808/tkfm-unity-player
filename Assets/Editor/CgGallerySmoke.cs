@@ -160,6 +160,77 @@ public static class CgGallerySmoke
                     rPop.xMin - 1 <= rPSearch.xMin && rPSearch.xMax <= rPop.xMax + 1
                     && rPSearch.yMax <= rPop.yMax + 1,
                     $"popup {rPop.xMin:F0},{rPop.yMin:F0} {rPop.width:F0}x{rPop.height:F0} search {rPSearch.width:F0}x{rPSearch.height:F0}");
+
+            /* 2026-11-29：弹窗与角色图鉴 CgCharaGridUi 统一 —— 面板 660×1000、四节
+             *（分类→职业→属性→稀有度），CG 侧取不到值的档位灰禁：
+             *   稀有度 N（N 稀有度角色没有 CG）、分类 敌人/换装·双人·未归类（只有 spines[]，无 CG）。
+             * 分类「全部」= 默认态，「单人」= 等价全集（chars[] 214 人全为单人）。 */
+            Check("popup-panel-size-unified",
+                Mathf.Approximately(gallery.PopupPanelSize.x, 660f)
+                && Mathf.Approximately(gallery.PopupPanelSize.y, 1000f),
+                gallery.PopupPanelSize.ToString());
+            // 几何：四节 + 底部按钮全在面板内，且自上而下不重叠
+            //（分类 → 职业 → 属性 → 稀有度 → 恢复默认/确定）
+            {
+                var bs = gallery.PopupSectionBounds();
+                var panelB = bs.TryGetValue("Panel", out var pb) ? pb : default(Bounds);
+                string detail = "";
+                bool inside = true;
+                foreach (var kv in bs)
+                {
+                    if (kv.Key == "Panel") continue;
+                    if (kv.Value.min.y < panelB.min.y - 1f || kv.Value.max.y > panelB.max.y + 1f
+                        || kv.Value.min.x < panelB.min.x - 1f || kv.Value.max.x > panelB.max.x + 1f)
+                    {
+                        inside = false;
+                        detail += $"{kv.Key}[{kv.Value.min.y:F0}..{kv.Value.max.y:F0}] ";
+                    }
+                }
+                Check("popup-sections-inside-panel", inside, detail.Length > 0 ? detail : "all inside");
+                string[] chain = { "Bar_Category", "Row_Category", "Bar_Kind", "Row_Kind",
+                                   "Bar_Prop", "Row_Prop", "Bar_Rare", "RareRow" };
+                bool ordered = true;
+                float prev = float.MaxValue;
+                for (int i = 0; i < chain.Length; i++)
+                {
+                    if (!bs.TryGetValue(chain[i], out var b)) { ordered = false; detail += $"missing:{chain[i]} "; continue; }
+                    if (b.center.y >= prev) { ordered = false; detail += $"order:{chain[i]} "; }
+                    prev = b.center.y;
+                }
+                Check("popup-sections-ordered", ordered,
+                    detail.Length > 0 ? detail : "category→kind→prop→rare 自上而下");
+                if (bs.TryGetValue("RareRow", out var rr) && bs.TryGetValue("BtnReset", out var rb))
+                    Check("popup-rare-above-buttons", rr.min.y > rb.max.y + 1f,
+                        $"rareRow.bottom={rr.min.y:F0} btn.top={rb.max.y:F0}");
+            }
+            Check("popup-category-section",
+                gallery.PopupCategoryCount == 5 && gallery.ActiveCategory == "all"
+                && !gallery.CategoryDisabledOf("all") && !gallery.CategoryDisabledOf("solo")
+                && gallery.CategoryDisabledOf("enemy") && gallery.CategoryDisabledOf("twins")
+                && gallery.CategoryDisabledOf("unclassified"),
+                $"n={gallery.PopupCategoryCount} cat={gallery.ActiveCategory}");
+            Check("popup-rare-n-disabled", gallery.RarityDisabledOf(0) && !gallery.RarityDisabledOf(1),
+                $"n={gallery.RarityDisabledOf(0)} r={gallery.RarityDisabledOf(1)}");
+            var catSoloGo = GameObject.Find("Cat_solo");
+            var catSoloBtn = catSoloGo != null ? catSoloGo.GetComponent<UnityEngine.UI.Button>() : null;
+            var catEnemyGo = GameObject.Find("Cat_enemy");
+            Check("popup-cat-solo-button", catSoloBtn != null, catSoloGo != null ? catSoloGo.name : "null");
+            Check("popup-cat-enemy-disabled",
+                catEnemyGo != null && catEnemyGo.GetComponent<UnityEngine.UI.Button>() == null,
+                catEnemyGo != null ? catEnemyGo.name : "null");
+            if (catSoloBtn != null) catSoloBtn.onClick.Invoke();
+            Check("popup-cat-solo-keeps-all",
+                gallery.ActiveCategory == "solo" && gallery.StripCardCount == gallery.TotalCharacters,
+                $"cat={gallery.ActiveCategory} cards={gallery.StripCardCount}/{gallery.TotalCharacters}");
+            gallery.SelectCategory("enemy");         // 灰禁分类：直调也应被忽略
+            Check("popup-cat-disabled-ignored", gallery.ActiveCategory == "solo", gallery.ActiveCategory);
+            var catAllGo = GameObject.Find("Cat_all");
+            var catAllBtn = catAllGo != null ? catAllGo.GetComponent<UnityEngine.UI.Button>() : null;
+            if (catAllBtn != null) catAllBtn.onClick.Invoke();
+            Check("popup-cat-back-all",
+                gallery.ActiveCategory == "all" && gallery.StripCardCount == gallery.TotalCharacters,
+                $"cat={gallery.ActiveCategory} cards={gallery.StripCardCount}");
+
             gallery.CloseFilterPopup();
             Check("popup-closes", !gallery.IsFilterPopupOpen);
 
