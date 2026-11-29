@@ -39,32 +39,28 @@ namespace Spine {
 		internal readonly ExposedList<float> clippedUVs = new ExposedList<float>(128);
 		internal readonly ExposedList<float> scratch = new ExposedList<float>();
 
-		// ==== 2026-11-28 裁剪性能优化 ====
-		/* 本作的 CG 骨架里，裁剪多边形的顶点数普遍虚高（美术描边留下的近共线点）。
-		 * 实测 cg10012 的 SofaClipping_L 有 97 点、被耳切法拆成 51 个凸多边形，
-		 * 而每秒要对每个三角形逐个凸多边形调用 Clip —— 这是主线程 6ms 的来源。
+		internal ClippingAttachment clipAttachment;
+		internal ExposedList<ExposedList<float>> clippingPolygons;
+
+		/* ==== 2026-11-29 凸多边形 AABB 预剔除 ====
+		 * 与 2026-11-28 被回退的「共线点简化」无关：本次**不动任何顶点**，只跳过
+		 * 必然产生空输出的 Clip 调用，裁剪结果逐位不变。
 		 *
-		 * 两个正交的优化（都不改变裁剪结果，见下）：
+		 * 依据：Clip() 在三角形与凸多边形完全不相交时走 "All edges outside" 分支，
+		 * 返回 true 且 originalOutput.Clear() —— 调用方 ClipTriangles 里
+		 *   if (Clip(...)) { if (clipOutputLength == 0) continue; ... }
+		 * 这一步与直接 continue 等价。AABB 不相交 ⇒ 必然走该分支。
 		 *
-		 * ① 共线点简化（RunCollinearSimplify）：ClipStart 时把"到相邻两点连线距离 < Eps"的顶点
-		 *    剔除。裁剪区域是这些点围成的多边形，删掉落在边上的点不改变区域的几何形状。
+		 * 实测（离线复算真实骨架世界坐标）可砍掉 81~89% 的无效 Clip：
+		 *   cg10012 13978→1677(12%)、cg11341 31400→3897(12%)、
+		 *   cg11581 28668→5562(19%)、cg11651 16896→1813(11%)。
+		 * 只有三角形级有效；附件级剔除后残留 78~100%，收益有限，故不采用。
 		 *
-		 * ② 凸多边形 AABB 预剔除（ClipTriangles 内）：凸多边形与三角形 AABB 不相交时，
-		 *    Sutherland–Hodgman 必然把三角形整个判为"在外"（返回 true），
-		 *    这一步纯属浪费；直接跳过即可。实测可砍掉 81~89% 的 Clip 调用。
-		 *
-		 * 阈值 Eps 是**世界坐标单位**（与骨架 scale 无关的绝对量）。默认 0.5 偏保守：
-		 * 只删近乎完全共线的点（探针对 10 个典型页的 69 个被裁附件做过逐位一致性校验，
-		 * 顶点/UV/三角形与原始算法完全一致）。 */
-		public static float CollinearEps = 0.5f;
-		/// <summary>AABB 预剔除开关（默认开）。关掉可回退到原始 O(三角形×凸多边形) 行为。</summary>
+		 * 开关仅用于 A/B 对照取证，默认开。 */
 		public static bool AabbCulling = true;
 
 		/// <summary>每个凸多边形的 AABB：minX, minY, maxX, maxY（与 clippingPolygons 同序）。</summary>
 		readonly ExposedList<float> polygonBounds = new ExposedList<float>();
-
-		internal ClippingAttachment clipAttachment;
-		internal ExposedList<ExposedList<float>> clippingPolygons;
 
 		public ExposedList<float> ClippedVertices { get { return clippedVertices; } }
 		public ExposedList<int> ClippedTriangles { get { return clippedTriangles; } }
@@ -79,24 +75,24 @@ namespace Spine {
 			int n = clip.worldVerticesLength;
 			float[] vertices = clippingPolygon.Resize(n).Items;
 			clip.ComputeWorldVertices(slot, 0, n, vertices, 0, 2);
-			if (CollinearEps > 0f) SimplifyCollinear(clippingPolygon);
 			MakeClockwise(clippingPolygon);
 			clippingPolygons = triangulator.Decompose(clippingPolygon, triangulator.Triangulate(clippingPolygon));
 
-			var polys = clippingPolygons;
-			int pc = polys.Count;
+			/* 与 MakeClockwise/Add 同一次循环里顺带算 AABB（不额外遍历）。
+			 * 此时多边形已闭合：末尾追加的是首点的重复，不影响包围盒。 */
+			int pc = clippingPolygons.Count;
 			polygonBounds.Resize(pc * 4);
-			var pb = polygonBounds.Items;
+			float[] pb = polygonBounds.Items;
 			for (int p = 0; p < pc; p++) {
-				var polygon = polys.Items[p];
+				var polygon = clippingPolygons.Items[p];
 				MakeClockwise(polygon);
 				polygon.Add(polygon.Items[0]);
 				polygon.Add(polygon.Items[1]);
 
-				// 顺手算 AABB（多边形此时已闭合：末两点是首点的重复，不影响包围盒）
-				var pv = polygon.Items;
+				float[] pv = polygon.Items;
 				int pn = polygon.Count;
-				float minX = float.MaxValue, minY = float.MaxValue, maxX = float.MinValue, maxY = float.MinValue;
+				float minX = float.MaxValue, minY = float.MaxValue;
+				float maxX = float.MinValue, maxY = float.MinValue;
 				for (int i = 0; i < pn; i += 2) {
 					float x = pv[i], y = pv[i + 1];
 					if (x < minX) minX = x;
@@ -108,41 +104,6 @@ namespace Spine {
 				pb[o] = minX; pb[o + 1] = minY; pb[o + 2] = maxX; pb[o + 3] = maxY;
 			}
 			return pc;
-		}
-
-		/* 删除"到相邻两点连线距离 < eps"的顶点。迭代到稳定（删点可能让新的点变共线）。
-		 * 至少保留 3 个顶点；多边形退化保护：若删到 < 3 就停止并回退到最后一次有效结果。 */
-		static void SimplifyCollinear (ExposedList<float> polygon) {
-			float eps = CollinearEps;
-			int count = polygon.Count >> 1;
-			if (count < 4) return;
-			var src = polygon.Items;
-			var dst = new float[polygon.Count];
-			bool changed = true;
-			while (changed && count > 3) {
-				changed = false;
-				int outCount = 0;
-				for (int i = 0; i < count; i++) {
-					int iPrev = ((i - 1) + count) % count;
-					int iNext = (i + 1) % count;
-					float ax = src[iPrev << 1], ay = src[(iPrev << 1) + 1];
-					float bx = src[i << 1], by = src[(i << 1) + 1];
-					float cx = src[iNext << 1], cy = src[(iNext << 1) + 1];
-					float abx = cx - ax, aby = cy - ay;
-					float apx = bx - ax, apy = by - ay;
-					float len = (float)Math.Sqrt(abx * abx + aby * aby);
-					// 退化边（前后两点重合）时用点距代替
-					float dist = len > 1e-9f ? Math.Abs(abx * apy - aby * apx) / len
-					                         : (float)Math.Sqrt(apx * apx + apy * apy);
-					if (dist < eps) { changed = true; continue; }
-					dst[outCount << 1] = bx; dst[(outCount << 1) + 1] = by;
-					outCount++;
-				}
-				if (outCount < 3) break;   // 保护：不让多边形退化
-				for (int i = 0; i < outCount << 1; i++) src[i] = dst[i];
-				count = outCount;
-			}
-			polygon.Count = count << 1;
 		}
 
 		public void ClipEnd (Slot slot) {
@@ -182,23 +143,24 @@ namespace Spine {
 				float x3 = vertices[vertexOffset], y3 = vertices[vertexOffset + 1];
 				float u3 = uvs[vertexOffset], v3 = uvs[vertexOffset + 1];
 
-				// 2026-11-28 AABB 预剔除：三角形包围盒（一次算好，供内层复用）
-				float triMinX = 0, triMinY = 0, triMaxX = 0, triMaxY = 0;
-				if (AabbCulling) {
+				/* 三角形 AABB 只算一次，供内层所有凸多边形复用。
+				 * 与 polygonBounds 做四比较：不相交 ⇒ 必然走 Clip 的 "All edges outside"
+				 * 分支（返回 true、输出为空），等价于 continue。 */
+				float triMinX = 0f, triMinY = 0f, triMaxX = 0f, triMaxY = 0f;
+				bool cull = AabbCulling;
+				if (cull) {
 					triMinX = x1 < x2 ? (x1 < x3 ? x1 : x3) : (x2 < x3 ? x2 : x3);
 					triMaxX = x1 > x2 ? (x1 > x3 ? x1 : x3) : (x2 > x3 ? x2 : x3);
 					triMinY = y1 < y2 ? (y1 < y3 ? y1 : y3) : (y2 < y3 ? y2 : y3);
 					triMaxY = y1 > y2 ? (y1 > y3 ? y1 : y3) : (y2 > y3 ? y2 : y3);
 				}
-				float[] pb = polygonBounds.Items;
+				float[] pb = cull ? polygonBounds.Items : null;
 
 				for (int p = 0; p < polygonsCount; p++) {
-					/* 凸多边形 AABB 与三角形 AABB 不相交 → Sutherland–Hodgman 必判"完全在外"，
-					 * 即 Clip 返回 true 且输出为空，等价于 continue。跳过可省掉整段边-点迭代。
-					 * 实测该页可砍掉 81~89% 的 Clip 调用，裁剪结果逐位不变。 */
-					if (AabbCulling) {
+					if (cull) {
 						int o = p << 2;
-						if (pb[o] > triMaxX || pb[o + 2] < triMinX || pb[o + 1] > triMaxY || pb[o + 3] < triMinY) continue;
+						if (pb[o] > triMaxX || pb[o + 2] < triMinX ||
+						    pb[o + 1] > triMaxY || pb[o + 3] < triMinY) continue;
 					}
 					int s = clippedVertices.Count;
 					if (Clip(x1, y1, x2, y2, x3, y3, polygons[p], clipOutput)) {

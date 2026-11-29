@@ -23,6 +23,7 @@
 // 产物：persistentDataPath/perf_report.csv（逐帧）+ perf_summary.txt（分相汇总）。
 // 取回：adb exec-out run-as com.tkfm.cgplayer cat files/perf_report.csv > perf.csv
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -121,6 +122,93 @@ namespace TkfmPlayer
         bool actResolved;
         bool autoAct = true;        // cfg act=off 可关闭
 
+        // ==== snapdiff：视觉一致性取证（2026-11-28） ====
+        /* 同一冻结姿态、同一帧内，用 RenderTexture 离屏渲染两次（裁剪优化关/开各一次）。
+         * 首版用协程跨两帧抓屏，期间剧本相机补间（op26）在动，导致 99% 像素差异——
+         * 是抓帧方法错误，不是优化有视觉差异。v2 改为同帧同步双抓：
+         * 动画/相机/UI/打字机全部不动，唯一变量是 SkeletonClipping 的两个开关。
+         * 产出 persistentDataPath/snap_off.png 与 snap_on.png。 */
+        int snapStage = -1;         // -1=非 snap 相位；0=待执行；1=完成
+        int snapCount = 5;          // 每次 snapdiff 抓几个姿态（cfg snapcount=N）
+        // 本剧本 op16 会打开的目标页集合。预载阶段 stage.Page 已被赋值，只靠
+        // "Page != null && activeInHierarchy" 会在 op16 之前就放行（抓到上一页）。
+        readonly HashSet<string> expectedPages = new HashSet<string>();
+        RenderTexture snapRT;
+
+        /// <summary>把舞台相机依合成顺序渲到 RT 并读回像素。相机顺序：垫底清屏 → Bg → Cg → Ui。</summary>
+        Texture2D SnapNow()
+        {
+            int w = Screen.width, h = Screen.height;
+            if (snapRT == null) snapRT = new RenderTexture(w, h, 24, RenderTextureFormat.ARGB32);
+            string[] order = { "FitClearCamera", "BgCamera", "CgCamera", "UiCamera" };
+            var prevActive = RenderTexture.active;
+            foreach (var name in order)
+            {
+                Camera cam = null;
+                foreach (var c in stageCams) if (c != null && c.gameObject.name.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0) { cam = c; break; }
+                if (cam == null) continue;
+                var prevT = cam.targetTexture;
+                cam.targetTexture = snapRT;
+                cam.Render();
+                cam.targetTexture = prevT;
+            }
+            RenderTexture.active = snapRT;
+            var tex = new Texture2D(w, h, TextureFormat.RGB24, false);
+            tex.ReadPixels(new Rect(0, 0, w, h), 0, 0);
+            tex.Apply(false);
+            RenderTexture.active = prevActive;
+            return tex;
+        }
+
+        void SnapSave(string name, Texture2D tex)
+        {
+            var png = tex.EncodeToPNG();
+            UnityEngine.Object.Destroy(tex);
+            string path = Path.Combine(Application.persistentDataPath, name);
+            File.WriteAllBytes(path, png);
+            Debug.Log($"[perfprobe] snap saved {name} {png.Length / 1024}KB");
+        }
+
+        /// <summary>把骨架冻结到某条动画的指定时刻（不循环）。</summary>
+        void SnapFreezePoseAt(string actName, float t)
+        {
+            anim.enabled = false;
+            anim.state.ClearTracks();
+            // 动画名不存在就回落到第一条
+            if (anim.skeleton.Data.FindAnimation(actName) == null && anim.skeleton.Data.Animations.Count > 0)
+                actName = anim.skeleton.Data.Animations.Items[0].Name;
+            anim.state.SetAnimation(0, actName, false);
+            anim.state.Update(t);
+            anim.state.Apply(anim.skeleton);
+            anim.skeleton.UpdateWorldTransform();
+        }
+
+        /// <summary>采样计划：尽量分散到不同动画、不同时刻，覆盖更多姿态而非同一姿态重复。</summary>
+        List<(string act, float t)> BuildSnapPlan(int n)
+        {
+            var plan = new List<(string, float)>();
+            var data = anim.skeleton.Data;
+            var acts = new List<string>();
+            if (data.Animations.Count > 0) {
+                // 优先 pickedAct（顶点最多），其余按名字排序保证可复现
+                if (forcedAct.Length > 0 && data.FindAnimation(forcedAct) != null) acts.Add(forcedAct);
+                foreach (var a in data.Animations) if (a.Name != forcedAct) acts.Add(a.Name);
+            }
+            if (acts.Count == 0) acts.Add("Act_01");
+            // 时刻：在 (0, dur) 内取分散点，避开正好 0 与末尾（末帧常有断言/收尾姿态）
+            float[] frac = { 0.18f, 0.37f, 0.53f, 0.71f, 0.88f };
+            for (int i = 0; i < n; i++) {
+                string act = acts[i % acts.Count];
+                float dur = data.FindAnimation(act) != null ? data.FindAnimation(act).Duration : 2f;
+                float f = frac[i % frac.Length];
+                // 同一动画被采多次时错开时刻
+                int round = i / acts.Count;
+                if (round > 0) f = Mathf.Clamp01(f + 0.13f * round);
+                plan.Add((act, Mathf.Clamp(dur * f, 0.02f, Mathf.Max(0.03f, dur - 0.02f))));
+            }
+            return plan;
+        }
+
         // 其他
         int verts, submeshes, mats;
         string curAnimName = "-";
@@ -186,6 +274,18 @@ namespace TkfmPlayer
                 // 必须先把首页收掉：RequestScript 只驱动 Runner，不会替用户点"进入 CG"，
                 // 首页 Canvas 是全屏不透明面板，CG 会画在它后面 —— 屏幕上看不到，但 GPU 照画。
                 if (boot.Home != null && boot.Home.Visible) boot.Home.Hide();
+                // 先算出本剧本所有 op16 页，供"等真正切过去"门控使用
+                try
+                {
+                    var cmds = boot.Data != null ? boot.Data.LoadScript(scriptId) : null;
+                    if (cmds != null)
+                    {
+                        foreach (var k in CgRunner.AllCgPages(cmds)) expectedPages.Add(k);
+                        Debug.Log($"[perfprobe] expected pages ({expectedPages.Count}): {string.Join(",", expectedPages)}");
+                    }
+                }
+                catch (Exception e) { Debug.LogWarning("[perfprobe] collect pages failed: " + e.Message); }
+
                 boot.RequestScript(scriptId);
                 Debug.Log($"[perfprobe] RequestScript {scriptId}");
             }
@@ -212,6 +312,17 @@ namespace TkfmPlayer
                         if (clock.Elapsed.TotalSeconds > showTimeout) { Fail("page never shown", null); }
                         return;
                     }
+                    /* 【2026-11-28 修正】预载阶段 stage.Page 就已经被赋值（CgRunner 把本剧本
+                     * 所有 op16 页 Create 好放在缓存里），所以"Page != null && active" 在 op16
+                     * 之前也可能成立 —— 首轮批量取证就这样抓到了上一页，三个剧本全都抓到 cg10012。
+                     * 必须再校验：当前页 key 属于本剧本的 op16 页集合，且 Page 确实已显示。 */
+                    string curKey = stage.Page.Meta?.key;
+                    if (expectedPages.Count > 0 && !expectedPages.Contains(curKey))
+                    {
+                        if (clock.Elapsed.TotalSeconds > showTimeout)
+                            Fail($"expected page {string.Join("/", expectedPages)} but got {curKey}", null);
+                        return;   // 还没切到目标页
+                    }
                     CaptureRefs();
                     StartPhase(0);
                     return;
@@ -227,6 +338,49 @@ namespace TkfmPlayer
                 }
 
                 EnsureAct();
+
+                // snapdiff：同帧双抓，多姿态批量。每个姿态：冻结 → off 渲染读回 → on 渲染读回。
+                // 全程同一 Update 内完成多个姿态，动画/相机/UI/打字机零变量。
+                // 文件名 snap_<i>_off.png / snap_<i>_on.png，i 从 1 开始。
+                if (phases[phaseIdx] == "snapdiff")
+                {
+                    if (snapStage == 0)
+                    {
+                        /* 2026-11-29：只保留 AABB 预剔除（数学等价，不动顶点）。
+                         * off/on 两次渲染的唯一变量就是这个开关，用来做逐字节视觉取证。 */
+                        int n = Mathf.Clamp(snapCount, 1, 20);
+                        var plan = BuildSnapPlan(n);
+                        for (int i = 0; i < plan.Count; i++)
+                        {
+                            var (act, tt) = plan[i];
+                            SnapFreezePoseAt(act, tt);
+
+                            Spine.SkeletonClipping.AabbCulling = false;   // 关：原始行为
+                            anim.LateUpdate();
+                            SnapSave($"snap_{i + 1}_off.png", SnapNow());
+
+                            Spine.SkeletonClipping.AabbCulling = true;    // 开：预剔除
+                            anim.LateUpdate();
+                            SnapSave($"snap_{i + 1}_on.png", SnapNow());
+
+                            Debug.Log($"[perfprobe] snap {i + 1}/{plan.Count} act={act} t={tt:F3}");
+                        }
+                        Spine.SkeletonClipping.AabbCulling = true;        // 恢复默认
+                        anim.enabled = true;
+                        snapStage = 1;
+                        // 写一份清单供 PC 端核对姿态
+                        try {
+                            var sb = new StringBuilder();
+                            sb.AppendLine("page=" + (stage?.Page?.Meta?.key ?? "?"));
+                            for (int i = 0; i < plan.Count; i++) sb.AppendLine($"snap_{i+1} act={plan[i].act} t={plan[i].t:F4}");
+                            File.WriteAllText(Path.Combine(Application.persistentDataPath, "snap_manifest.txt"), sb.ToString(), new UTF8Encoding(false));
+                        } catch { }
+                        Debug.Log($"[perfprobe] snapdiff complete n={plan.Count}");
+                        EndPhase();
+                        return;
+                    }
+                    return;   // snap 相位不做采样计时
+                }
 
                 float t = (float)(clock.Elapsed.TotalSeconds - phaseT0);
                 if (!inSample && t >= warmup) { inSample = true; ResetSample(); }
@@ -610,6 +764,15 @@ namespace TkfmPlayer
                 case "cliptris":
                     SkeletonRenderer.PerfHooks.SkipClipTris = true;
                     break;
+                case "snapdiff":    // 视觉一致性取证：冻结姿态，off/on 各抓一张
+                    snapStage = 0;
+                    break;
+                case "aabboff":     // AABB 预剔除关（原始行为），用于 A/B 对照测收益
+                    Spine.SkeletonClipping.AabbCulling = false;
+                    break;
+                case "aabbon":
+                    Spine.SkeletonClipping.AabbCulling = true;
+                    break;
                 case "manualblank": // 手动驱动 + 相机全关：把 mesh 生成/上载从 GPU 争用里摘出来，
                                     // 若 mesh 耗时从 4ms 掉到亚毫秒，说明之前量到的是"GPU 没画完、
                                     // 驱动阻塞 glBufferSubData"的停等，不是 CPU 真的算了 4ms
@@ -706,6 +869,7 @@ namespace TkfmPlayer
                 SkeletonRenderer.PerfHooks.SkipClipTris = false;
                 SkeletonRenderer.PerfHooks.SkipMats = false;
                 SkeletonRenderer.PerfHooks.SkipTail = false;
+                Spine.SkeletonClipping.AabbCulling = true;   // 静态开关不属于 PerfHooks，单独复位
                 foreach (var r in pageRenderers) if (r != null) r.enabled = true;
                 for (int i = 0; i < stageCams.Count; i++)
                 {
@@ -795,6 +959,7 @@ namespace TkfmPlayer
                 {
                     case "script": scriptId = v; break;
                     case "showtimeout": float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out showTimeout); break;
+                    case "snapcount": int.TryParse(v, out snapCount); break;
                     case "fps": int.TryParse(v, out fps); break;
                     case "warmup": float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out warmup); break;
                     case "sample": float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out sample); break;
