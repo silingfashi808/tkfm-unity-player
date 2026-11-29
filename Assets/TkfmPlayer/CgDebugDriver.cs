@@ -178,8 +178,9 @@ namespace TkfmPlayer
                 if (boot == null) boot = UnityEngine.Object.FindObjectOfType<CgPlayerBootstrap>();
                 runner = boot != null ? boot.Runner : null;
 
-                // ---- 直接起播：只做一次，等 bootstrap 就绪 ----
-                if (CgDebugTweaks.StraightTo.Length > 0 && boot != null && boot.Data != null)
+                // ---- 直接起播：等 bootstrap 完全就绪（Gallery/Stage/Loading 都建好）----
+                if (CgDebugTweaks.StraightTo.Length > 0 && boot != null && boot.Data != null
+                    && boot.Runner != null && boot.Gallery != null)
                 {
                     if (startedScripts.Add("script:" + CgDebugTweaks.StraightTo))
                         StartStraight();
@@ -195,6 +196,9 @@ namespace TkfmPlayer
                 if (charaStage != 0) TickCharaViewer();
 
                 if (runner == null) return;
+
+                // ---- 起播兜底重试（见 TickStraightRetry 注释）----
+                if (CgDebugTweaks.StraightTo.Length > 0) TickStraightRetry();
 
                 // ---- 快进：起播后立即进入（只做一次，避免与用户操作打架）----
                 if (CgDebugTweaks.FastForward && !runner.fastForward && runner.IsPlaybackActive)
@@ -227,6 +231,8 @@ namespace TkfmPlayer
             }
         }
 
+        int straightRetryFrames;
+
         void StartStraight()
         {
             try
@@ -234,9 +240,31 @@ namespace TkfmPlayer
                 // 与 CgPerfProbe 走同一条生产链路：RequestScript → 预载 → ShowPage
                 if (boot.Home != null && boot.Home.Visible) boot.Home.Hide();
                 boot.RequestScript(CgDebugTweaks.StraightTo);
+                straightRetryFrames = 0;
                 Debug.Log($"[cgdebug] straight-to {CgDebugTweaks.StraightTo}");
             }
             catch (Exception e) { Debug.LogError("[cgdebug] straight-to failed: " + e); }
+        }
+
+        /* RequestScript 有可能在 bootstrap 尚未完全就绪时被调用而静默无效
+         * （Controller 建了但 Stage/Loading 链路还没接好）。这里做一次兜底重试：
+         * 发起后 3 秒仍未进入播放态，就再 RequestScript 一次，最多 3 次。 */
+        int straightRetries;
+        const int StraightRetryAfterFrames = 180;   // ~3s @60fps
+        const int StraightRetryMax = 3;
+
+        void TickStraightRetry()
+        {
+            if (CgDebugTweaks.StraightTo.Length == 0 || runner == null) return;
+            if (runner.IsPlaybackActive) { straightRetries = 0; straightRetryFrames = 0; return; }
+            if (straightRetries >= StraightRetryMax) return;
+
+            straightRetryFrames++;
+            if (straightRetryFrames < StraightRetryAfterFrames) return;
+            straightRetryFrames = 0;
+            straightRetries++;
+            Debug.LogWarning($"[cgdebug] straight-to 未进入播放态，重试 {straightRetries}/{StraightRetryMax}");
+            boot.RequestScript(CgDebugTweaks.StraightTo);
         }
 
         /* ---- 角色鉴赏直达 --------------------------------------------------------
