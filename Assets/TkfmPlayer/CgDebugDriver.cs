@@ -159,9 +159,11 @@ namespace TkfmPlayer
                     case "straightto":  CgDebugTweaks.StraightTo = on ? v : ""; break;
                     case "charaviewer":
                         /* 目标：直接打开角色鉴赏并停在该角色的 spine 展示页。
-                         * 值为 charID / cb 号（<100000）；0 或空 = 不启用。
-                         * 注意 cb 号与 charID 在本作里通常同号（CgActors 用 cb 当 charID），
-                         * 个别双人合并骨用 cb12001/13001 这类号，直接填该号即可。 */
+                         * 值为 cb 号（gallery.json 里 spines[].cb）；0 或空 = 不启用。
+                         * 列表真值是 spines[]（309 个有效 cb：solo 214 + enemy 88 +
+                         * twins 5 + unclassified 3），不是 chars[] 的 214 人 —— solo 角色上
+                         * charID 与 cb 同号，敌人/双人只有 cb。双人合并骨填 cb12001/13001 等。
+                         * 不要填页面号（cg10012 之类），鉴赏页按 cb 索引。 */
                         if (int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out var cid))
                             CgDebugTweaks.CharaViewerId = cid > 0 ? cid : 0;
                         break;
@@ -245,7 +247,7 @@ namespace TkfmPlayer
          * ShowChar 是私有的，公开入口有 SelectChar(id) / SelectIndex(i) / SelectTwins(cb)，
          * 三者都走 ShowChar，所以统一用 SelectChar —— 它内部 FindIndex 找一个 id 匹配的条目，
          * 双人条目（cb12001 等）也在 chars 里，因此 cb 号同样可直达。
-         * 若该 id 不在 chars（例如纯敌人/NPC 的 cb 不在 214 人名单），退化为"停在网格页"
+         * 若该 id 不在 chars（如 cb00000 占位或未收录的 bundle），退化为"停在网格页"
          * 并打日志说明，不做硬失败。 */
         int charaStage;           // 0=待 Open  1=已 Open，等 chars 就绪  2=完成
         int charaWaitFrames;
@@ -297,7 +299,10 @@ namespace TkfmPlayer
 
             // 页面可见即可选中；chars 未填充时 SelectChar 内部会打"列表没有 id"并忽略，
             // 所以这里先尝试，失败就下一帧再来（最多到超时）。
-            if (v.SelectedId != want) v.SelectChar(want);
+            // 注意 SelectChar 失败时会打一条日志，每帧重试会刷屏 —— 用降频重试规避：
+            // 前 30 帧每帧试（覆盖 Open 分帧期），之后每 30 帧试一次。
+            bool chargeTry = charaWaitFrames <= 30 || (charaWaitFrames % 30 == 0);
+            if (v.SelectedId != want && chargeTry) v.SelectChar(want);
 
             if (v.SelectedId == want && v.SpineLoaded) { charaStage = 0; return true; }
 
