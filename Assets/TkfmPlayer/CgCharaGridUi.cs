@@ -15,9 +15,14 @@
 // 卡片（gallery/ui/ 游戏解包图形，LoadTex = CgGallery 同款 File.ReadAllBytes+LoadImage）。
 // 2026-11-25 全部换成 prefab 序列化真值（uis.bundle UI_TestPlayList / UI_Material 的
 // Sample1..7 —— 与"角色图鉴"截图同一卡面构成，截图逐项实测吻合）：
-//   Background = Battlebak_001 238×700（卡底板，占位态就是它）；
+//   Background = Battlebak_00<prop> 242×710 —— **按属性取色**（2026-11-29 修：此前固定
+//   001=火色，用户报"所有缩略图背景都是红的"）：001 火/002 水/003 风/004 光/005 暗
+//   与 Character_C.prop 1..5 一一对应；prop=0（无属性）**不铺底**（用户口径）；
+//   006 是中性灰备用、本页未用。素材 gallery/ui/card_frame[_2..5].png。
 //   MainTexture（立绘 portrait gallery/chars/<id>.png 256×512）= 220×698 居中，
-//   横比拉伸（同游戏做法，RawImage 无 preserveAspect）；
+//   横比拉伸（同游戏做法，RawImage 无 preserveAspect）；portrait 为空的条目
+//   （charpics 里根本没有该 id 的图，见 work/out/角色鉴赏四项修复_2026-11-29.md §3b）
+//   不再用 spine 现烤凑图，卡面直接写 "NO IMAGE"（2026-11-29 用户口径）；
 //   Line = card_deco.png（UIbak_046a 248×806 银色尖角框）居中——比底板宽 5、高 53，
 //   上下菱形尖角悬出底板之外（此前把银框拉成 cell+8×cell，比例变形、尖角不悬出）；
 //   Type1/Type2（属性/职业菱形 UIicon_013..017 / UIicon_008..012）= 100×100
@@ -36,8 +41,9 @@
 //
 // 筛选与搜索弹窗：自 CgGallery.BuildPopup/SectionBar/BuildIconSection/UpdateDlgStates
 //   自包含复制（不改图鉴本体）——UIbak_039 面板 + 顶部搜索框（实时生效，运行时
-//   0.18s 去抖 / edit-mode 同步生效）+ 职业/属性/稀有度三节 AND 筛选（点选即刷，
-//   N 灰显）+ 恢复默认/确定 + UIbtn_029 菱形 X；入口按钮（dlg_btn_cancel 白底 +
+//   0.18s 去抖 / edit-mode 同步生效）+ 分类/职业/属性/稀有度四节 AND 筛选（点选即刷；
+//   稀有度 N 可选 —— 敌人/NPC 段大量 rare=0 条目；2026-11-29 修"弹窗一打开 N 就亮"：
+//   轴是否生效另存 rarityOn，默认全不选中）+ 恢复默认/确定 + UIbtn_029 菱形 X；入口按钮（dlg_btn_cancel 白底 +
 //   思源宋体 Heavy 深字 #13101F）在网格右上角，文案带当前生效筛选数。
 //   搜索口径与 CgGallery.FilteredChars/CgMatch 逐字段同构：角色字段
 //   name/jp/short/三组 label，或 cgs[] 的 title/script/cast 任一命中
@@ -134,16 +140,25 @@ namespace TkfmPlayer
         // 换算 720×1600（×0.5797 / ×0.5952）：高 74、距顶 166.6、指示条高 3.6。
         // 本页 5 个标签（全部/单人/敌人换装/双人/未归类），真值只有 3 个 → 横向等距压缩
         // （既定决策）：可用宽 = 720 − 2×24 − 24 = 648，5 槽步进 129.6；热区 = 整槽矩形。
-        const float TabBarTop = 166.6f;              // 标签中心距顶（280×0.5952；截图实测 281.8 设计）
+        // 【2026-11-29 修：顶部大面积空白】真值 166.6 是游戏那个"有货币条/标题区"的页面
+        // 位置；本页顶栏只有返回/标题/筛选（y 18..84），照搬真值的绝对位置就在 84..338
+        // 之间留下 254px 纯背景（2026-11-28 截图逐行实测：82..151 与 204..337 两段全空，
+        // 卡片首行从 y=338 才开始）。现按"标签紧跟顶栏、网格紧跟标签"重排：
+        //   TabBarTop 166.6 → 138（文字中心，标签上沿 101，距返回按钮下沿 84 留 17px）；
+        //   网格 offsetMax 只让出 TabBarBandH（旧式再叠一次 HeaderH = 重复扣 104px，是空白主因）。
+        // → 首行卡顶从 y≈338 提到 ≈197（收回约 141px ≈ 屏高 8.8%）。
+        const float TabBarTop = 138f;                // 标签中心距顶（原真值 166.6，见上）
         const float TabH = 74f;                      // 128×0.5797…
         const float TabBarSide = 24f;                // 两侧留白
-        // 右侧无需再让位：筛选按钮在顶栏带内（y=-20..-84），标签栏在 y=166.6，
+        // 右侧无需再让位：筛选按钮在顶栏带内（y=-20..-84），标签栏在 y=138，
         // 纵向完全不重叠（2026-11-26 截图核对）。原先让 92px 导致 5 槽被压到 114/槽。
         const float TabBarRightPad = 24f;
         const float TabHitGutter = 4f;               // 热区宽 = 槽位步进 − 4（相邻热区留 4px 缝）
         const float TabUnderH = 3.6f;                // Back/Now 指示条 6×0.5952
-        /// <summary>标签栏占的竖向带宽（顶栏下沿 → 网格上沿）：TabBarTop + TabH/2 + 余量。</summary>
-        const float TabBarBandH = TabBarTop + TabH * 0.5f + 12f;
+        /// <summary>标签栏占的竖向带宽（屏幕顶 → 网格上沿）：TabBarTop + TabH/2 + 余量。
+        /// 【2026-11-29】这是**绝对**量（从屏幕顶算），网格 offsetMax 直接用它，
+        /// 不要再加 HeaderH（旧式 `HeaderH + TabBarBandH` 把 104px 的顶栏带算了两遍）。</summary>
+        const float TabBarBandH = TabBarTop + TabH * 0.5f + 8f;   // 138 + 37 + 8 = 183
         const int Columns = 4;                       // 一排 4 卡
         const float CellW = 116f;                    // 槽位 200 × 0.5797（4×116+3×47.6+39+39=720 恰好铺满）
         const float CellH = 417f;                    // 槽位 720 × 0.5797
@@ -184,6 +199,12 @@ namespace TkfmPlayer
         string galleryRoot;
         readonly List<CharEntry> chars = new List<CharEntry>();
         int activeElement, activeRarity, activeKind;
+        // 【2026-11-29 修：稀有度默认选中 N】稀有度 N 的真实值就是 0，而 activeRarity == 0
+        // 一直被当作"该轴不筛"的哨兵 → 弹窗一打开 N 就被点亮（用户报的 bug）。
+        // 现用独立布尔区分两件事：rarityOn = 该轴是否生效，activeRarity = 生效时的档位
+        //（0 = N / 1 = R / 2 = SR / 3 = SSR）。其余三轴（属性/职业/分类）的值域不含 0，
+        // 不需要这层区分。
+        bool rarityOn;
         string query = "";
         // 分类标签（2026-11-26）："" = 全部。与筛选弹窗的分类节双向同步。
         string activeCategory = CategoryAll;
@@ -208,6 +229,10 @@ namespace TkfmPlayer
         readonly Dictionary<int, RawImage> stripPics = new Dictionary<int, RawImage>();   // id → 立绘槽
         readonly Dictionary<int, string> stripPortrait = new Dictionary<int, string>();
         bool built;
+        int noImageCards;                            // 本次重建里"无缩略图 → NO IMAGE"的卡数（冒烟用）
+        // 卡底板真值（冒烟断言用）：id → Battlebak 文件名（"" = 无属性不铺底）、是否启用
+        readonly Dictionary<int, string> cardBackFiles = new Dictionary<int, string>();
+        readonly Dictionary<int, bool> cardBackEnabled = new Dictionary<int, bool>();
 
         // ---- P1 缩略图分批装载（竖向窗口）
         // 【2026-11-26 复用】已解码贴图移到共享仓库 CgThumbStore（与 CG 图鉴同一份）：
@@ -252,9 +277,24 @@ namespace TkfmPlayer
         public int ThumbTexCount => stripPortrait.Keys.Count(id => thumbStore != null && thumbStore.Has(id));
         public int ThumbPending => thumbQueue.Count;
         public int CardsWithTexture => stripPics.Count(kv => kv.Value != null && kv.Value.texture != null);
+        /// <summary>当前结果里标了 NO IMAGE 的卡数（2026-11-29：charpics 无源的条目不再凑图）。</summary>
+        public int NoImageCards => noImageCards;
+        /// <summary>该卡用的底板文件（"" = 无属性、不铺底；不在当前结果为 null）。</summary>
+        public string CardBackFileOf(int id) => cardBackFiles.TryGetValue(id, out var f) ? f : null;
+        /// <summary>该卡的底板 Image 是否启用（无属性 = false）。</summary>
+        public bool CardBackEnabledOf(int id) => cardBackEnabled.TryGetValue(id, out var b) && b;
         public int ActiveElement => activeElement;
         public int ActiveRarity => activeRarity;
         public int ActiveKind => activeKind;
+        /// <summary>稀有度轴是否生效（2026-11-29：与 activeRarity 分开 —— N=0 时两者才能区分）。
+        /// 断言"默认无选择"用它是 false + RareToggleSelected 全 false。</summary>
+        public bool RarityFilterActive => rarityOn;
+        /// <summary>该档稀有度按钮当前是否高亮（冒烟断言默认态 = 全 false）。</summary>
+        public bool RareToggleSelected(int value)
+        {
+            var t = dlgRare.Find(x => x.value == value);
+            return t != null && !t.disabled && rarityOn && t.value == activeRarity;
+        }
         public string Query => query;
         // ---- 分类页只读钩子（2026-11-26 冒烟断言）
         public string ActiveCategory => activeCategory;
@@ -551,13 +591,28 @@ namespace TkfmPlayer
             sv.transform.SetParent(root.transform, false);
             var srt = (RectTransform)sv.transform;
             Stretch(srt);
-            srt.offsetMax = new Vector2(0, -(HeaderH + TabBarBandH));   // 让出标签栏
+            // 【2026-11-29】只让出标签栏带宽（TabBarBandH 已是从屏幕顶算的绝对量；
+            // 旧式 `-(HeaderH + TabBarBandH)` 把顶栏带重复算了 104px，是顶部大空白主因）。
+            srt.offsetMax = new Vector2(0, -TabBarBandH);
             scroll = sv.GetComponent<ScrollRect>();
             var vp = new GameObject("Viewport", typeof(RectTransform), typeof(RectMask2D));
             vp.transform.SetParent(sv.transform, false);
             viewportRt = (RectTransform)vp.transform;
             Stretch(viewportRt);
-            vp.AddComponent<CanvasRenderer>();
+            /* 【2026-11-29 修：上下滑动不跟手】
+             * 症状 = "要滑好几下才响应"。根因是**可拖拽表面只有卡片本身**：
+             *   ScrollRect 的拖拽事件靠射线命中的 Graphic 沿父链冒泡，落点是卡片槽位的
+             *   Image（116×417）—— 列距 47.6、行距 58、四周 padding 39 全是空档，
+             *   命中空档时射线打到 GridRoot 的全屏底图（在 ScrollRect **之外**）→
+             *   事件根本到不了 ScrollRect → 这次滑动被吞。银框 Deco 是 144 宽且
+             *   raycastTarget=false，视觉上卡更宽，可拖区域却更窄，空档率实测 ≈26%。
+             * 修法 = 给 Viewport 铺一张全屏透明 Raycast 图（alpha=0 也吃射线，uGUI 不看
+             * alpha），它在本层最底（Content 之后建 ⇒ 卡片仍优先命中），于是视口内
+             * 任何位置起手都能冒泡到 ScrollRect。
+             */
+            var vpImg = vp.AddComponent<Image>();      // 自带 CanvasRenderer（RectMask2D 亦已满足）
+            vpImg.color = new Color(0f, 0f, 0f, 0f);
+            vpImg.raycastTarget = true;
             contentRt = new GameObject("Content", typeof(RectTransform), typeof(GridLayoutGroup), typeof(ContentSizeFitter)).GetComponent<RectTransform>();
             contentRt.SetParent(viewportRt, false);
             contentRt.anchorMin = new Vector2(0, 1); contentRt.anchorMax = new Vector2(1, 1);
@@ -579,6 +634,11 @@ namespace TkfmPlayer
             scroll.movementType = ScrollRect.MovementType.Elastic;
             scroll.scrollSensitivity = 40;
             scroll.inertia = true;
+            // 【2026-11-29】惯性手感：默认 decelerationRate=0.135 衰减偏快，310 条（≈78 行、
+            // 内容高 ≈3.7 万）甩一下只走半屏，用户体感就是"滑不动/要滑好几下"。
+            // 0.07 = 阻尼更慢、单次甩动行程约 2 倍；elasticity 收紧避免端头回弹过大。
+            scroll.decelerationRate = 0.07f;
+            scroll.elasticity = 0.12f;
 
             emptyGo = NewText("Empty", root.transform, font, 28, EmptyColor, TextAnchor.MiddleCenter).gameObject;
             var ert = (RectTransform)emptyGo.transform;
@@ -787,6 +847,9 @@ namespace TkfmPlayer
             cardChoices.Clear();
             stripPics.Clear();
             stripPortrait.Clear();
+            noImageCards = 0;
+            cardBackFiles.Clear();
+            cardBackEnabled.Clear();
             // 队列里的 id 属于上一批过滤结果，重建时一并丢掉（贴图缓存保留，命中即秒出）
             thumbQueue.Clear();
             thumbQueued.Clear();
@@ -830,7 +893,12 @@ namespace TkfmPlayer
             }
             cardFrames[id] = fimg;
 
-            // 底板 Battlebak_001 238×700（→138×406），居中（横向溢出槽位，同游戏）
+            // 底板 Battlebak_00<prop> 242×710（→138×406），居中（横向溢出槽位，同游戏）。
+            // 【2026-11-29 修用户报"缩略图背景全是红的"】底板不是单张：uis.bundle 里
+            // Battlebak_001..005 是五个属性的配色（实测主色 火(224,80,62)/水(102,163,224)/
+            // 风(104,196,112)/光(233,158,79)/暗(134,97,208)），与 Character_C.prop 1..5
+            // 一一对应；此前所有卡都固定用 001（=火色）→ 全红。Battlebak_006 是中性灰，
+            // 本页不用：用户口径"无属性的角色不填充背景" ⇒ prop=0 直接不铺底板。
             var backGo = new GameObject("Back", typeof(RectTransform), typeof(Image));
             backGo.transform.SetParent(rt, false);
             var brt = (RectTransform)backGo.transform;
@@ -839,9 +907,22 @@ namespace TkfmPlayer
             brt.sizeDelta = new Vector2(CardBackW, CardBackH);
             brt.anchoredPosition = Vector2.zero;
             var bimg = backGo.GetComponent<Image>();
-            var bsp = LoadSpritePlain("gallery/ui/card_frame.png");
-            if (bsp != null) bimg.sprite = bsp;
             bimg.raycastTarget = false;
+            if (c.element >= 1 && c.element <= 5)
+            {
+                var bsp = LoadSpritePlain("gallery/ui/" + CardFrameFile(c.element));
+                if (bsp == null) bsp = LoadSpritePlain("gallery/ui/card_frame.png");   // 缺素材回退火色
+                if (bsp != null) bimg.sprite = bsp;
+                bimg.color = Color.white;
+                cardBackFiles[id] = CardFrameFile(c.element);
+                cardBackEnabled[id] = true;
+            }
+            else
+            {
+                bimg.enabled = false;                 // 无属性（prop=0）：不填充背景
+                cardBackFiles[id] = "";
+                cardBackEnabled[id] = false;
+            }
 
             // 立绘 MainTexture 220×698（→128×405）居中；贴图分批：同步直通即解，
             // 运行时先占位色/底板
@@ -873,6 +954,10 @@ namespace TkfmPlayer
             var dsp = LoadSpritePlain("gallery/ui/card_deco.png");
             if (dsp != null) dimg.sprite = dsp;
             dimg.raycastTarget = false;
+
+            // 【2026-11-29】无缩略图的条目（charpics 里根本没有该 id 的立绘）不再用 spine
+            // 渲染凑图 —— 用户口径：直接标"缺图"，卡面写 NO IMAGE。
+            if (string.IsNullOrEmpty(c.portrait)) { BuildNoImageHint(rt); noImageCards++; }
 
             // 属性菱形 Type1：100×100 @ y=+330（→58 @ y=191），嵌银框上插座
             var propTex = LoadTex("gallery/ui/prop_" + c.element + ".png");
@@ -924,6 +1009,26 @@ namespace TkfmPlayer
             cimg.raycastTarget = false;
             choice.SetActive(false);
             cardChoices[id] = choice;
+        }
+
+        /// <summary>属性 → 卡底文件名（Battlebak_001..005；prop=1 沿用 card_frame.png 旧名）。</summary>
+        static string CardFrameFile(int prop) =>
+            prop <= 1 ? "card_frame.png" : "card_frame_" + prop + ".png";
+
+        static readonly Color NoImageColor = new Color(0.80f, 0.80f, 0.86f, 0.90f);
+
+        /// <summary>缺图卡面标记（不参与射线，点卡照旧进鉴赏页）。</summary>
+        void BuildNoImageHint(RectTransform cardRt)
+        {
+            var t = NewText("NoImage", cardRt, font, 20, NoImageColor, TextAnchor.MiddleCenter);
+            var trt = (RectTransform)t.transform;
+            trt.anchorMin = new Vector2(0.5f, 0.5f); trt.anchorMax = new Vector2(0.5f, 0.5f);
+            trt.pivot = new Vector2(0.5f, 0.5f);
+            trt.sizeDelta = new Vector2(PortraitW - 6, 56);
+            trt.anchoredPosition = new Vector2(0f, -18f);
+            t.text = "NO IMAGE";
+            t.fontStyle = FontStyle.Bold;
+            t.horizontalOverflow = HorizontalWrapMode.Overflow;
         }
 
         /// <summary>选中态刷新（viewer 换角色/回网格时同步；-1 = 无）。</summary>
@@ -1061,14 +1166,14 @@ namespace TkfmPlayer
         }
 
         /// <summary>首可见卡序号（竖向：按 ScrollRect 归一化位置换算，1 = 顶）。不依赖
-        /// 每帧布局尺寸，viewport 尺寸拿不到时按 1600−HeaderH 兜底（编辑态安全）。</summary>
+        /// 每帧布局尺寸，viewport 尺寸拿不到时按 1600−TabBarBandH 兜底（编辑态安全）。</summary>
         int FirstVisibleCardIndex()
         {
             if (stripVis == null || stripVis.Count == 0) return 0;
             int total = stripVis.Count;
             int rows = Mathf.CeilToInt(total / (float)Columns);
             float viewH = viewportRt != null && viewportRt.rect.height > 1f
-                ? viewportRt.rect.height : (ViewH - HeaderH);
+                ? viewportRt.rect.height : (ViewH - TabBarBandH);
             int visibleRows = Mathf.Max(1, Mathf.CeilToInt(viewH / (CellH + GapY)));
             int maxFirstRow = Mathf.Max(0, rows - visibleRows);
             float norm = scroll != null ? Mathf.Clamp01(scroll.verticalNormalizedPosition) : 1f;
@@ -1092,7 +1197,7 @@ namespace TkfmPlayer
             {
                 if (activeCategory != CategoryAll && c.category != activeCategory) continue;
                 if (activeElement != 0 && c.element != activeElement) continue;
-                if (activeRarity != 0 && c.rarity != activeRarity) continue;
+                if (rarityOn && c.rarity != activeRarity) continue;
                 if (activeKind != 0 && c.kind != activeKind) continue;
                 if (q.Length == 0) { list.Add(c); continue; }
                 if (Norm(c.name).Contains(q) || Norm(c.shortName).Contains(q)
@@ -1126,7 +1231,7 @@ namespace TkfmPlayer
             {
                 if (activeCategory != CategoryAll && c.category != activeCategory) continue;
                 if (axis != "element" && activeElement != 0 && c.element != activeElement) continue;
-                if (axis != "rarity" && activeRarity != 0 && c.rarity != activeRarity) continue;
+                if (axis != "rarity" && rarityOn && c.rarity != activeRarity) continue;
                 if (axis != "kind" && activeKind != 0 && c.kind != activeKind) continue;
                 n++;
             }
@@ -1143,11 +1248,11 @@ namespace TkfmPlayer
                 // 依次尝试放开某一个轴
                 if (activeKind != 0 && CountWith("kind", 0) > 0) { activeKind = 0; continue; }
                 if (activeElement != 0 && CountWith("element", 0) > 0) { activeElement = 0; continue; }
-                if (activeRarity != 0 && CountWith("rarity", 0) > 0) { activeRarity = 0; continue; }
+                if (rarityOn && CountWith("rarity", 0) > 0) { rarityOn = false; activeRarity = 0; continue; }
                 // 单轴都救不回来（分类本身为空）
                 if (activeKind != 0) { activeKind = 0; continue; }
                 if (activeElement != 0) { activeElement = 0; continue; }
-                if (activeRarity != 0) { activeRarity = 0; continue; }
+                if (rarityOn) { rarityOn = false; activeRarity = 0; continue; }
                 return;
             }
         }
@@ -1179,6 +1284,8 @@ namespace TkfmPlayer
         public void ApplyFilter(int element, int rarity, int kind, string q, string category)
         {
             activeElement = element; activeRarity = rarity; activeKind = kind;
+            // 0 在这里沿用旧语义 = 不筛稀有度（N 档请用 ApplyRarityFilter(0, true) 直调）
+            rarityOn = rarity > 0;
             if (!string.IsNullOrEmpty(category)) { activeCategory = category; SyncCategoryTabs(); }
             query = q ?? "";
             dirty = false;
@@ -1190,11 +1297,23 @@ namespace TkfmPlayer
             Refresh();
         }
 
+        /// <summary>稀有度轴直调（含 N=0 这一档）：ApplyFilter 的 rarity 参数 0 表示"不筛"，
+        /// 与 N 的值同为 0，故 N 只能从这里显式指定。on=false = 清空该轴。</summary>
+        public void ApplyRarityFilter(int rarity, bool on)
+        {
+            rarityOn = on;
+            activeRarity = on ? rarity : 0;
+            UpdateDlgStates();
+            UpdateFilterBtnLabel();
+            Refresh();
+        }
+
         /// <summary>复位到全量视图（分类=全部 + 三轴清空 + 搜索清空）。与弹窗「恢复默认」同义，
         /// 供 viewer 回网格页/冒烟用。</summary>
         public void ResetAllFilters()
         {
             activeElement = activeRarity = activeKind = 0;
+            rarityOn = false;
             activeCategory = CategoryAll;
             query = "";
             dirty = false;
@@ -1353,7 +1472,9 @@ namespace TkfmPlayer
                     var vv = value;
                     b2.onClick.AddListener(() =>
                     {
-                        activeRarity = activeRarity == vv ? 0 : vv;
+                        // N=0 与"不筛"共用 0 → 必须看 rarityOn（2026-11-29 修"默认选中 N"）
+                        if (rarityOn && activeRarity == vv) { rarityOn = false; activeRarity = 0; }
+                        else { rarityOn = true; activeRarity = vv; }
                         AfterPopupToggle();
                     });
                 }
@@ -1515,6 +1636,7 @@ namespace TkfmPlayer
         void ResetFilters()
         {
             activeElement = activeRarity = activeKind = 0;
+            rarityOn = false;
             activeCategory = CategoryAll;        // 分类一并回「全部」——否则"恢复默认"仍被分类卡住
             SyncCategoryTabs();
             suppressSearchEvent = true;
@@ -1551,7 +1673,8 @@ namespace TkfmPlayer
             UpdateGroup(dlgProp, activeElement);
             foreach (var t in dlgRare)
             {
-                bool sel = t.value == activeRarity;
+                // 默认态（rarityOn=false）任何一档都不亮 —— N 的值是 0，不能拿 0 当"没选"比对
+                bool sel = rarityOn && !t.disabled && t.value == activeRarity;
                 if (t.icon != null)
                     t.icon.color = sel ? Color.white : new Color(0.72f, 0.70f, 0.76f, 0.85f);
                 if (t.bg != null)
@@ -1588,7 +1711,7 @@ namespace TkfmPlayer
             if (filterBtnLabel == null) return;
             int n = 0;
             if (activeElement != 0) n++;
-            if (activeRarity != 0) n++;
+            if (rarityOn) n++;
             if (activeKind != 0) n++;
             if (activeCategory != CategoryAll) n++;
             if (!string.IsNullOrEmpty(query)) n++;
@@ -1618,6 +1741,32 @@ namespace TkfmPlayer
         // ================================================================ 测试/诊断接口
 
         public float GridNormalizedPos => scroll != null ? scroll.verticalNormalizedPosition : -1f;
+
+        // ---- 版式/命中面只读钩子（2026-11-29，冒烟用）
+        /// <summary>网格视口上沿距屏幕顶（画布单位）。旧版因重复扣 HeaderH 是 319.6，
+        /// 现为 TabBarBandH（183）。断言"顶部无谓空白"直接钉这个数。</summary>
+        public float GridViewportTop
+        {
+            get
+            {
+                var sv = scroll != null ? scroll.transform as RectTransform : null;
+                return sv != null ? -sv.offsetMax.y : -1f;
+            }
+        }
+
+        /// <summary>视口是否有可接受射线的全屏 Graphic（拖拽命中面真值：
+        /// 缺它时列距/行距/padding 的空档滑动会被 GridRoot 底图吃掉，见 BuildUi 注释）。</summary>
+        public bool ScrollHitSurface
+        {
+            get
+            {
+                var g = viewportRt != null ? viewportRt.GetComponent<UnityEngine.UI.Graphic>() : null;
+                return g != null && g.raycastTarget;
+            }
+        }
+
+        /// <summary>滚动惯性/回弹参数（冒烟断言手感口径）。</summary>
+        public float ScrollDecelerationRate => scroll != null ? scroll.decelerationRate : -1f;
 
         /// <summary>冒烟专用：清空缩略图缓存（含"缺失"标记、队列与卡上引用），
         /// 用于断言分批路径真的在解码。
@@ -1655,7 +1804,7 @@ namespace TkfmPlayer
             if (scroll == null || stripVis == null || stripVis.Count == 0) return -1;
             int total = stripVis.Count;
             int rows = Mathf.CeilToInt(total / (float)Columns);
-            float viewH = viewportRt != null && viewportRt.rect.height > 1f ? viewportRt.rect.height : (ViewH - HeaderH);
+            float viewH = viewportRt != null && viewportRt.rect.height > 1f ? viewportRt.rect.height : (ViewH - TabBarBandH);
             int visibleRows = Mathf.Max(1, Mathf.CeilToInt(viewH / (CellH + GapY)));
             int maxFirstRow = Mathf.Max(0, rows - visibleRows);
             int firstRow = Mathf.Clamp(firstCardIndex / Columns, 0, maxFirstRow);

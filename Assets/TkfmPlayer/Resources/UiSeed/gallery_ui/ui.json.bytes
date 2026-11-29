@@ -185,6 +185,38 @@
    "h": 710,
    "pathId": -4474703042838459280
   },
+  "card_frame_2": {
+   "file": "card_frame_2.png",
+   "name": "Battlebak_002",
+   "atlas": "UI_Battle_O_rgb",
+   "w": 242,
+   "h": 710,
+   "pathId": -8891748501461771294
+  },
+  "card_frame_3": {
+   "file": "card_frame_3.png",
+   "name": "Battlebak_003",
+   "atlas": "UI_Battle_O_rgb",
+   "w": 242,
+   "h": 710,
+   "pathId": -2970830569064857497
+  },
+  "card_frame_4": {
+   "file": "card_frame_4.png",
+   "name": "Battlebak_004",
+   "atlas": "UI_Battle_O_rgb",
+   "w": 242,
+   "h": 710,
+   "pathId": 4247160255985463164
+  },
+  "card_frame_5": {
+   "file": "card_frame_5.png",
+   "name": "Battlebak_005",
+   "atlas": "UI_Battle_O_rgb",
+   "w": 242,
+   "h": 710,
+   "pathId": -8499948531343534576
+  },
   "card_deco": {
    "file": "card_deco.png",
    "name": "UIbak_046a",
@@ -392,6 +424,30 @@
    8
   ],
   "card_frame": [
+   8,
+   355,
+   121,
+   7
+  ],
+  "card_frame_2": [
+   8,
+   355,
+   121,
+   7
+  ],
+  "card_frame_3": [
+   8,
+   355,
+   121,
+   7
+  ],
+  "card_frame_4": [
+   8,
+   355,
+   121,
+   7
+  ],
+  "card_frame_5": [
    8,
    355,
    121,

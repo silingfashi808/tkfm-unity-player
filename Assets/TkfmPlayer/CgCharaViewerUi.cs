@@ -87,6 +87,11 @@
  * 触摸交互（2026-11-22，仿原作首页看板娘系统；调研证据见
  * D:/手游文件夹/tkfm/work/tmp/agent_reports/task4_chara_touch.md）
  *
+ * 【2026-11-29 起默认**关闭**】`TouchReactEnabled = false`（见字段注释）：分区→Act 映射
+ * 与语音号段 `(charID-9001)*1000` 都是推断项（Interactive 表取不到真值），实机表现就是
+ * "点一下冒出随机语音、画面没反应"——用户要求先把触摸音效屏蔽、触摸系统延后做。
+ * 整套逻辑（分区/连点窗口/PlayReact/PlayReactVoice）一行未删，冒烟显式置 true 才跑。
+ *
  * 原作口径（dump.cs / bundle 取证）：
  *   - 分区：cb prefab 每个骨架变体自带 Touch_00/01/02 三个 RectTransform +
  *     PolygonCollider2D 分区对象（UI_SpineChar.TOUCH_STR="Touch_"，点击对象名 → touchID；
@@ -1685,6 +1690,13 @@ namespace TkfmPlayer
             return v >= 2f / 3f ? 0 : v >= 1f / 3f ? 1 : 2;
         }
 
+        /// <summary>触摸反应总开关（2026-11-29，用户口径："触摸系统暂未实现，先屏蔽触摸音效"）。
+        /// false（默认）= 点角色**不做任何反应**：不播 Act_NN/AVG_Hit、不随机表情、不播语音。
+        /// 原因见 PlayReact 头注释：分区→Act 映射与语音号段都是推断项（Interactive 服务器表
+        /// 缺失），落到实机就是"点一下冒出随机触摸音效、画面却没反应"。整套保留在代码里，
+        /// 等触摸系统正式做的时候把这里打开（冒烟也是显式置 true 才跑 85 项触摸断言）。</summary>
+        public bool TouchReactEnabled = false;
+
         /// <summary>
         /// 触摸主入口（TouchArea 点击 / 冒烟共用）：命中分区 → 连点计数 → 反应。
         /// 反应动画在播（ReactBusy）时再点击只累计连点计数、不重启（播完才接下一次）；
@@ -1693,6 +1705,7 @@ namespace TkfmPlayer
         /// </summary>
         public bool TouchReactAt(float uiX, float uiY)
         {
+            if (!TouchReactEnabled) return false;     // 2026-11-29：系统延后实现，默认整体静默
             PollReactEnd();                       // 先收口上一次（edit-mode 没有 Update 喂轮询）
             int zone = TouchZoneAt(uiX, uiY);
             if (zone < 0) return false;
@@ -1713,7 +1726,7 @@ namespace TkfmPlayer
         /// <summary>绕过命中测试直接按分区触发反应（冒烟/外部直调；不做连点计数）。</summary>
         public void TouchReactZone(int zone, bool special = false)
         {
-            if (IsHeadless || !SpineLoaded) return;
+            if (IsHeadless || !SpineLoaded || !TouchReactEnabled) return;
             PlayReact(zone, special);
         }
 

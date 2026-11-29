@@ -470,6 +470,15 @@ namespace TkfmPlayer
                 var row = new CgCharRow { Id = cb, IsOpen = 0, Rare = 0, Prop = 0, Kind = 0, SortVal = 0 };
                 bool hasRow = false;
                 if (charRows != null && charRows.TryGetValue(cb, out var got)) { row = got; hasRow = true; }
+                // 【2026-11-29】NPC 号段行兜底（与 PC build_gallery.build_spines 同构）：
+                // 卫星角色 cb10230 只有 NPC 行 50230（npc=10230），旧规则落到 unclassified。
+                // 有 NPC 行 → enemy（NPC/演出单位），不是未归类。
+                bool npcRowUsed = false;
+                if (!hasRow && cb < 50000 && charRows != null
+                    && charRows.TryGetValue(cb + 40000, out var npcGot))
+                {
+                    row = npcGot; hasRow = true; npcRowUsed = true;
+                }
                 var members = idx.TwinsMembers.TryGetValue(cb, out var mm) ? mm : new List<int>();
                 var prefabs = idx.Prefabs.TryGetValue(cb, out var pf) ? pf : new List<string>();
 
@@ -487,6 +496,9 @@ namespace TkfmPlayer
                 }
 
                 string name = namesSc != null && namesSc.TryGetValue(cb, out var na) && na.Length > 0 ? na[0] : "";
+                if (string.IsNullOrEmpty(name) && npcRowUsed && namesSc != null
+                    && namesSc.TryGetValue(cb + 40000, out var nna) && nna.Length > 0)
+                    name = nna[0];
                 if (string.IsNullOrEmpty(name))
                 {
                     if (inner.Count == 1) name = namesSc != null && namesSc.TryGetValue(inner.Min, out var ni) && ni.Length > 0 ? ni[0] : "";

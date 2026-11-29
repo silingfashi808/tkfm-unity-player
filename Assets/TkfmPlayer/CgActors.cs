@@ -114,6 +114,9 @@ namespace TkfmPlayer
         // LoadAsset 单取 prefab（不实例化整包资产，贴图按依赖惰性加载）。
         readonly Dictionary<string, string> assetPathByName = new Dictionary<string, string>();
         readonly Dictionary<string, AssetBundle> bundleOfAsset = new Dictionary<string, AssetBundle>();
+        // cb 号 → 该包里实际存在的 cb<号>_<变体> prefab 名（小写）。用于"bundle 号 ≠ prefab 号"
+        // 的容器包（cb21771 → 包内只有 cb21711_0，2026-11-29 修"丽日倩影 伊布利斯 spine 缺失"）。
+        readonly Dictionary<int, List<string>> prefabsByCb = new Dictionary<int, List<string>>();
         readonly HashSet<string> loadedCbFiles = new HashSet<string>();
         CgStage stage;
 
@@ -272,13 +275,42 @@ namespace TkfmPlayer
             }
         }
 
-        // GetBigSpineChar 的名字解析：charID→cb 编号（角色表 [未取到] 的两层近似）+ 存在性回退
-        static int ResolveCb(int charId) => charId >= 50000 ? charId - 40000 : charId;
+        // GetBigSpineChar 的名字解析：charID→cb 编号 + 存在性回退。
+        //
+        // 【2026-11-29 修】旧实现 `charId >= 50000 ? charId - 40000 : charId` 是"NPC 号 →
+        // 角色号"的单向映射（CG 剧本里 50002/50003 这类演出用的 NPC 号要落到 cb10002/
+        // cb10003）。但 5xxxx 号段**也有自己的 cb 包**——角色鉴赏分类页的 4 个敌人/装置
+        // （cb59128 千鹤 / cb59148 小巴 / cb59192 沃沃 / cb59286 魔导装置核心）bundle 名
+        // 就是 cb5xxxx，被减成 19xxx 后必然找不到 → 一律回退 cb00000_0 占位立绘
+        // （黑恶魔 + Lost Image 卡，1 槽 73 顶点）。这就是用户报的"魔导装置核心等 4 个
+        // 占位的 spine 资源缺失"：资源在包里，是被解析规则算错了号。
+        // 现在按"精确包优先、-40000 兜底"两层判定，存在性用 bundle 索引静态查
+        //（ActorBundleFileFor 只查表不加载，零 IO 代价）。
+        int ResolveCb(int charId)
+        {
+            if (charId <= 0) return 0;
+            var d = stage != null ? stage.Data : null;
+            if (d != null && d.ActorBundleFileFor(charId) != null) return charId;
+            if (charId >= 50000 && d != null && d.ActorBundleFileFor(charId - 40000) != null)
+                return charId - 40000;
+            return charId >= 50000 ? charId - 40000 : charId;   // 数据缺包时保持旧口径（日志照旧报缺）
+        }
 
         string ResolveAssetName(int charId, int cloth)
         {
-            var n = TryResolve(ResolveCb(charId), cloth);
+            int cb = ResolveCb(charId);
+            var n = TryResolve(cb, cloth);
             if (n != null) return n;
+            // 容器包：bundle 号与 prefab 号不同（gallery.spines[].innerCb）。真值例：cb21771
+            // 包里只有 cb21711_0（丽日倩影　伊布利斯，简易换装容器）。旧实现直接落 cb00000
+            // 占位立绘 → 用户报"未归类里丽日倩影缺 spine"。这里按"包内 +_<cloth> 的唯一一个"
+            // 兜底；多于一个候选仍判不可判定（不猜）。
+            n = TryResolveInner(cb, cloth);
+            if (n != null)
+            {
+                LogFn($"[actor] cb{cb:D5} 无本号 prefab → 用包内唯一变体 {n}（bundle 号≠prefab 号）");
+                return n;
+            }
             // 真值回退：Format(BIG_SPINE_CHAR_NAME, 0, 0) = cb00000_0（游戏自带的"缺失角色"
             // 占位立绘：黑恶魔 + 脸上 Lost Image 卡）。数据缺 cb 时不是渲染 bug，是没导出 ——
             // 明确提示补哪个（2026-11-04：用户把这张占位图当成"spine 图层缺失"来报）。
@@ -294,12 +326,29 @@ namespace TkfmPlayer
             return $"cb{cbNum:D5}_{cloth}";
         }
 
+        /// <summary>包内唯一变体：cb<cbNum> 这个 bundle 里，以 _<cloth> 结尾的 cb*_* prefab 恰好一个时返回它。</summary>
+        string TryResolveInner(int cbNum, int cloth)
+        {
+            if (!prefabsByCb.TryGetValue(cbNum, out var names)) return null;
+            string suffix = "_" + cloth;
+            string hit = null;
+            foreach (var nm in names)
+            {
+                if (!nm.EndsWith(suffix, StringComparison.Ordinal)) continue;
+                if (hit != null) return null;      // 多候选 = 不可判定
+                hit = nm;
+            }
+            return hit;
+        }
+
         bool BundleHasPrefab(string name)
         {
             return assetPathByName.ContainsKey(name.ToLowerInvariant());
         }
 
-        public static int FindCbNumber(int charId) => ResolveCb(charId);
+        /// <summary>charID → 实际使用的 cb 编号（2026-11-29 起为"精确包优先 + -40000 兜底"，
+        /// 需要 bundle 索引才能判定 → 由 static 改为实例方法；仓库内无其他调用方）。</summary>
+        public int FindCbNumber(int charId) => ResolveCb(charId);
 
         /* ================================================================
          * 2026-11-22 单角色鉴赏页（CgCharaViewerUi）的两个最小公开只读接口 —— 只探测、
@@ -438,6 +487,7 @@ namespace TkfmPlayer
                         if (ab == null) { LogFn($"[actor] bundle 加载失败 {f}"); continue; }
                     }
                     bundles.Add(ab);
+                    var ownNames = new List<string>();
                     foreach (var an in ab.GetAllAssetNames())
                     {
                         var nm = Path.GetFileNameWithoutExtension(an).ToLowerInvariant();
@@ -446,7 +496,10 @@ namespace TkfmPlayer
                             assetPathByName[nm] = an;
                             bundleOfAsset[nm] = ab;
                         }
+                        if (nm.Length > 2 && nm[0] == 'c' && nm[1] == 'b' && nm.IndexOf('_') > 0)
+                            ownNames.Add(nm);
                     }
+                    if (ownNames.Count > 0) prefabsByCb[cb] = ownNames;
                 }
                 catch (Exception ex) { LogFn($"[actor] bundle 异常 {f}: {ex.Message}"); }
             }

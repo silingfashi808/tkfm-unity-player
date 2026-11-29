@@ -276,6 +276,34 @@ public static class CgCharaViewerSmoke
             Check("grid-popup-toggles",
                   viewer.Grid.PopupKindCount == 5 && viewer.Grid.PopupPropCount == 5 && viewer.Grid.PopupRareCount == 4,
                   $"{viewer.Grid.PopupKindCount}/{viewer.Grid.PopupPropCount}/{viewer.Grid.PopupRareCount}");
+            /* 2026-11-29 修："稀有度默认选中 N" —— N 的真实值就是 0，而 activeRarity==0 曾同时
+             * 表示"该轴不筛"，于是弹窗一打开 N 就被点亮。现拆成 rarityOn + activeRarity：
+             * 默认态任何一档都不高亮；点 N 才生效（88 条 rare=0 的敌人/NPC/未归类），
+             * 再点一次取消。基数 309 = spines[] 310 去掉 cb=0 的「缺失占位立绘」条目，
+             * 其中 rare=0 的有 88 条（89 减去那一条占位）。 */
+            Check("grid-popup-rarity-default-none",
+                  !viewer.Grid.RarityFilterActive
+                  && !viewer.Grid.RareToggleSelected(0) && !viewer.Grid.RareToggleSelected(1)
+                  && !viewer.Grid.RareToggleSelected(2) && !viewer.Grid.RareToggleSelected(3),
+                  $"active={viewer.Grid.RarityFilterActive} r={viewer.Grid.ActiveRarity}");
+            var rareNGo = GameObject.Find("Rare_0");
+            var rareNImg = rareNGo != null ? rareNGo.GetComponent<UnityEngine.UI.Image>() : null;
+            var rareNBtn = rareNGo != null ? rareNGo.GetComponent<UnityEngine.UI.Button>() : null;
+            // 视觉侧单独钉一次：默认态 N 的底板不能是选中态的金色 (1,0.92,0.62)
+            bool rareNGold = rareNImg != null && rareNImg.color.r > 0.9f && rareNImg.color.g > 0.85f
+                             && rareNImg.color.b < 0.75f;
+            Check("grid-popup-rare-n-not-highlighted", rareNBtn != null && !rareNGold,
+                  rareNImg != null ? rareNImg.color.ToString() : "null");
+            if (rareNBtn != null) rareNBtn.onClick.Invoke();
+            Check("grid-popup-rare-n-on",
+                  viewer.Grid.RarityFilterActive && viewer.Grid.ActiveRarity == 0
+                  && viewer.Grid.RareToggleSelected(0) && !viewer.Grid.RareToggleSelected(1)
+                  && viewer.Grid.CardCount == 88,
+                  $"active={viewer.Grid.RarityFilterActive} r={viewer.Grid.ActiveRarity} cards={viewer.Grid.CardCount}");
+            if (rareNBtn != null) rareNBtn.onClick.Invoke();
+            Check("grid-popup-rare-n-off",
+                  !viewer.Grid.RarityFilterActive && viewer.Grid.CardCount == viewer.Grid.TotalChars,
+                  $"active={viewer.Grid.RarityFilterActive} cards={viewer.Grid.CardCount}/{viewer.Grid.TotalChars}");
             /* 搜索口径 = CgGallery.FilteredChars/CgMatch 逐字段同构（2026-11-22 补齐 cgs
              * title/script/cast 匹配）。期望值按同一逻辑对 gallery.json 手工核算：
              *   "巴尔"    → 17（9 个角色字段命中 + 8 个经 CG 标题/cast 命中；
@@ -328,6 +356,16 @@ public static class CgCharaViewerSmoke
             Check("cat-tab-switch-enemy",
                   viewer.Grid.ActiveCategory == "enemy" && viewer.Grid.CardCount == 88,
                   $"cat={viewer.Grid.ActiveCategory} cards={viewer.Grid.CardCount}");
+            /* 21a-1b) 敌人/换装缩略图口径（2026-11-29 二次核）：
+             * charpics 35 包 2622 张全量清点（work/tools/scan_charpics_inventory.py）证明
+             * 这 15 条在游戏里**没有任何立绘**（不只是没有 _2_0），因此不再用 spine 现烤补图
+             * —— 用户口径：直接标缺图，卡面写 NO IMAGE。旧断言"88/88 全有贴图"随口径作废，
+             * 现在钉：73 张有图 + 15 张 NO IMAGE（59148 小巴/59192 沃沃走别名仍有图）。 */
+            Check("cat-enemy-thumbs-partial",
+                  viewer.Grid.CardCount == 88 && viewer.Grid.CardsWithTexture == 73
+                  && viewer.Grid.NoImageCards == 15,
+                  $"cards={viewer.Grid.CardCount} tex={viewer.Grid.CardsWithTexture} "
+                  + $"noimage={viewer.Grid.NoImageCards}（charpics 无源 15 条 = NO IMAGE）");
             var tabAllGo = GameObject.Find("Tab_all");
             if (tabAllGo != null) tabAllGo.GetComponent<UnityEngine.UI.Button>().onClick.Invoke();
             Check("cat-tab-switch-back-all",
@@ -382,6 +420,42 @@ public static class CgCharaViewerSmoke
                   $"all.now={(tabAllNow != null ? tabAllNow.gameObject.activeSelf.ToString() : "null")} " +
                   $"enemy.now={(nowEnemyGo != null ? nowEnemyGo.gameObject.activeSelf.ToString() : "null")}");
             if (tabAllGo != null) tabAllGo.GetComponent<UnityEngine.UI.Button>().onClick.Invoke();   // 还原到 all
+
+            /* 21a-3) 版式与拖拽命中面（2026-11-29 用户真机反馈两项）：
+             *  ① "顶部大面积空白"：旧版网格 offsetMax = -(HeaderH + TabBarBandH) 把 104px 顶栏带
+             *     算了两次，标签文字下沿 203.6 与首行卡 338 之间 134px 全空。现只扣
+             *     TabBarBandH（= TabBarTop 138 + TabH/2 37 + 8 = 183）→ 断言视口顶 = 183，
+             *     且标签底缘（138+37=175）不越过视口顶（>=175）。
+             *  ② "上下滑动要滑好几下"：可拖表面原本只有卡片槽位本身（列距 47.6/行距 58/padding 39
+             *     全是空档，命中空档时射线打到 ScrollRect 之外的 GridRoot 底图 → 滑动被吞）。
+             *     断言 Viewport 上有一张 raycastTarget 的全屏 Graphic（拖拽命中面）。
+             *  ③ 惯性手感：decelerationRate 0.135 → 0.07（阻尼更慢，单次甩动行程约 2 倍）。 */
+            float vpTop = viewer.Grid.GridViewportTop;
+            Check("grid-viewport-top", Mathf.Abs(vpTop - 183f) < 1f && vpTop >= 175f,
+                  $"viewportTop={vpTop:F1}（期望 183 = 138+37+8；标签底缘 175，旧版 319.6）");
+            Check("grid-scroll-hit-surface", viewer.Grid.ScrollHitSurface,
+                  "Viewport 全屏透明 Graphic 承担拖拽（空档不再吞滑动）");
+            Check("grid-scroll-inertia-lenient",
+                  viewer.Grid.ScrollDecelerationRate > 0f && viewer.Grid.ScrollDecelerationRate <= 0.08f,
+                  $"decelerationRate={viewer.Grid.ScrollDecelerationRate:F3}（≤0.08 = 单次甩动更长）");
+            /* 21a-4) 卡底板按属性配色（2026-11-29 用户报"缩略图背景全是红的"）：
+             * uis.bundle 的 Battlebak_001..005 = 火/水/风/光/暗 五张底板（实测主色见
+             * CgCharaGridUi 注释），旧版固定用 001（火）→ 全红；Battlebak_006 是中性灰，
+             * 本页不用 —— 无属性（prop=0）按用户口径**不铺底**（Image.disable）。
+             * 样本：10001 火 / 10005 水 / 10004 风 / 10003 光 / 10002 暗 / 10222 无属性。 */
+            Check("card-frame-by-element",
+                  viewer.Grid.CardBackFileOf(10001) == "card_frame.png"
+                  && viewer.Grid.CardBackFileOf(10005) == "card_frame_2.png"
+                  && viewer.Grid.CardBackFileOf(10004) == "card_frame_3.png"
+                  && viewer.Grid.CardBackFileOf(10003) == "card_frame_4.png"
+                  && viewer.Grid.CardBackFileOf(10002) == "card_frame_5.png",
+                  $"火={viewer.Grid.CardBackFileOf(10001)} 水={viewer.Grid.CardBackFileOf(10005)} "
+                  + $"风={viewer.Grid.CardBackFileOf(10004)} 光={viewer.Grid.CardBackFileOf(10003)} "
+                  + $"暗={viewer.Grid.CardBackFileOf(10002)}");
+            Check("card-frame-none-for-axisless",
+                  viewer.Grid.CardBackFileOf(10222) == "" && !viewer.Grid.CardBackEnabledOf(10222),
+                  $"10222(无属性) back={(viewer.Grid.CardBackFileOf(10222) ?? "null")} "
+                  + $"enabled={viewer.Grid.CardBackEnabledOf(10222)}");
 
             // 21b) 分类 + 筛选轴联动：双人类里没有"火/攻击"以外的组合意义，用未归类验证
             //      未归类只有 2 条（cb10931/cb21771，两者 prop=0/kind=0）→ 选"火"必须自动清轴
@@ -561,6 +635,11 @@ public static class CgCharaViewerSmoke
              * 关页触摸状态复位。动画推进用 PumpTouchFrame（animDt 口径手泵）。
              * 命中点 = 立绘中心（重构后 SpineCenter=(0,-52)）。 */
             viewer.SelectIndex(0);           // 10001：cb10001_0（无 Act_NN → 反应回退 AVG_Hit；语音池 133 条）
+            // 【2026-11-29】触摸反应改为默认关闭（TouchReactEnabled=false，用户口径"触摸系统延后
+            // 实现，先屏蔽触摸音效"）：先钉住出厂值，再显式打开跑下面这整段（断言的是"打开后"）。
+            Check("t-touch-react-default-off", !viewer.TouchReactEnabled,
+                  $"TouchReactEnabled={viewer.TouchReactEnabled}（默认必须为 false）");
+            viewer.TouchReactEnabled = true;
             Check("t-select0-loaded", viewer.SpineLoaded && viewer.SelectedId == 10001,
                   viewer.SelectedId.ToString());
             Check("t-zones-from-prefab", viewer.TouchZonesFromPrefab && viewer.TouchZoneCount == 3,
