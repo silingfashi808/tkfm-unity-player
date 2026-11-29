@@ -169,6 +169,15 @@ namespace TkfmPlayer
                 SetTargetFps(PlayerPrefs.GetInt(CgHomeUi.PrefFps, CgHomeUi.DefaultFps));
                 SetClickAdvancesInAuto(PlayerPrefs.GetInt(CgHomeUi.PrefClickAdv, CgHomeUi.DefaultClickAdv) != 0);
                 AutoPlayOnStart = PlayerPrefs.GetInt(CgHomeUi.PrefAutoPlay, CgHomeUi.DefaultAutoPlay) != 0;
+
+                /* 调试模式（设置页胶囊，2026-11-29）：默认 OFF。兼容老用法 —— 若从未在设置里
+                 * 动过（无持久化键）但 persistentDataPath 里存在 debug.cfg，则视为调试开启，
+                 * 保证既有「cfg 驱动自动化」流程不被这个开关破坏。用户一旦点过胶囊就以键为准。 */
+                bool debugPrefMissing = !PlayerPrefs.HasKey(CgHomeUi.PrefDebug);
+                bool cfgPresent = File.Exists(Path.Combine(Application.persistentDataPath, "debug.cfg"));
+                bool debugOn = debugPrefMissing ? cfgPresent
+                                                : PlayerPrefs.GetInt(CgHomeUi.PrefDebug, 0) != 0;
+                SetDebugMode(debugOn);
             }
 
             // CG 图鉴（非无头）。是否自动打开由 OpenGalleryOnStart 控制；
@@ -201,6 +210,7 @@ namespace TkfmPlayer
                     Home.OnFpsChanged = SetTargetFps;                     // F3：帧率三段按钮（立即生效+持久化）
                     Home.OnClickAdvanceChanged = SetClickAdvancesInAuto;  // F4：自动时点击推进开关（同上）
                     Home.OnAutoPlayChanged = SetAutoPlayOnStart;          // F5：CG自动播放（下一次起播生效）
+                    Home.OnDebugChanged = SetDebugMode;                   // 调试模式：HUD + 调试加速总开关
 
                     // 角色鉴赏 demo：首页 ↔ viewer 双向切换（viewer 关闭回首页，Esc 同款走 PressBack）
                     CharaViewer = CgCharaViewerUi.Create(this, Data, Stage, font);
@@ -872,6 +882,20 @@ namespace TkfmPlayer
             PlayerPrefs.SetInt(CgHomeUi.PrefAutoPlay, on ? 1 : 0);
             PlayerPrefs.Save();
             Log($"[autoPlay] 起播自动进入 auto = {(on ? "ON" : "OFF")}（下一次选剧本起播生效）");
+        }
+
+        /* 调试模式（2026-11-29，设置页「调试模式」胶囊开关 / 首页 Home.OnDebugChanged 落点）：
+         * 打开 = HUD 叠层自动显示 + 四项加速（noaudio/zerowait/fastforward/autoclick，按 debug.cfg
+         * 基线）生效；关闭 = HUD 强制隐藏 + 加速全关。实际 Unity 侧副作用落在 CgDebugDriver
+         * （驱动恒挂载，CgDebugRuntime.Driver 句柄直连；驱动尚未 Start 时它会在 Start 里自应用）。
+         * 持久化键 CgHomeUi.PrefDebug（tkfm.cg.player.v1.debug，1=开/0=关[默认]）。 */
+        public void SetDebugMode(bool on)
+        {
+            if (CgDebugRuntime.Driver != null) CgDebugRuntime.Driver.ApplyDebugMode(on);
+            else CgDebugTweaks.ApplyDebugMode(on);   // 兜底：驱动未挂载时至少把纯数据态设好
+            PlayerPrefs.SetInt(CgHomeUi.PrefDebug, on ? 1 : 0);
+            PlayerPrefs.Save();
+            Log($"[debug] 调试模式 = {(on ? "ON" : "OFF")} : {CgDebugTweaks.Describe()}");
         }
 
         /* F1：播放终态（natural / fade-do-stop / skipped / load-failed / jump-failed /

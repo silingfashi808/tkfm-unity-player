@@ -16,6 +16,15 @@
 //   fastforward=1
 //   autoclick=1
 //
+// 【2026-11-29 设置开关】为了在手机上也能「一键开关调试」，新增运行时可切换的主开关
+// CgDebugTweaks.DebugMode：
+//   - 驱动现在**恒定挂载**（不再要求 debug.cfg 存在）；debug.cfg 若存在，其四项加速作为
+//     「基线」记入 CgDebugTweaks.Baseline*，开关切到调试态时据此点亮。
+//   - HUD 叠层（savg/相机/fps/err）在调试态自动显示、非调试态强制隐藏（见 CgDebugDriver.UpdateHud）。
+//   - 设置页新增「调试模式」胶囊开关 → CgPlayerBootstrap.SetDebugMode → 本类 ApplyDebugMode。
+//   - 持久化键 tkfm.cg.player.v1.debug（1=开/0=关[默认]），由 CgPlayerBootstrap.Start 读键应用。
+//   StraightTo / CharaViewerId 属一次性入场指令，仍只由 cfg 驱动，不受开关影响。
+//
 // 与 CgPerfProbe 的关系：探针负责**测量**，本组件负责**加速到达测量点**。两者可同时启用
 // （探针的 snapdiff 在页面稳定后接管，不受加速影响）。
 //
@@ -39,6 +48,8 @@ namespace TkfmPlayer
     /// <summary>调试开关的全局静态状态（供 CgRunner / CgAudioSys 查询）。</summary>
     public static class CgDebugTweaks
     {
+        /// <summary>调试主开关（设置页「调试模式」胶囊 / PlayerPrefs 驱动）。false = 全部调试关闭。</summary>
+        public static bool DebugMode;
         /// <summary>禁止加载与播放音频。</summary>
         public static bool NoAudio;
         /// <summary>自动推进等待归零。</summary>
@@ -55,13 +66,34 @@ namespace TkfmPlayer
         /// </summary>
         public static int CharaViewerId;
 
+        // ---- debug.cfg 读入的「基线」（cfg 存在时才有意义；开关切到调试态时据此点亮加速项）----
+        public static bool BaselineNoAudio;
+        public static bool BaselineZeroWait;
+        public static bool BaselineFastForward;
+        public static bool BaselineAutoClick;
+
         public static bool AnyActive =>
             NoAudio || ZeroWait || FastForward || AutoClick ||
             StraightTo.Length > 0 || CharaViewerId > 0;
 
+        /// <summary>
+        /// 切到「调试模式 / 正常模式」。开启时把四项加速恢复到 cfg 基线（无 cfg 则全关）。
+        /// 只动 NoAudio/ZeroWait/FastForward/AutoClick；StraightTo/CharaViewerId 不动。
+        /// 运行时副作用（关音频 / 快进 / 自动点击 / HUD 显隐）由 CgDebugDriver.ApplyDebugMode 承担，
+        /// 因为那是 Unity 侧状态，纯数据层不该碰。
+        /// </summary>
+        public static void ApplyDebugMode(bool on)
+        {
+            DebugMode = on;
+            NoAudio = on && BaselineNoAudio;
+            ZeroWait = on && BaselineZeroWait;
+            FastForward = on && BaselineFastForward;
+            AutoClick = on && BaselineAutoClick;
+        }
+
         public static string Describe()
         {
-            if (!AnyActive) return "off";
+            if (!AnyActive) return DebugMode ? "debug-mode(无加速)" : "off";
             var parts = new List<string>();
             if (NoAudio) parts.Add("noaudio");
             if (ZeroWait) parts.Add("zerowait");
@@ -74,14 +106,22 @@ namespace TkfmPlayer
 
         public static void Reset()
         {
+            DebugMode = false;
             NoAudio = ZeroWait = FastForward = AutoClick = false;
+            BaselineNoAudio = BaselineZeroWait = BaselineFastForward = BaselineAutoClick = false;
             StraightTo = "";
             CharaViewerId = 0;
         }
     }
 
+    /// <summary>驱动的运行时句柄（CgPlayerBootstrap.SetDebugMode 经此转调，避免每帧 FindObjectOfType）。</summary>
+    public static class CgDebugRuntime
+    {
+        public static CgDebugDriver Driver;
+    }
+
     /// <summary>
-    /// cfg 驱动 + 运行时执行。挂在独立 GameObject 上，[RuntimeInitializeOnLoadMethod] 自动装载。
+    /// cfg 基线 + 运行时执行 + 设置开关落点。挂在独立 GameObject 上，[RuntimeInitializeOnLoadMethod] 恒挂载。
     /// </summary>
     [DefaultExecutionOrder(21000)]   // 排在 CgPerfProbe(20000) 之后
     public class CgDebugDriver : MonoBehaviour
@@ -92,14 +132,15 @@ namespace TkfmPlayer
         CgRunner runner;
         float clickAccum;            // autoclick 的节流累加器
         readonly HashSet<string> startedScripts = new HashSet<string>();
+        bool hudBootApplied;         // HUD 是否已按当前模式对「在场的 boot」应用过一次
 
+        /* 恒定挂载：设置开关需要驱动常驻才能运行时切换（不再要求 debug.cfg 存在）。
+         * 无 cfg 时基线全关，只有用户在设置里打开「调试模式」时才把 HUD / 加速点亮。 */
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         static void AutoAttach()
         {
             try
             {
-                var cfg = Path.Combine(Application.persistentDataPath, CfgName);
-                if (!File.Exists(cfg)) return;
                 var go = new GameObject("CgDebugDriver");
                 UnityEngine.Object.DontDestroyOnLoad(go);
                 go.AddComponent<CgDebugDriver>();
@@ -107,26 +148,21 @@ namespace TkfmPlayer
             catch (Exception e) { Debug.LogError("[cgdebug] attach failed: " + e); }
         }
 
+        void Awake() { CgDebugRuntime.Driver = this; }
+
+        void OnDestroy() { if (CgDebugRuntime.Driver == this) CgDebugRuntime.Driver = null; }
+
         void Start()
         {
             try
             {
-                ReadCfg(Path.Combine(Application.persistentDataPath, CfgName));
-                if (!CgDebugTweaks.AnyActive)
-                {
-                    Debug.Log("[cgdebug] cfg 存在但无有效开关，跳过");
-                    enabled = false;
-                    return;
-                }
-                // 关栈回溯：调试日志不应污染性能测量
-                Application.SetStackTraceLogType(LogType.Log, StackTraceLogType.None);
-                Debug.Log($"[cgdebug] active: {CgDebugTweaks.Describe()}");
+                var cfg = Path.Combine(Application.persistentDataPath, CfgName);
+                bool hasCfg = File.Exists(cfg);
+                if (hasCfg) ReadCfg(cfg);   // 只填基线（Baseline*）+ StraightTo/CharaViewerId
 
-                /* noaudio 会让 ResolveVoice 返回 null → 剧本里 voiceDur 恒为 0 →
-                 * auto 等待落到 Math.Max(1400, 2.0s+300) 的兜底（比正常更慢）。
-                 * 单独开 noaudio 反而变慢，必须配 zerowait。这里明确告警。 */
-                if (CgDebugTweaks.NoAudio && !CgDebugTweaks.ZeroWait)
-                    Debug.LogWarning("[cgdebug] noaudio 单独开启会让 auto 等待落到 2300ms 兜底（更慢）；建议同时开 zerowait=1");
+                // 关栈回溯：调试日志不应污染性能测量（仅在确有调试需求时改，避免影响正式日志）
+                if (hasCfg || CgDebugTweaks.DebugMode)
+                    Application.SetStackTraceLogType(LogType.Log, StackTraceLogType.None);
 
                 /* straightto 与 charaviewer 互斥：两者都要独占首页/舞台，同时配置会互相打架。
                  * 保留 charaviewer（它不依赖 Runner，优先级更明确），忽略 straightto。 */
@@ -135,8 +171,54 @@ namespace TkfmPlayer
                     Debug.LogWarning($"[cgdebug] straightto={CgDebugTweaks.StraightTo} 与 charaviewer={CgDebugTweaks.CharaViewerId} 互斥，本次只走 charaviewer");
                     CgDebugTweaks.StraightTo = "";
                 }
+
+                // 按当前模式（可能已由 Bootstrap.Start 读键置 DebugMode）应用一次运行时副作用
+                ApplyDebugMode(CgDebugTweaks.DebugMode);
             }
             catch (Exception e) { Debug.LogError("[cgdebug] start failed: " + e); }
+        }
+
+        /// <summary>
+        /// 应用调试模式（设置页胶囊 / Bootstrap.SetDebugMode 调用）：点亮/熄灭四项加速 + 立即刷新 HUD。
+        /// 纯数据态（CgDebugTweaks.*）已在 CgDebugTweaks.ApplyDebugMode 内设置；这里只做 Unity 侧副作用。
+        /// </summary>
+        public void ApplyDebugMode(bool on)
+        {
+            CgDebugTweaks.ApplyDebugMode(on);
+            if (boot == null) boot = UnityEngine.Object.FindObjectOfType<CgPlayerBootstrap>();
+            if (runner == null && boot != null) runner = boot.Runner;
+
+            // 关掉调试时，把正在跑的加速副作用即时还原（否则 timeScale/自动点击会残留）
+            if (!on && runner != null)
+            {
+                if (runner.fastForward) runner.SetFastForward(false);
+                runner.ClickAdvancesInAuto = PlayerPrefs.GetInt(CgHomeUi.PrefClickAdv, CgHomeUi.DefaultClickAdv) != 0;
+                clickAccum = 0f;
+            }
+            hudBootApplied = false;   // 模式切换：允许对在场 boot 重新按新状态同步一次 HUD
+            SyncHudNow();
+            Debug.Log($"[cgdebug] debug mode = {(on ? "ON" : "OFF")} : {CgDebugTweaks.Describe()}");
+        }
+
+        /* HUD 显隐策略：模式切换/驱动首次见到 boot 时同步一次 ——
+         *   调试态 → 显示；非调试态 → 强制隐藏（含用户之前用 H 打开的）。
+         * 一次同步后不再每帧强拉，从而保留调试态下 H 键在 Boot.HandleInput 里的手动开关手感。 */
+        void SyncHudNow()
+        {
+            if (boot == null) return;
+            bool v = CgDebugTweaks.DebugMode;
+            boot.ShowHud = v;
+            boot.SetHudVisible(v);
+            hudBootApplied = true;
+        }
+
+        // 驱动 Start 时 bootstrap 可能还没建好 → 在 Update 里补一次（只补一次，之后交给 H 键）。
+        void TryInitialHudSync()
+        {
+            if (hudBootApplied) return;
+            if (boot == null) boot = UnityEngine.Object.FindObjectOfType<CgPlayerBootstrap>();
+            if (boot == null) return;
+            SyncHudNow();
         }
 
         void ReadCfg(string path)
@@ -152,10 +234,12 @@ namespace TkfmPlayer
                 bool on = v != "0" && v.Length > 0 && v.ToLowerInvariant() != "false";
                 switch (k)
                 {
-                    case "noaudio":     CgDebugTweaks.NoAudio = on; break;
-                    case "zerowait":    CgDebugTweaks.ZeroWait = on; break;
-                    case "fastforward": CgDebugTweaks.FastForward = on; break;
-                    case "autoclick":   CgDebugTweaks.AutoClick = on; break;
+                    // 四项加速写「基线」：开关切到调试态时由 ApplyDebugMode 据此点亮；
+                    // 开关为关时它们不生效（正常模式恒静音/等速/不自动点击）。
+                    case "noaudio":     CgDebugTweaks.BaselineNoAudio = on; break;
+                    case "zerowait":    CgDebugTweaks.BaselineZeroWait = on; break;
+                    case "fastforward": CgDebugTweaks.BaselineFastForward = on; break;
+                    case "autoclick":   CgDebugTweaks.BaselineAutoClick = on; break;
                     case "straightto":  CgDebugTweaks.StraightTo = on ? v : ""; break;
                     case "charaviewer":
                         /* 目标：直接打开角色鉴赏并停在该角色的 spine 展示页。
@@ -177,6 +261,9 @@ namespace TkfmPlayer
             {
                 if (boot == null) boot = UnityEngine.Object.FindObjectOfType<CgPlayerBootstrap>();
                 runner = boot != null ? boot.Runner : null;
+
+                // HUD 显隐：模式切换/首次见到 boot 时同步一次（之后交给 H 键，不每帧强拉）
+                TryInitialHudSync();
 
                 // ---- 直接起播：等 bootstrap 完全就绪（Gallery/Stage/Loading 都建好）----
                 if (CgDebugTweaks.StraightTo.Length > 0 && boot != null && boot.Data != null

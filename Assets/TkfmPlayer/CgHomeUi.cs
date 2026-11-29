@@ -23,6 +23,10 @@
 //              持久化（见 OnFpsChanged / OnClickAdvanceChanged / OnAutoPlayChanged），
 //              打开子页时从 PlayerPrefs 回填（音量行仍走 CgAudioSys + snapshot）。播放中的
 //              CgSettingsUi 弹窗是游戏复刻件，不加这几项。
+//              【2026-11-29】第四行「调试模式」（默认 OFF）：打开 = HUD 叠层自动显示 + 四项
+//              调试加速（noaudio/zerowait/fastforward/autoclick，按 debug.cfg 基线）生效，
+//              关闭 = HUD 强制隐藏 + 加速全关。落点 CgPlayerBootstrap.SetDebugMode，
+//              持久化键 tkfm.cg.player.v1.debug（与 F3/F4/F5 同命名空间）。
 //   数据小节（2026-11-14）：「游戏数据包」行 —— label 左 + 右侧「导入/更新」丝带按钮
 //              （ui_btn_apply 整图拉伸，同首页大按钮做法）。点击 → PressDataImport：
 //              冒烟/外部注入走 OnDataImportRequested，运行时内置协程
@@ -60,7 +64,7 @@
 //   灌进同一个 CgAudioSys，首页只需保证音量键成套写入）。
 //   F3/F4/F5 的播放配置用独立命名空间（与音量键分开，键名常量 public 给 Bootstrap 读/写）：
 //   "tkfm.cg.player.v1.fps"（int 30/60/120，默认 60）、"tkfm.cg.player.v1.clickAdv"（int 1/0，默认 1）、
-//   "tkfm.cg.player.v1.autoPlay"（int 1/0，默认 0 = OFF）。
+//   "tkfm.cg.player.v1.autoPlay"（int 1/0，默认 0 = OFF）、"tkfm.cg.player.v1.debug"（int 1/0，默认 0 = OFF）。
 //
 // 版式：首页不用嵌套 LayoutGroup（CgSettingsUi 的坑：嵌套布局组首帧只算外层，子级停在
 //       RectTransform 默认的 100x100），标题与 3 个大按钮全部锚点比例定位，版式确定性优先；
@@ -98,9 +102,12 @@ namespace TkfmPlayer
         public const string PrefFps = PrefPlayerKey + ".fps";
         public const string PrefClickAdv = PrefPlayerKey + ".clickAdv";
         public const string PrefAutoPlay = PrefPlayerKey + ".autoPlay";
+        // 调试模式（2026-11-29）：HUD 叠层 + 调试加速（CgDebugTweaks）总开关。默认 OFF。
+        public const string PrefDebug = PrefPlayerKey + ".debug";
         public const int DefaultFps = 60;
         public const int DefaultClickAdv = 1;
         public const int DefaultAutoPlay = 0;   // F5 默认 OFF（保持原版"起播手动推进"手感）
+        public const int DefaultDebug = 0;      // 调试模式默认 OFF（正式使用不显示 HUD/不加速）
         public static readonly int[] FpsChoices = { 30, 60, 120 };
         const string HomeTitle = "天下布魔 CG 播放器";
         const float PanelW = 620f, PanelH = 920f;    // 首页白面板（画布 720×1600 参考系下的尺寸）
@@ -175,6 +182,12 @@ namespace TkfmPlayer
         public Action<bool> OnAutoPlayChanged;
 
         /// <summary>
+        /// 调试模式：Bootstrap 注入的开关回调 —— 打开/关闭 HUD 叠层 + 调试加速
+        /// （CgPlayerBootstrap.SetDebugMode；持久化到 PrefDebug）。
+        /// </summary>
+        public Action<bool> OnDebugChanged;
+
+        /// <summary>
         /// 「导入/更新游戏数据包」入口的注入点（冒烟用 flag 拦截）。null 时 PressDataImport
         /// 走内置协程 CgUpdateImportFlow.Run。
         /// </summary>
@@ -212,6 +225,8 @@ namespace TkfmPlayer
         public string ClickAdvToggleText => clickAdvText != null ? clickAdvText.text : "";
         public bool AutoPlayUi => autoPlayOn;                       // F5「CG自动播放」的 UI 态
         public string AutoPlayToggleText => autoPlayText != null ? autoPlayText.text : "";
+        public bool DebugUi => debugOn;                             // 「调试模式」的 UI 态
+        public string DebugToggleText => debugText != null ? debugText.text : "";
         // UI_Option 未选中/深字色 #4F4C72 (0.3098,0.2941,0.4431) —— FpsBox Btn_1/2 的
         // UILabel.m_Color 真值（fps_toggle_probe.json），冒烟断言取同一处口径。
         public static Color PillDeepColor => new Color(0.3098f, 0.2941f, 0.4431f, 1f);
@@ -242,6 +257,9 @@ namespace TkfmPlayer
         Image autoPlayBg;                                           // F5：同款 toggle（起播自动进入 auto）
         Text autoPlayText;
         bool autoPlayOn;                                            // 「CG自动播放」UI 态（默认 OFF）
+        Image debugBg;                                              // 调试模式：同款 toggle（HUD + 加速）
+        Text debugText;
+        bool debugOn;                                               // 「调试模式」UI 态（默认 OFF）
         int fpsSelected = 1;                                        // FpsChoices 的索引（默认 60）
         Text dataImportText;                                        // 数据小节：按钮文字
         bool dataFlowRunning;                                       // 导入/更新流程进行中（防重复拉起）
@@ -520,12 +538,12 @@ namespace TkfmPlayer
             rlg.childControlHeight = true; rlg.childForceExpandHeight = false;
             for (int i = 0; i < TrackLabels.Length; i++) NewTrackRow(i);
 
-            // ---- F3/F4/F5「播放」小节：帧率（30/60/120 三段按钮）+ 自动时点击推进 + CG自动播放
-            //      （两个 toggle）。加在 4 条音轨行下面，行高/间距与音轨行同款；单独一个纵向容器，
-            //      高度先算死（3 行 + 2 间距），与 Rows 同一套版式确定性优先。
+            // ---- F3/F4/F5 + 调试「播放」小节：帧率（30/60/120 三段按钮）+ 自动时点击推进 +
+            //      CG自动播放 + 调试模式（四个 toggle）。加在 4 条音轨行下面，行高/间距与音轨行同款；
+            //      单独一个纵向容器，高度先算死（4 行 + 3 间距），与 Rows 同一套版式确定性优先。
             playbackRowsGo = new GameObject("PlaybackRows", typeof(RectTransform), typeof(VerticalLayoutGroup));
             playbackRowsGo.transform.SetParent(content.transform, false);
-            AddLayout(playbackRowsGo, 3 * ROW_H + 2 * ROW_GAP);
+            AddLayout(playbackRowsGo, 4 * ROW_H + 3 * ROW_GAP);
             var plg = playbackRowsGo.GetComponent<VerticalLayoutGroup>();
             plg.spacing = ROW_GAP;
             plg.childAlignment = TextAnchor.UpperCenter;
@@ -534,6 +552,7 @@ namespace TkfmPlayer
             NewFpsRow(playbackRowsGo.transform);
             NewClickAdvRow(playbackRowsGo.transform);
             NewAutoPlayRow(playbackRowsGo.transform);
+            NewDebugRow(playbackRowsGo.transform);   // 调试模式：HUD + 调试加速总开关（2026-11-29）
 
             // ---- 数据小节：「游戏数据包」行（label 左 + 「导入/更新」按钮右），2026-11-14。
             //      直接挂 content（单行，无需独立容器），与 CgSettingsUi 的静音行同款做法。
@@ -761,6 +780,33 @@ namespace TkfmPlayer
             AnchorPillText((RectTransform)autoPlayText.transform, PillShowH);
         }
 
+        // 调试模式行（2026-11-29）—— label 左 + 右侧「花纹胶囊」开关，做法与 F4/F5 行完全同款。
+        // 打开 = HUD 叠层自动显示 + 四项调试加速（noaudio/zerowait/fastforward/autoclick）生效；
+        // 关闭 = HUD 强制隐藏 + 加速全关。落点 = CgPlayerBootstrap.SetDebugMode（持久化 PrefDebug）。
+        void NewDebugRow(Transform parent)
+        {
+            var row = NewRowBackground("Debug", parent);
+            var lab = NewText("Label", row.transform, font, 30,
+                              C("label", new Color(0.310f, 0.298f, 0.447f)), TextAnchor.MiddleLeft);
+            lab.text = "调试模式";
+            Anchor((RectTransform)lab.transform, new Vector2(0, 0), new Vector2(0, 1),
+                   new Vector2(0, 0.5f), new Vector2(240, 0), new Vector2(24, 0));
+
+            var mb = Panel("BtnDebug", row.transform, Color.white);
+            debugBg = mb.GetComponent<Image>();
+            debugBg.sprite = Get("pillOff"); debugBg.type = Image.Type.Sliced;
+            debugBg.pixelsPerUnitMultiplier = PillMultiplier(PillShowH);
+            Anchor((RectTransform)mb.transform, new Vector2(1, 0.5f), new Vector2(1, 0.5f),
+                   new Vector2(1, 0.5f), new Vector2(PillShowW, PillShowH), new Vector2(-24, 0));
+            var btn = mb.AddComponent<Button>();
+            btn.targetGraphic = debugBg;
+            btn.onClick.AddListener(PressDebugToggle);
+            debugText = NewText("TextDebug", mb.transform, font, 26,
+                                C("btnText", new Color(0.188f, 0.188f, 0.188f)), TextAnchor.MiddleCenter);
+            debugText.text = "OFF";
+            AnchorPillText((RectTransform)debugText.transform, PillShowH);
+        }
+
         // 数据小节：「游戏数据包」行 —— label 左（同音轨行）+ 右侧「导入/更新」丝带按钮
         // （ui_btn_apply 整图拉伸，尺寸/锚点同 F4 toggle 行的 220×64）。
         void NewDataImportRow(Transform parent)
@@ -921,6 +967,7 @@ namespace TkfmPlayer
             SetFpsSelected(idx < 0 ? 1 : idx);   // 兜底索引 1 = 默认 60
             SetClickAdvUi(PlayerPrefs.GetInt(PrefClickAdv, DefaultClickAdv) != 0);
             SetAutoPlayUi(PlayerPrefs.GetInt(PrefAutoPlay, DefaultAutoPlay) != 0);
+            SetDebugUi(PlayerPrefs.GetInt(PrefDebug, DefaultDebug) != 0);
         }
 
         // 帧率三段按钮的统一落点（Button.onClick 与冒烟共用）：更新选中态 → 通知 Bootstrap。
@@ -995,6 +1042,27 @@ namespace TkfmPlayer
             }
         }
 
+        // 「调试模式」开关的统一落点：翻转 UI 态 → 通知 Bootstrap
+        //（打开/关闭 HUD + 调试加速，持久化到 PrefDebug，见 CgPlayerBootstrap.SetDebugMode）。
+        public void PressDebugToggle()
+        {
+            if (building) return;
+            SetDebugUi(!debugOn);
+            Debug.Log($"[TKFM] [home] 调试模式 -> {(debugOn ? "ON" : "OFF")}");
+            OnDebugChanged?.Invoke(debugOn);
+        }
+
+        void SetDebugUi(bool on)
+        {
+            debugOn = on;
+            if (debugBg != null) StylePill(debugBg, on, PillShowH);
+            if (debugText != null)
+            {
+                debugText.text = on ? "ON" : "OFF";
+                debugText.color = on ? Color.white : PillDeepColor;
+            }
+        }
+
         // ================================================================ 数据小节（导入/更新游戏包数据）
 
         // 「导入/更新」按钮的统一落点（Button.onClick 与冒烟共用）：
@@ -1065,6 +1133,7 @@ namespace TkfmPlayer
                 if (fpsImages[i] != null) fpsImages[i].pixelsPerUnitMultiplier = PillMultiplier(fpsImages[i].rectTransform.rect.height);
             if (clickAdvBg != null) clickAdvBg.pixelsPerUnitMultiplier = PillMultiplier(clickAdvBg.rectTransform.rect.height);
             if (autoPlayBg != null) autoPlayBg.pixelsPerUnitMultiplier = PillMultiplier(autoPlayBg.rectTransform.rect.height);
+            if (debugBg != null) debugBg.pixelsPerUnitMultiplier = PillMultiplier(debugBg.rectTransform.rect.height);
         }
 
         /// <summary>
@@ -1163,6 +1232,7 @@ namespace TkfmPlayer
             for (int i = 0; i < fpsImages.Count; i++) Add("fps" + i, fpsImages[i]);
             Add("clickAdv", clickAdvBg);
             Add("autoPlay", autoPlayBg);
+            Add("debug", debugBg);
             return d;
         }
 
@@ -1261,6 +1331,8 @@ namespace TkfmPlayer
         public PillProbe ClickAdvPill() => Probe(clickAdvBg, clickAdvText);
         /// <summary>F5「CG自动播放」开关胶囊探针。</summary>
         public PillProbe AutoPlayPill() => Probe(autoPlayBg, autoPlayText);
+        /// <summary>「调试模式」开关胶囊探针。</summary>
+        public PillProbe DebugPill() => Probe(debugBg, debugText);
 
         // 验收用：9-slice 实际用的 pixelsPerUnitMultiplier（应随控件尺寸等比变化）
         public Dictionary<string, float> SliceMultipliers()

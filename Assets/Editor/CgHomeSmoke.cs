@@ -50,6 +50,7 @@ public static class CgHomeSmoke
             PlayerPrefs.DeleteKey(CgHomeUi.PrefFps);
             PlayerPrefs.DeleteKey(CgHomeUi.PrefClickAdv);
             PlayerPrefs.DeleteKey(CgHomeUi.PrefAutoPlay);
+            PlayerPrefs.DeleteKey(CgHomeUi.PrefDebug);
             var data = new CgData();
             data.LoadManifest();
             var audio = new CgAudioSys(data, null) { Enabled = false };
@@ -293,6 +294,49 @@ public static class CgHomeSmoke
             Check("runner-no-pending-stays-manual", !rr2.autoMode && !rr2.PendingAutoStart,
                   $"auto={rr2.autoMode} pending={rr2.PendingAutoStart}");
             rr2.autoMode = svAuto2; rr2.Headless = svHeadless2; rr2.PendingAutoStart = false;
+
+            // ================================================================ F6 调试模式（2026-11-29）
+            // ---- F6-1) 默认 OFF（PrefDebug 开头已清 → CgHomeUi.DefaultDebug=0）；home3 是干净新实例
+            Check("debug-default-off", !home3.DebugUi && home3.DebugToggleText == "OFF",
+                  $"{home3.DebugUi}/{home3.DebugToggleText}");
+
+            // ---- F6-2) toggle 回调：翻到 ON / OFF 各断言一次 + 胶囊随态换 sprite
+            bool dbgGot = false;
+            home3.OnDebugChanged = v => dbgGot = v;
+            home3.PressDebugToggle();
+            var dbgOnPill = home3.DebugPill();
+            Check("debug-on-callback", dbgGot && home3.DebugUi && home3.DebugToggleText == "ON"
+                  && dbgOnPill != null && dbgOnPill.SpriteName == "pillOn",
+                  $"{dbgGot}/{home3.DebugUi}/{home3.DebugToggleText}/{dbgOnPill?.SpriteName}");
+            home3.PressDebugToggle();
+            var dbgOffPill = home3.DebugPill();
+            Check("debug-back-off", !dbgGot && !home3.DebugUi && home3.DebugToggleText == "OFF"
+                  && dbgOffPill != null && dbgOffPill.SpriteName == "pillOff",
+                  $"{dbgGot}/{home3.DebugUi}/{home3.DebugToggleText}/{dbgOffPill?.SpriteName}");
+
+            // ---- F6-3) 调试模式胶囊等比 276:108（与 F3/F4/F5 同款版式）
+            bool dbgRatioOk = dbgOnPill != null && dbgOnPill.Height > 1f
+                && Mathf.Abs(dbgOnPill.Width / dbgOnPill.Height - 276f / 108f) < 0.02f;
+            Check("debug-pill-aspect-276-108", dbgRatioOk,
+                  $"{dbgOnPill?.Width:F1}x{dbgOnPill?.Height:F1} target={276f/108f:F4}");
+
+            // ---- F6-4) 持久化（真实落点 = Bootstrap.SetDebugMode；编辑态无驱动则仅写数据态+键）
+            //      + 新实例重开子页回填。默认态下 CgDebugTweaks 基线全关（无 debug.cfg）。
+            boot.SetDebugMode(true);
+            Check("debug-pref-persisted", PlayerPrefs.HasKey(CgHomeUi.PrefDebug)
+                  && PlayerPrefs.GetInt(CgHomeUi.PrefDebug, -1) == 1
+                  && CgDebugTweaks.DebugMode,
+                  $"{PlayerPrefs.GetInt(CgHomeUi.PrefDebug, -1)}/mode={CgDebugTweaks.DebugMode}");
+            home3.CloseSettingsPage();
+            home3.OpenSettingsPage();          // SyncPlaybackPrefs 回填 = ON
+            Check("debug-refill-new-instance", home3.DebugUi && home3.DebugToggleText == "ON",
+                  $"{home3.DebugUi}/{home3.DebugToggleText}");
+            // 关闭调试 → 键回 0、全局模式回 false；清理现场给后续胶囊样式测试一个干净基线
+            boot.SetDebugMode(false);
+            Check("debug-off-persisted-clears", PlayerPrefs.GetInt(CgHomeUi.PrefDebug, -1) == 0
+                  && !CgDebugTweaks.DebugMode,
+                  $"{PlayerPrefs.GetInt(CgHomeUi.PrefDebug, -1)}/mode={CgDebugTweaks.DebugMode}");
+            home3.CloseSettingsPage();
 
             // ================================================================ F3/F4/F5 花纹胶囊样式（2026-11-15）
             // 真值：uis.bundle / UI_Option（work/tmp/fps_toggle_probe/fps_toggle_probe.json）：
@@ -585,6 +629,8 @@ public static class CgHomeSmoke
             PlayerPrefs.DeleteKey(CgHomeUi.PrefFps);        // F3/F4/F5 键不归 ClearPrefs 管，单独清
             PlayerPrefs.DeleteKey(CgHomeUi.PrefClickAdv);
             PlayerPrefs.DeleteKey(CgHomeUi.PrefAutoPlay);
+            PlayerPrefs.DeleteKey(CgHomeUi.PrefDebug);
+            CgDebugTweaks.Reset();
         }
 
         string outPath = "D:/Unity/exp/out/home_smoke.json";
