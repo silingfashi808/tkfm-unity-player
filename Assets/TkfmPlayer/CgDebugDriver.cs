@@ -49,8 +49,15 @@ namespace TkfmPlayer
         public static bool AutoClick;
         /// <summary>直接起播的剧本 ID（空 = 走正常首页流程）。</summary>
         public static string StraightTo = "";
+        /// <summary>
+        /// 直接打开角色鉴赏并展示指定角色的 spine（0 = 不启用）。
+        /// 值释义：&lt;100000 视为 charID/cb 号；&gt;=100000 表示 <c>页面号+100000</c> 的强制模式（预留）。
+        /// </summary>
+        public static int CharaViewerId;
 
-        public static bool AnyActive => NoAudio || ZeroWait || FastForward || AutoClick || StraightTo.Length > 0;
+        public static bool AnyActive =>
+            NoAudio || ZeroWait || FastForward || AutoClick ||
+            StraightTo.Length > 0 || CharaViewerId > 0;
 
         public static string Describe()
         {
@@ -61,6 +68,7 @@ namespace TkfmPlayer
             if (FastForward) parts.Add("fastforward");
             if (AutoClick) parts.Add("autoclick");
             if (StraightTo.Length > 0) parts.Add("straightto=" + StraightTo);
+            if (CharaViewerId > 0) parts.Add("charaviewer=" + CharaViewerId);
             return string.Join(",", parts);
         }
 
@@ -68,6 +76,7 @@ namespace TkfmPlayer
         {
             NoAudio = ZeroWait = FastForward = AutoClick = false;
             StraightTo = "";
+            CharaViewerId = 0;
         }
     }
 
@@ -118,6 +127,14 @@ namespace TkfmPlayer
                  * 单独开 noaudio 反而变慢，必须配 zerowait。这里明确告警。 */
                 if (CgDebugTweaks.NoAudio && !CgDebugTweaks.ZeroWait)
                     Debug.LogWarning("[cgdebug] noaudio 单独开启会让 auto 等待落到 2300ms 兜底（更慢）；建议同时开 zerowait=1");
+
+                /* straightto 与 charaviewer 互斥：两者都要独占首页/舞台，同时配置会互相打架。
+                 * 保留 charaviewer（它不依赖 Runner，优先级更明确），忽略 straightto。 */
+                if (CgDebugTweaks.StraightTo.Length > 0 && CgDebugTweaks.CharaViewerId > 0)
+                {
+                    Debug.LogWarning($"[cgdebug] straightto={CgDebugTweaks.StraightTo} 与 charaviewer={CgDebugTweaks.CharaViewerId} 互斥，本次只走 charaviewer");
+                    CgDebugTweaks.StraightTo = "";
+                }
             }
             catch (Exception e) { Debug.LogError("[cgdebug] start failed: " + e); }
         }
@@ -140,6 +157,14 @@ namespace TkfmPlayer
                     case "fastforward": CgDebugTweaks.FastForward = on; break;
                     case "autoclick":   CgDebugTweaks.AutoClick = on; break;
                     case "straightto":  CgDebugTweaks.StraightTo = on ? v : ""; break;
+                    case "charaviewer":
+                        /* 目标：直接打开角色鉴赏并停在该角色的 spine 展示页。
+                         * 值为 charID / cb 号（<100000）；0 或空 = 不启用。
+                         * 注意 cb 号与 charID 在本作里通常同号（CgActors 用 cb 当 charID），
+                         * 个别双人合并骨用 cb12001/13001 这类号，直接填该号即可。 */
+                        if (int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out var cid))
+                            CgDebugTweaks.CharaViewerId = cid > 0 ? cid : 0;
+                        break;
                 }
             }
         }
@@ -154,9 +179,18 @@ namespace TkfmPlayer
                 // ---- 直接起播：只做一次，等 bootstrap 就绪 ----
                 if (CgDebugTweaks.StraightTo.Length > 0 && boot != null && boot.Data != null)
                 {
-                    if (startedScripts.Add(CgDebugTweaks.StraightTo))
+                    if (startedScripts.Add("script:" + CgDebugTweaks.StraightTo))
                         StartStraight();
                 }
+
+                // ---- 角色鉴赏直达：两段式（Open 完成后才 SelectChar，否则 chars 尚未填充）----
+                if (CgDebugTweaks.CharaViewerId > 0 && boot != null && boot.CharaViewer != null)
+                {
+                    if (startedScripts.Add("chara:" + CgDebugTweaks.CharaViewerId))
+                        StartCharaViewer();
+                }
+                // 轮询选中（必须在 runner==null 早退之前，鉴赏页不依赖 Runner）
+                if (charaStage != 0) TickCharaViewer();
 
                 if (runner == null) return;
 
@@ -201,6 +235,76 @@ namespace TkfmPlayer
                 Debug.Log($"[cgdebug] straight-to {CgDebugTweaks.StraightTo}");
             }
             catch (Exception e) { Debug.LogError("[cgdebug] straight-to failed: " + e); }
+        }
+
+        /* ---- 角色鉴赏直达 --------------------------------------------------------
+         * CgCharaViewerUi.Open() 走 BeginLoad 分帧（Loading 覆盖层 + 若干沉降帧），
+         * 不是同步完成；而 chars 列表要等 OpenWork 里 ShowGridPage 之后才可用。
+         * 所以分两步：本帧 Open()，之后每帧轮询 Visible 与 chars 就绪，再 SelectChar。
+         *
+         * ShowChar 是私有的，公开入口有 SelectChar(id) / SelectIndex(i) / SelectTwins(cb)，
+         * 三者都走 ShowChar，所以统一用 SelectChar —— 它内部 FindIndex 找一个 id 匹配的条目，
+         * 双人条目（cb12001 等）也在 chars 里，因此 cb 号同样可直达。
+         * 若该 id 不在 chars（例如纯敌人/NPC 的 cb 不在 214 人名单），退化为"停在网格页"
+         * 并打日志说明，不做硬失败。 */
+        int charaStage;           // 0=待 Open  1=已 Open，等 chars 就绪  2=完成
+        int charaWaitFrames;
+        const int CharaWaitMaxFrames = 900;   // 15s @60fps，超时放弃
+
+        void StartCharaViewer()
+        {
+            try
+            {
+                var v = boot.CharaViewer;
+                if (boot.Home != null && boot.Home.Visible) boot.Home.Hide();
+                if (!v.Visible) v.Open();
+                charaStage = 1;
+                charaWaitFrames = 0;
+                Debug.Log($"[cgdebug] charaviewer open, target id={CgDebugTweaks.CharaViewerId}");
+            }
+            catch (Exception e) { Debug.LogError("[cgdebug] charaviewer failed: " + e); }
+        }
+
+        /// <summary>等鉴赏页就绪后选中目标角色。返回 true 表示本帧已完成或已放弃。</summary>
+        bool TickCharaViewer()
+        {
+            if (charaStage == 0) return true;
+            var v = boot != null ? boot.CharaViewer : null;
+            if (v == null) { charaStage = 0; return true; }
+
+            charaWaitFrames++;
+            if (charaWaitFrames > CharaWaitMaxFrames)
+            {
+                Debug.LogWarning($"[cgdebug] charaviewer 等待超时（{CharaWaitMaxFrames} 帧），放弃选中 id={CgDebugTweaks.CharaViewerId}");
+                charaStage = 0;
+                return true;
+            }
+
+            // 页面还没显示出来 → 继续等（BeginLoad 的分帧尚未跑到 ShowGridPage）
+            if (!v.Visible) return false;
+
+            int want = CgDebugTweaks.CharaViewerId;
+            /* 完成判定用 SpineLoaded（骨架真正装好）而不是只看 SelectedId：
+             * ShowChar 会先置 SelectedId 再异步 Load，之后还有表情/衣架/触摸分区若干步；
+             * SpineLoaded=true 才是"可以去抓图/量性能"的时刻。
+             * 双人合并骨走 SelectChar 也成立 —— chars 里就有 cb12001 这类条目。 */
+            if (v.SelectedId == want && v.SpineLoaded)
+            {
+                Debug.Log($"[cgdebug] charaviewer ready id={want} label={v.SelectedLabel}");
+                charaStage = 0;
+                return true;
+            }
+
+            // 页面可见即可选中；chars 未填充时 SelectChar 内部会打"列表没有 id"并忽略，
+            // 所以这里先尝试，失败就下一帧再来（最多到超时）。
+            if (v.SelectedId != want) v.SelectChar(want);
+
+            if (v.SelectedId == want && v.SpineLoaded) { charaStage = 0; return true; }
+
+            // 首帧尝试无效时提示一次（避免刷屏）
+            if (charaWaitFrames == 30)
+                Debug.Log($"[cgdebug] charaviewer 尚未就绪 id={want}（selected={v.SelectedId} spineLoaded={v.SpineLoaded}），继续等待…");
+            return false;
         }
     }
 }
