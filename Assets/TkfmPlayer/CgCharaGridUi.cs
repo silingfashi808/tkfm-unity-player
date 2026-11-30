@@ -304,6 +304,9 @@ namespace TkfmPlayer
         public string CategoryOf(int id) => chars.Find(c => c.id == id)?.category ?? "";
         /// <summary>条目的显示名（含双人合成名）。</summary>
         public string NameOfSpine(int id) => chars.Find(c => c.id == id)?.name ?? "";
+        /// <summary>条目的稀有度档位（0=N/1=R/2=SR/3=SSR；-1 = 不在列表）。语音页
+        /// n=14..17 的「非 N 卡才显示」判定用它（Character_C.rare 同源）。</summary>
+        public int RarityOf(int id) => chars.Find(c => c.id == id)?.rarity ?? -1;
 
         /// <summary>条目的双人成员（空 = 非双人）。</summary>
         public int[] TwinsMembersOf(int id) => chars.Find(c => c.id == id)?.twinsMembers.ToArray() ?? new int[0];

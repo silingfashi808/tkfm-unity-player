@@ -175,7 +175,7 @@ public static class CgCharaShot
             // B = 隐藏右缘钮组 + 缩放条（两 capture 之间不泵帧 → spine 姿态不动 → 差分纯 UI）
             var uiGos = new List<GameObject>();
             foreach (var n in new[] { "BtnHanger1", "BtnHanger2", "BtnHanger3", "BtnCloth",
-                                      "BtnZoomOut", "BtnZoomIn", "ZoomSlider" })
+                                      "BtnZoomOut", "BtnZoomIn", "ZoomSlider", "BtnVoice" })
             {
                 var go = GameObject.Find(n);
                 if (go != null) { uiGos.Add(go); go.SetActive(false); }
@@ -240,6 +240,34 @@ public static class CgCharaShot
                 : "D:/Unity/exp/out/chara_smoke/chara_shot_viewer.png";
             Debug.Log($"[chara-shot] viewer -> {viewerPng}");
             WritePng(texA, viewerPng);
+            // 页 3：语音鉴赏页（2026-11-30）—— 打开 22 槽列表并出图
+            string voicePng = null;
+            try
+            {
+                viewer.OpenVoicePage();
+                Pump(viewer, 5);
+                Canvas.ForceUpdateCanvases();
+                var texV = Capture(stage, canvas, uiCam, w, h);
+                voicePng = "D:/Unity/exp/out/chara_smoke/chara_shot_voice.png";
+                WritePng(texV, voicePng);
+                result["voicePage"] = new
+                {
+                    visible = viewer.VoicePageVisible,
+                    slots = viewer.VoiceSlotCount,
+                    unlocked = viewer.VoiceUnlockedCount,
+                    playable = viewer.VoicePagePlayableCount,
+                    png = voicePng,
+                };
+                Debug.Log($"[chara-shot] voice -> {voicePng} slots={viewer.VoiceSlotCount} unlocked={viewer.VoiceUnlockedCount}");
+                UnityEngine.Object.DestroyImmediate(texV);
+                viewer.CloseVoicePage();
+                Pump(viewer, 3);
+            }
+            catch (Exception ve)
+            {
+                Debug.LogWarning("[chara-shot] 语音页出图失败: " + ve.Message);
+            }
+
             result["viewer"] = new
             {
                 hangerDiff = new[] { h1, h2, h3 },

@@ -628,25 +628,21 @@ public static class CgCharaViewerSmoke
 
             viewer.Loading = null;           // 解绑注入引用（finally 仍显式销毁注入实例的 GameObject）
 
-            /* ---- 13) 触摸交互（2026-11-22，仿原作首页看板娘；调研证据见
-             * work/tmp/agent_reports/task4_chara_touch.md）：分区命中/未命中、反应动画
-             * 确实切换且播完回 AVG_Idle、语音缺失静默跳过、Act_NN 分区优先、连点 5 次特殊
-             * 反应（UI_Home SPINE_CLICK_COUNT=5/TIME=3）、TouchArea 底层不透 UI、
-             * 关页触摸状态复位。动画推进用 PumpTouchFrame（animDt 口径手泵）。
-             * 命中点 = 立绘中心（重构后 SpineCenter=(0,-52)）。 */
-            viewer.SelectIndex(0);           // 10001：cb10001_0（无 Act_NN → 反应回退 AVG_Hit；语音池 133 条）
-            // 【2026-11-29】触摸反应改为默认关闭（TouchReactEnabled=false，用户口径"触摸系统延后
-            // 实现，先屏蔽触摸音效"）：先钉住出厂值，再显式打开跑下面这整段（断言的是"打开后"）。
-            Check("t-touch-react-default-off", !viewer.TouchReactEnabled,
-                  $"TouchReactEnabled={viewer.TouchReactEnabled}（默认必须为 false）");
-            viewer.TouchReactEnabled = true;
+            /* ---- 13) 触摸 + 语音（2026-11-30 正式实现，数据驱动 touch.json）。
+             * 断言口径全部来自真值：池 = (charID,touchID) 的 group 随机取一、group 内逐句；
+             * ani>9 → Act_NN / ≤9 → AVG_Hit、idle → AVG_Idle、emo → ChangeEmo、voice → se<id>_jp；
+             * 破衣 = brk=1 的胸池 3 秒 5 次升一档；语音页 22 槽 + 稀有度/羁绊锁。
+             * 动画推进用 PumpTouchFrame（animDt 口径手泵）。 */
+            viewer.SelectIndex(0);           // 10001：触摸池 0/1/2/98/99/100 齐全
+            Check("t-touch-data", viewer.HasTouchData && viewer.TouchPoolCount(0) == 4
+                  && viewer.TouchPoolCount(1) == 2 && viewer.TouchPoolCount(2) == 1
+                  && viewer.TouchPoolCount(100) == 3,
+                  $"data={viewer.HasTouchData} p0={viewer.TouchPoolCount(0)} p1={viewer.TouchPoolCount(1)} p2={viewer.TouchPoolCount(2)} p100={viewer.TouchPoolCount(100)}");
             Check("t-select0-loaded", viewer.SpineLoaded && viewer.SelectedId == 10001,
                   viewer.SelectedId.ToString());
             Check("t-zones-from-prefab", viewer.TouchZonesFromPrefab && viewer.TouchZoneCount == 3,
                   $"{viewer.TouchZonesFromPrefab}/{viewer.TouchZoneCount}（prefab 真值 Touch_00/01/02）");
 
-            // 命中/未命中：固定比例显示下取立绘 bounds 中心（随骨架原点/原生尺寸变化，不能再写死
-            // (0,-52)）；未命中点取 Touch 多边形世界 AABB 外（collider 包围盒外推 30px）。
             var tB = UnionBoundsOf(viewer.SpineRoot);
             var tc = tB.HasValue ? (Vector2)tB.Value.center : new Vector2(0f, -52f);
             int zoneCenter = viewer.TouchZoneAt(tc.x, tc.y);
@@ -656,87 +652,80 @@ public static class CgCharaViewerSmoke
             Check("t-zone-miss-outside-bounds", zoneMiss == -1,
                   $"{zoneMiss}（Touch 多边形 AABB x={colB?.max.x:F0} 外 30px）");
 
-            // 反应：命中 → cb10001 无 Act_NN → AVG_Hit；ReactBusy；track0 当前动画确实切换
-            bool reacted = viewer.TouchReactAt(tc.x, tc.y);
+            // 命中 → 抽一条 group 起播：单句池（pool 0 全是 1 行）→ 播完停住（InteractActive）
+            viewer.SetIdleEnabledForTest(false);   // 关待机，避免干扰后续帧计数
+            bool reacted = viewer.TouchAt(tc.x, tc.y);
             string curAnim0 = viewer.SpineSAnim?.state?.GetCurrent(0)?.Animation?.Name ?? "";
-            Check("t-react-started", reacted && viewer.ReactBusy && viewer.LastReactAnimation == "AVG_Hit",
-                  $"{reacted}/{viewer.ReactBusy}/{viewer.LastReactAnimation}");
-            Check("t-react-anim-switched", curAnim0 == "AVG_Hit", curAnim0);
-            Check("t-voice-skip-silent-editmode", viewer.LastVoiceName == "" && viewer.VoicePoolCount > 0,
-                  $"{viewer.LastVoiceName}/{viewer.VoicePoolCount}（edit-mode 无 Audio → 静默跳过；10001 号段 133 条）");
+            Check("t-touch-started", reacted && viewer.InteractActive && viewer.InteractLineCount == 1,
+                  $"{reacted}/{viewer.InteractActive}/{viewer.InteractLineCount}");
+            Check("t-touch-anim-avg-hit", viewer.LastReactAnimation == "AVG_Hit" && curAnim0 == "AVG_Hit",
+                  $"{viewer.LastReactAnimation}/{curAnim0}（ani 3/4 → AVG_Hit 基础受击）");
+            Check("t-touch-text-sc", !string.IsNullOrEmpty(viewer.LastTouchText),
+                  viewer.LastTouchText);
 
-            // 反应期间再点击：不重启（返回 false、ReactBusy 保持、动画名不变）
-            bool again = viewer.TouchReactAt(tc.x, tc.y);
-            Check("t-react-busy-no-restart", !again && viewer.ReactBusy && viewer.LastReactAnimation == "AVG_Hit",
-                  $"{again}/{viewer.ReactBusy}/{viewer.LastReactAnimation}");
-
-            // 播完回 AVG_Idle：手泵帧直到反应结束（排队回待机走 op18 同款 AddAnimation）
-            int pump0 = 0;
-            for (; pump0 < 1800 && viewer.ReactBusy; pump0++) viewer.PumpTouchFrame(1f / 60f);
-            string curAnim1 = viewer.SpineSAnim?.state?.GetCurrent(0)?.Animation?.Name ?? "";
-            Check("t-react-returns-idle", !viewer.ReactBusy && curAnim1 == "AVG_Idle",
-                  $"{pump0}帧/{curAnim1}");
-
-            // 语音缺失：10023 无 (charID-9001) 号段 → 池空、命中反应照常、LastVoice 空、不报错
-            viewer.SelectChar(10023);
-            bool r10023 = viewer.TouchReactAt(0f, -52f);
-            for (int i = 0; i < 1800 && viewer.ReactBusy; i++) viewer.PumpTouchFrame(1f / 60f);
-            Check("t-voice-missing-silent", viewer.SpineLoaded && viewer.SelectedId == 10023
-                  && viewer.VoicePoolCount == 0 && r10023 && viewer.LastVoiceName == "",
-                  $"{viewer.SelectedId}/{viewer.VoicePoolCount}/{r10023}/{viewer.LastVoiceName}");
-            Check("t-voice-missing-react-avg-hit", viewer.LastReactAnimation == "AVG_Hit",
-                  viewer.LastReactAnimation);
-
-            // Act_NN 路径：10018（cb10018_0 带 Act_11/Act_12；注意 10006 的 Act 只在 _2 变体，
-            // _0 没有 —— 不能当 Act 样本）→ 分区 0 优先 Act_11、分区 1 优先 Act_12、
-            // 分区 2 无 Act_13 → 随机（Act_11/Act_12）；每轮播完回 AVG_Idle 再点下一次
-            viewer.SelectChar(10018);
-            Check("t-act-char-loaded", viewer.SpineLoaded && viewer.SelectedId == 10018,
-                  viewer.SelectedId.ToString());
+            // 多句组：12001 的双人段（pool 0 grp 1 = 3 行）→ 逐句推进到结束
+            viewer.SelectChar(12001);
+            Check("t-twins-pool", viewer.SpineLoaded && viewer.TouchPoolCount(0) == 12,
+                  $"pool0={viewer.TouchPoolCount(0)}");
             viewer.TouchReactZone(0);
-            Check("t-act-zone0-prefer-act11", viewer.LastReactAnimation == "Act_11" && viewer.ReactBusy,
-                  viewer.LastReactAnimation);
-            for (int i = 0; i < 1800 && viewer.ReactBusy; i++) viewer.PumpTouchFrame(1f / 60f);
-            viewer.TouchReactZone(1);
-            Check("t-act-zone1-prefer-act12", viewer.LastReactAnimation == "Act_12",
-                  viewer.LastReactAnimation);
-            for (int i = 0; i < 1800 && viewer.ReactBusy; i++) viewer.PumpTouchFrame(1f / 60f);
-            viewer.TouchReactZone(2);
-            Check("t-act-zone2-random", viewer.LastReactAnimation == "Act_11" || viewer.LastReactAnimation == "Act_12",
-                  viewer.LastReactAnimation);
-            for (int i = 0; i < 1800 && viewer.ReactBusy; i++) viewer.PumpTouchFrame(1f / 60f);
-            Check("t-act-zone2-returns-idle", !viewer.ReactBusy
-                  && (viewer.SpineSAnim?.state?.GetCurrent(0)?.Animation?.Name == "AVG_Idle"),
-                  viewer.SpineSAnim?.state?.GetCurrent(0)?.Animation?.Name ?? "");
+            Check("t-twins-group-lines", viewer.InteractActive && viewer.InteractLineCount >= 2,
+                  $"lines={viewer.InteractLineCount}");
+            for (int i = 0; i < 3000 && viewer.InteractActive; i++) viewer.PumpTouchFrame(1f / 60f);
+            Check("t-twins-group-finished", !viewer.InteractActive,
+                  $"active={viewer.InteractActive}（多句组逐句播完）");
 
-            // 连点特殊反应：第 1 次命中起播（计数 1），3 次落在反应期（只计数不重启），
-            // 播完（滚动窗口内）第 5 次命中 → 特殊 = 最高编号 Act_12，计数清零
-            int hitZone18 = viewer.TouchZoneAt(0f, -52f);
-            Check("t-act-zone-hit-10018", hitZone18 >= 0, hitZone18.ToString());
-            bool h1 = viewer.TouchReactAt(0f, -52f);
-            viewer.TouchReactAt(0f, -52f);         // 反应在播：仅累计连点计数
-            viewer.TouchReactAt(0f, -52f);
-            viewer.TouchReactAt(0f, -52f);
-            Check("t-special-busy-counting", h1 && viewer.ReactBusy && viewer.TouchHitCount == 4,
-                  $"{h1}/{viewer.ReactBusy}/{viewer.TouchHitCount}");
-            for (int i = 0; i < 1800 && viewer.ReactBusy; i++) viewer.PumpTouchFrame(1f / 60f);
-            bool h5 = viewer.TouchReactAt(0f, -52f);
-            Check("t-special-hit5", h5 && viewer.LastReactAnimation == "Act_12" && viewer.TouchHitCount == 0,
-                  $"{h5}/{viewer.LastReactAnimation}/{viewer.TouchHitCount}");
-            for (int i = 0; i < 1800 && viewer.ReactBusy; i++) viewer.PumpTouchFrame(1f / 60f);
-            Check("t-special-returns-idle", !viewer.ReactBusy
-                  && (viewer.SpineSAnim?.state?.GetCurrent(0)?.Animation?.Name == "AVG_Idle"),
-                  viewer.SpineSAnim?.state?.GetCurrent(0)?.Animation?.Name ?? "");
+            // 破衣：UI_Home.ClickMainPic 真值 —— brk=1（胸池 touchID=1）3 秒窗口内每 5 次 +1 档，
+            // clamp 1..3。10001 装载即 Lv1，5 次点胸 → Lv2；再 5 次 → Lv3；再 5 次保持 Lv3。
+            viewer.SelectChar(10001);
+            viewer.SetIdleEnabledForTest(false);
+            int diff0 = viewer.CurrentDiff;
+            // 用渲染 bounds（画布空间真值）网格扫描找一个真正命中 Touch_01 的点：
+            // 多边形是手绘凹形 + 分区 transform 与视觉 mesh 不在同一节点，直接取 collider
+            // bounds 中心不可靠（2026-11-30 实测）。扫描走 TouchZoneAt 同一条命中路径。
+            var breastPt = FindZonePoint(viewer, 1);
+            Check("t-break-zone1-exists", breastPt.HasValue, breastPt?.ToString() ?? "null");
+            int hitZone1 = breastPt.HasValue ? viewer.TouchZoneAt(breastPt.Value.x, breastPt.Value.y) : -1;
+            Check("t-break-zone1-hit", hitZone1 == 1, $"zone={hitZone1}（Touch_01 胸区）");
+            int diffBefore = viewer.CurrentDiff;
+            for (int i = 0; i < 5; i++) viewer.TouchAt(breastPt.Value.x, breastPt.Value.y);
+            Check("t-break-cloth-level-up", viewer.CurrentDiff == Mathf.Min(3, diffBefore + 1)
+                  && viewer.BreakClickCount == 0,
+                  $"diff {diffBefore}->{viewer.CurrentDiff} count={viewer.BreakClickCount}");
+            for (int i = 0; i < 5; i++) viewer.TouchAt(breastPt.Value.x, breastPt.Value.y);
+            Check("t-break-cloth-clamp3", viewer.CurrentDiff == 3 && viewer.BreakClickCount == 0,
+                  $"diff={viewer.CurrentDiff} count={viewer.BreakClickCount}（clamp 3）");
+            // 点全身区（touchID=0）不计数（brk=0）
+            int before0 = viewer.BreakClickCount;
+            var bodyPt = FindZonePoint(viewer, 0);
+            if (bodyPt.HasValue) viewer.TouchAt(bodyPt.Value.x, bodyPt.Value.y);
+            Check("t-break-no-count-body", viewer.BreakClickCount == before0,
+                  $"{before0}->{viewer.BreakClickCount}（touchID=0 的 brk=0）");
 
-            // TouchArea 在场且位于容器最底层（顶栏先收点击 → UI 点击不触发触摸分区；
-            // 网格页时网格自身 Image 挡射线，点卡不触发 spine 触摸 —— 见 select0-grid-hidden）
+            // 语音页：10001 22 槽全可播；n=18..22 羁绊锁；稀有度 10001=SSR 使 14..17 可见
+            viewer.OpenVoicePage();
+            Check("t-voice-page-open", viewer.VoicePageVisible && viewer.VoiceSlotCount == 22,
+                  $"{viewer.VoicePageVisible}/{viewer.VoiceSlotCount}");
+            Check("t-voice-page-playable", viewer.VoicePagePlayableCount == 22,
+                  viewer.VoicePagePlayableCount.ToString());
+            Check("t-voice-locked-default", viewer.VoiceUnlockedCount == 17,
+                  $"{viewer.VoiceUnlockedCount}（0 羁绊 → 18..22 锁）");
+            viewer.SetKizunaForTest(5);
+            Check("t-voice-kizuna5-unlocks", viewer.VoiceUnlockedCount == 22,
+                  viewer.VoiceUnlockedCount.ToString());
+            viewer.SetKizunaForTest(0);
+            viewer.PlayVoiceSlot(0);              // edit-mode 无 Audio → 静默，只验不抛
+            Check("t-voice-slot-play", viewer.VoiceLastPlayedIndex == 0, viewer.VoiceLastPlayedIndex.ToString());
+            Check("t-voice-diff-hidden", !viewer.VoiceDiffVisible, "10176 才显示差分开关");
+            viewer.CloseVoicePage();
+            Check("t-voice-page-closed", !viewer.VoicePageVisible, viewer.VoicePageVisible.ToString());
+
+            // TouchArea 在场且位于容器最底层
             Check("t-touch-area-bottom", viewer.TouchAreaBottom, viewer.TouchAreaBottom);
 
-            // 关页复位：分区清空、ReactBusy 收口
             viewer.Close();
-            Check("t-close-resets-touch", viewer.TouchZoneCount == 0 && !viewer.ReactBusy
+            Check("t-close-resets-touch", viewer.TouchZoneCount == 0 && !viewer.InteractActive
                   && !viewer.TouchZonesFromPrefab,
-                  $"{viewer.TouchZoneCount}/{viewer.ReactBusy}/{viewer.TouchZonesFromPrefab}");
+                  $"{viewer.TouchZoneCount}/{viewer.InteractActive}/{viewer.TouchZonesFromPrefab}");
 
             /* ---- 14) 换装（2026-11-22 任务 B）：右缘衣架 BtnR1/R2/R3 → cb<id>_<cloth>。
              * cb10001（魔王巴尔）三变体齐全（bundle_index 对账）→ HasClothPrefab 探测均真、
@@ -902,16 +891,16 @@ public static class CgCharaViewerSmoke
                   && Mathf.Abs(dragP1.y - dragP0.y) < 1e-3f,
                   $"({dragP0.x:F1},{dragP0.y:F1})->({dragP1.x:F1},{dragP1.y:F1})（÷UiK=×{1f / CgActors.UiK:F2}）");
             // 拖动抑制一次点击：dragSuppressClick 置位 → 第一次点击被吞、再一次正常反应
-            string lastBeforeDrag = viewer.LastReactAnimation;
+            string lastBeforeDrag = viewer.LastTouchText;
             var dragHit = UnionBoundsOf(viewer.SpineRoot);
             var dh = dragHit.HasValue ? (Vector2)dragHit.Value.center : new Vector2(0f, -52f);
             viewer.TouchAreaClickForTest(dh.x, dh.y);
-            Check("drag-suppress-click", !viewer.ReactBusy && viewer.LastReactAnimation == lastBeforeDrag,
-                  $"react={viewer.LastReactAnimation}（拖后首次点击被抑制）");
+            Check("drag-suppress-click", !viewer.InteractActive && viewer.LastTouchText == lastBeforeDrag,
+                  $"text={viewer.LastTouchText}（拖后首次点击被抑制）");
             viewer.TouchAreaClickForTest(dh.x, dh.y);
-            Check("drag-suppress-once-fires", viewer.ReactBusy && viewer.LastReactAnimation.Length > 0,
-                  $"react={viewer.LastReactAnimation}（第二次点击恢复正常）");
-            for (int i = 0; i < 1800 && viewer.ReactBusy; i++) viewer.PumpTouchFrame(1f / 60f);
+            Check("drag-suppress-once-fires", viewer.InteractActive,
+                  $"active={viewer.InteractActive}（第二次点击恢复正常）");
+            viewer.PumpTouchFrame(0.1f);
             // 大位移四向钳制（累链：每次以当前位置为起点；断言 = 相对基线的偏移恰在真值边界）
             viewer.DragSpineForTest(5000f, 0f);
             var dragX = viewer.SpineLocalPosition;
@@ -1030,16 +1019,16 @@ public static class CgCharaViewerSmoke
             Check("p-pinch-fresh-baseline", Mathf.Abs(viewer.ZoomFactor - 1.4f) < 1e-4f
                   && Mathf.Abs(viewer.ZoomSlider.value - 1.4f) < 1e-4f,
                   $"zoom={viewer.ZoomFactor:F2}（新基线 0.7×400/200；pinch 基线已随换装清空）");
-            string prePinchReact = viewer.LastReactAnimation;
+            string prePinchReact = viewer.LastTouchText;
             var pinchHit = UnionBoundsOf(viewer.SpineRoot);
             var ph = pinchHit.HasValue ? (Vector2)pinchHit.Value.center : new Vector2(0f, -52f);
             viewer.TouchAreaClickForTest(ph.x, ph.y);    // pinch 后首次点击：被抑制（吞一次）
-            Check("p-pinch-suppress-click", !viewer.ReactBusy && viewer.LastReactAnimation == prePinchReact,
-                  $"react={viewer.LastReactAnimation}（pinch 置 dragSuppressClick → 首次点击被吞）");
+            Check("p-pinch-suppress-click", !viewer.InteractActive && viewer.LastTouchText == prePinchReact,
+                  $"text={viewer.LastTouchText}（pinch 置 dragSuppressClick → 首次点击被吞）");
             viewer.TouchAreaClickForTest(ph.x, ph.y);    // 第二次点击：恢复正常反应
-            Check("p-pinch-suppress-once", viewer.ReactBusy && viewer.LastReactAnimation.Length > 0,
-                  $"react={viewer.LastReactAnimation}（抑制只吞一次）");
-            for (int i = 0; i < 1800 && viewer.ReactBusy; i++) viewer.PumpTouchFrame(1f / 60f);
+            Check("p-pinch-suppress-once", viewer.InteractActive,
+                  $"active={viewer.InteractActive}（抑制只吞一次）");
+            viewer.PumpTouchFrame(0.1f);
             var pdragP0 = viewer.SpineLocalPosition;
             viewer.DragSpineForTest(20f, 0f);            // 单指拖动照旧（与 OnDrag 同一 ApplyDrag 路径）
             var pdragP1 = viewer.SpineLocalPosition;
@@ -1071,6 +1060,24 @@ public static class CgCharaViewerSmoke
         Debug.Log($"[chara-smoke] {(fails.Count == 0 ? "ALL PASS" : "FAILED " + fails.Count)} -> {outPath}");
         EditorApplication.Exit(fails.Count == 0 ? 0 : 1);
         return fails.Count;
+    }
+
+    // 在立绘渲染 bounds（画布空间 = TouchZoneAt 入参空间）里网格扫描，返回第一个命中
+    // 指定分区的点；null = 找不到（该分区不在可视 bounds 内或不存在）。
+    static Vector2? FindZonePoint(CgCharaViewerUi viewer, int zone)
+    {
+        var b = UnionBoundsOf(viewer.SpineRoot);
+        if (!b.HasValue) return null;
+        var bb = b.Value;
+        const int NX = 48, NY = 64;
+        for (int iy = 1; iy < NY; iy++)
+            for (int ix = 1; ix < NX; ix++)
+            {
+                float x = Mathf.Lerp(bb.min.x, bb.max.x, ix / (float)NX);
+                float y = Mathf.Lerp(bb.min.y, bb.max.y, iy / (float)NY);
+                if (viewer.TouchZoneAt(x, y) == zone) return new Vector2(x, y);
+            }
+        return null;
     }
 
     // 按名字取 viewer 钮底板 Image 的 alpha（§18 真值断言：UIbtn_007 底板序列化 alpha=0）。

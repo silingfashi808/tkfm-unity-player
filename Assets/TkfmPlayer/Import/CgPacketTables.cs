@@ -213,6 +213,97 @@ namespace TkfmPlayer
             return true;
         }
 
+        // ------------------------------------------------------------ 触摸/语音表（P4b，2026-11-30）
+        /// <summary>
+        /// maindata/Interactive（84230 B / 265 角色 / 3671 行 / 22 B 行）：
+        ///   u32 titleCount + u32[] titleCharIDs
+        ///   重复到 EOF：u32 unknown(=1), u16 charID, u16 twinsBase, u32 n,
+        ///     n × {u8 grp, u16 actor, u8 touchID, i32 talkID, u16 ani, u16 idle,
+        ///          u8 emo, i32 voice, u16 actTime, u16 talker, u8 isBreakCloth}
+        /// 返回（原始记录数组, 标题语音角色表）。必须整表吃到 EOF。
+        /// </summary>
+        public struct TInteractRec
+        {
+            public int Grp, Actor, TouchID, TalkID, Ani, Idle, Emo, Voice, ActTime, Talker, IsBreakCloth;
+        }
+        public sealed class InteractTable
+        {
+            public readonly List<int> TitleCharIds = new List<int>();
+            public readonly Dictionary<int, List<TInteractRec>> Chars = new Dictionary<int, List<TInteractRec>>();
+            public readonly Dictionary<int, int> TwinsBase = new Dictionary<int, int>();
+        }
+
+        public static bool TryReadInteractive(byte[] d, out InteractTable t, out string err)
+        {
+            t = new InteractTable();
+            err = null;
+            const int REC = 22;
+            if (!Checked(d, 4, out err)) return false;
+            int ntitle = ReadI32(d, 0);
+            int pos = 4;
+            if (!Checked(d, pos + ntitle * 4, out err)) return false;
+            for (int i = 0; i < ntitle; i++) t.TitleCharIds.Add(ReadI32(d, pos + i * 4));
+            pos += ntitle * 4;
+            while (pos < d.Length)
+            {
+                if (!Checked(d, pos + 12, out err)) return false;
+                pos += 4;                                  // unknown
+                int cid = ReadU16(d, pos);
+                int twins = ReadU16(d, pos + 2);
+                int cnt = ReadI32(d, pos + 4);
+                pos += 8;
+                if (cnt < 0 || !Checked(d, pos + cnt * REC, out err)) { err = $"记录数越界 cnt={cnt}"; return false; }
+                if (!t.Chars.TryGetValue(cid, out var list)) t.Chars[cid] = list = new List<TInteractRec>();
+                t.TwinsBase[cid] = twins;
+                for (int i = 0; i < cnt; i++)
+                {
+                    int o = pos + i * REC;
+                    list.Add(new TInteractRec
+                    {
+                        Grp = d[o],
+                        Actor = ReadU16(d, o + 1),
+                        TouchID = d[o + 3],
+                        TalkID = ReadI32(d, o + 4),
+                        Ani = ReadU16(d, o + 8),
+                        Idle = ReadU16(d, o + 10),
+                        Emo = d[o + 12],
+                        Voice = ReadI32(d, o + 13),
+                        ActTime = ReadU16(d, o + 17),
+                        Talker = ReadU16(d, o + 19),
+                        IsBreakCloth = d[o + 21],
+                    });
+                }
+                pos += cnt * REC;
+            }
+            if (pos != d.Length) { err = $"尾部没对齐 pos={pos} size={d.Length}"; return false; }
+            return true;
+        }
+
+        /// <summary>CommonStr_{jp,sc}（TIntTextData 同构）→ 需要的 id 集合。
+        /// 只取语音页标签 10601..10622 与羁绊提示 10410，避免把 2000 行系统串全搬进
+        /// touch.json。返回 id → 文本。</summary>
+        public static bool TryReadCommonStr(byte[] d, out Dictionary<int, string> map, out string err)
+        {
+            map = new Dictionary<int, string>();
+            err = null;
+            if (!Checked(d, 4, out err)) return false;
+            int cnt = ReadI32(d, 0);
+            int pos = 4;
+            for (int i = 0; i < cnt; i++)
+            {
+                if (!Checked(d, pos + 6, out err)) return false;
+                int tid = ReadI32(d, pos);
+                int len = ReadU16(d, pos + 4);
+                pos += 6;
+                if (!Checked(d, pos + len, out err)) return false;
+                if ((tid >= 10601 && tid <= 10622) || tid == 10410)
+                    map[tid] = Decode(d, pos, len, out _);
+                pos += len;
+            }
+            if (pos != d.Length) { err = $"尾部没对齐 pos={pos} size={d.Length}"; return false; }
+            return true;
+        }
+
         // ------------------------------------------------------------ 工具
         static bool Checked(byte[] d, int need, out string err)
         {

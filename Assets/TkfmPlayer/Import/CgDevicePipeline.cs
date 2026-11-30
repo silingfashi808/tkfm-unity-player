@@ -260,6 +260,9 @@ namespace TkfmPlayer
                 report.Portraits = plan.PortraitIds.Count;
                 report.PageScripts = op16.ByPage.Count;
 
+                // ---- S6b P4b 触摸/语音数据（2026-11-30）：Interactive + InteractiveStr + CommonStr → touch.json
+                yield return StageTouchJson(dataRoot, mainTables.Interact, textTables, report, log);
+
                 // ---- S7 P6 音频名表（主线程逐包 GetAllAssetNames）
                 yield return StageAudio(dataRoot, bundlesDir, fams, opt, report, state, log);
 
@@ -291,12 +294,16 @@ namespace TkfmPlayer
             public Dictionary<string, string> TextSc;
             public Dictionary<int, string[]> NamesSc, NamesJp;
             public Dictionary<int, string> FemdomStr;
+            // ---- 2026-11-30 P4b 触摸/语音
+            public Dictionary<int, string> InteractStrSc, InteractStrJp;
+            public Dictionary<int, string> CommonStrSc, CommonStrJp;
         }
 
         sealed class MainTables
         {
             public Dictionary<int, CgCharRow> CharRows;
             public CgPacketTables.FemdomTable Femdom;
+            public CgPacketTables.InteractTable Interact;   // 2026-11-30 P4b 触摸/语音
         }
 
         // ============================================================ 家族
@@ -654,6 +661,8 @@ namespace TkfmPlayer
             Dictionary<string, string> textScLocal = null;
             Dictionary<int, string[]> namesScLocal = null, namesJpLocal = null;
             Dictionary<int, string> femdomStrLocal = null;
+            Dictionary<int, string> interactScLocal = null, interactJpLocal = null;
+            Dictionary<int, string> commonScLocal = null, commonJpLocal = null;
             var th = new Thread(() =>
             {
                 try
@@ -713,6 +722,30 @@ namespace TkfmPlayer
                             if (!CgPacketTables.TryReadFemdomStr(fs, out femdomStrLocal, out var e3))
                                 report.Warnings.Add("FemdomStr_sc 解析失败: " + e3);
                         }
+                        // InteractiveStr_<lang>：触摸台词（2026-11-30 P4b）
+                        if (bin.TryGetValue("InteractiveStr_" + lang, out var isr) && (lang == "sc" || lang == "jp"))
+                        {
+                            if (CgPacketTables.TryReadTextData(isr, out var imap, out var e4))
+                            {
+                                // TryReadTextData 用 string 键（TextData 语义）；触摸表按 int 查，转一次
+                                var conv = new Dictionary<int, string>(imap.Count);
+                                foreach (var ikv in imap)
+                                    if (int.TryParse(ikv.Key, out int ik)) conv[ik] = ikv.Value;
+                                if (lang == "sc") interactScLocal = conv;
+                                else interactJpLocal = conv;
+                            }
+                            else report.Warnings.Add("InteractiveStr_" + lang + " 解析失败: " + e4);
+                        }
+                        // CommonStr_<lang>：语音页标签（只取 10601..10622 + 10410）
+                        if (bin.TryGetValue("CommonStr_" + lang, out var csr) && (lang == "sc" || lang == "jp"))
+                        {
+                            if (CgPacketTables.TryReadCommonStr(csr, out var cmap, out var e5))
+                            {
+                                if (lang == "sc") commonScLocal = cmap;
+                                else commonJpLocal = cmap;
+                            }
+                            else report.Warnings.Add("CommonStr_" + lang + " 解析失败: " + e5);
+                        }
                     }
                 }
                 catch (Exception e) { werr = e; }
@@ -726,6 +759,10 @@ namespace TkfmPlayer
             tables.NamesSc = namesScLocal;
             tables.NamesJp = namesJpLocal;
             tables.FemdomStr = femdomStrLocal;
+            tables.InteractStrSc = interactScLocal;
+            tables.InteractStrJp = interactJpLocal;
+            tables.CommonStrSc = commonScLocal;
+            tables.CommonStrJp = commonJpLocal;
             report.TextEntries = textEntries;
             report.LanguagesWritten = langs;
             var skipped = opt.Languages.Where(l => l != opt.TextLang && bin.ContainsKey("TextData_" + l)).ToList();
@@ -762,7 +799,16 @@ namespace TkfmPlayer
                 else tables.Femdom = femdom;
             }
             else report.Warnings.Add("maindata 里没有 Femdom_C（图鉴槽位退化）");
-            log($"{TAG} Character_C={tables.CharRows?.Count ?? 0} 行 · Femdom_C={tables.Femdom?.RoomIds.Count ?? 0} 角色");
+
+            if (bin.TryGetValue("Interactive", out var itd))
+            {
+                if (!CgPacketTables.TryReadInteractive(itd, out var interact, out var e))
+                    report.Warnings.Add("Interactive 解析失败: " + e);
+                else tables.Interact = interact;
+            }
+            else report.Warnings.Add("maindata 里没有 Interactive（触摸/语音页数据缺失）");
+            log($"{TAG} Character_C={tables.CharRows?.Count ?? 0} 行 · Femdom_C={tables.Femdom?.RoomIds.Count ?? 0} 角色"
+                + $" · Interactive={tables.Interact?.Chars.Count ?? 0} 角色");
         }
 
         // ============================================================ S5 图像导出计划
@@ -1071,6 +1117,104 @@ namespace TkfmPlayer
             report.AudioMs = stageSw.Elapsed.TotalMilliseconds;
             log($"{TAG} 音频名表 +{entries.Count}（bundle 名表，时长装载后取；整段 {stageSw.Elapsed.TotalMilliseconds:F0}ms，其中 CRC {crcSw.Elapsed.TotalMilliseconds:F0}、逐包枚举 {bundleMs:F0}，其余为让帧/写盘；回退 {report.AudioStreamFallbacks} 包）");
             File.WriteAllText(manPath, man.ToString(Formatting.Indented), new UTF8Encoding(false));
+        }
+
+        // ============================================================ S6b P4b 触摸/语音数据（2026-11-30）
+        /// <summary>
+        /// maindata/Interactive + stringdata/InteractiveStr_{sc,jp} + CommonStr_{sc,jp}
+        /// → dataRoot/touch.json（结构 = PC work/tools/build_touch.py 产物，逐字段同构）。
+        /// 语音页 ok 标志：设备端没有 PC 导出的 mp3 清单，这里的 ok = 音频名表（manifest.audio）
+        /// 里存在对应 se<id>_jp 键（P6 阶段之后才写 manifest，所以本阶段先按 catalog 无判，
+        /// ok 恒 true 由播放器 ResolveVoice 再做最终裁决；PC 端 ok 仅用于界面"缺音频"提示）。
+        /// </summary>
+        static IEnumerator StageTouchJson(string dataRoot, CgPacketTables.InteractTable interact,
+                                          TextTables text, CgPipelineReport report, Action<string> log)
+        {
+            yield return null;
+            if (interact == null) { report.Warnings.Add("touch.json 跳过：Interactive 缺失"); yield break; }
+            var root = new JObject
+            {
+                ["version"] = 1,
+                ["source"] = "maindata/Interactive + InteractiveStr_{jp,sc} + CommonStr_{jp,sc}",
+                ["recordSize"] = 22,
+            };
+            var labels = new JObject();
+            var labelsJp = new JObject();
+            for (int i = 0; i < 22; i++)
+            {
+                int tid = 10601 + i;
+                string sc = text.CommonStrSc != null && text.CommonStrSc.TryGetValue(tid, out var a) ? a
+                    : (text.CommonStrJp != null && text.CommonStrJp.TryGetValue(tid, out var b) ? b : "");
+                string jp = text.CommonStrJp != null && text.CommonStrJp.TryGetValue(tid, out var c) ? c : "";
+                labels[tid.ToString()] = sc;
+                labelsJp[tid.ToString()] = jp;
+            }
+            root["labels"] = labels;
+            root["labelsJp"] = labelsJp;
+            root["kizunaHint"] = text.CommonStrSc != null && text.CommonStrSc.TryGetValue(10410, out var kh) ? kh : "羁绊等级{0}时开放";
+            var titles = new JArray();
+            foreach (var id in interact.TitleCharIds) titles.Add(id);
+            root["titleVoiceChars"] = titles;
+
+            var charsJo = new JObject();
+            foreach (var kv in interact.Chars)
+            {
+                int cid = kv.Key;
+                var pools = new JObject();
+                int unreachable = 0;
+                // grp 连续合并（与 PC build_touch 同口径）
+                var ordered = kv.Value;
+                var byTouch = new SortedDictionary<int, List<JObject>>();
+                JObject cur = null; int curGrp = int.MinValue;
+                foreach (var r in ordered)
+                {
+                    if (r.TouchID != 0 && r.TouchID != 1 && r.TouchID != 2
+                        && r.TouchID != 98 && r.TouchID != 99 && r.TouchID != 100)
+                    { unreachable++; continue; }
+                    if (!byTouch.TryGetValue(r.TouchID, out var list)) byTouch[r.TouchID] = list = new List<JObject>();
+                    if (cur == null || r.Grp != curGrp || list.Count == 0 || !ReferenceEquals(list[list.Count - 1], cur))
+                    {
+                        cur = new JObject { ["grp"] = r.Grp, ["lines"] = new JArray() };
+                        list.Add(cur);
+                        curGrp = r.Grp;
+                    }
+                    string tsc = r.TalkID > 0 && text.InteractStrSc != null && text.InteractStrSc.TryGetValue(r.TalkID, out var s1) ? s1 : null;
+                    string tjp = r.TalkID > 0 && text.InteractStrJp != null && text.InteractStrJp.TryGetValue(r.TalkID, out var s2) ? s2 : null;
+                    ((JArray)cur["lines"]).Add(new JObject
+                    {
+                        ["text"] = tsc,
+                        ["textJp"] = tjp,
+                        ["voice"] = r.Voice > 0 ? r.Voice : 0,
+                        ["ani"] = r.Ani,
+                        ["idle"] = r.Idle,
+                        ["emo"] = r.Emo,
+                        ["brk"] = r.IsBreakCloth,
+                    });
+                }
+                foreach (var pv in byTouch)
+                {
+                    var arr = new JArray();
+                    foreach (var g in pv.Value) arr.Add(g);
+                    pools[pv.Key.ToString()] = arr;
+                }
+                // 语音页 22 槽：设备端无本地 mp3 清单 → ok 先按 true（播放器 ResolveVoice 裁决）
+                var page = new JArray();
+                for (int n = 1; n <= 22; n++)
+                    page.Add(new JObject { ["n"] = n, ["id"] = cid * 100 + n, ["ok"] = true, ["pack"] = true });
+                var extra = new JArray();
+                charsJo[cid.ToString()] = new JObject
+                {
+                    ["twins"] = interact.TwinsBase.TryGetValue(cid, out var tw) ? tw : 0,
+                    ["pools"] = pools,
+                    ["voicePage"] = page,
+                    ["voiceExtra"] = extra,
+                    ["unreachable"] = unreachable,
+                };
+            }
+            root["chars"] = charsJo;
+            File.WriteAllText(Path.Combine(dataRoot, "touch.json"),
+                root.ToString(Formatting.None), new UTF8Encoding(false));
+            log($"{TAG} touch.json：{interact.Chars.Count} 角色 / 标签 22 个");
         }
 
         // ============================================================ S8 manifest 合并
