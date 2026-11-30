@@ -468,7 +468,7 @@ namespace TkfmPlayer
 
             if (!string.IsNullOrEmpty(line.text)) { ShowTouchBubble(line.text); lastText = line.text; }
             if (line.emo > 0) actors.ChangeEmo(10, line.emo, false);
-            if (line.ani > 0 || line.idle > 0)
+            if ((line.ani > 0 || line.idle > 0) && actor?.SAnim?.state != null)
             {
                 // PlayAni 真值：aniID>9 → Act_NN；≤9 → 基础受击（AVG_Hit）。idleID → AVG_Idle。
                 string aniName = AniNameOf(line.ani, false);
@@ -755,7 +755,11 @@ namespace TkfmPlayer
             var tc = TouchCharOf(SelectedId);
             if (tc == null) return;
             for (int i = voiceListRoot.childCount - 1; i >= 0; i--)
-                DestroyNow(voiceListRoot.GetChild(i).gameObject);
+            {
+                var old = voiceListRoot.GetChild(i).gameObject;
+                old.SetActive(false);          // Play 模式 Destroy 延迟到帧尾，先隐藏防同帧叠层
+                DestroyNow(old);
+            }
             voiceSlotButtons.Clear(); voiceSlotTexts.Clear(); voiceSlotLocks.Clear();
             voicePlayingIdx = -1;
             if (voiceDiffBtn != null) voiceDiffBtn.gameObject.SetActive(SelectedId == 10176);
