@@ -440,6 +440,11 @@ namespace TkfmPlayer
         bool bgSaved;
 
         // ---- 换装 / 暴露度 / 缩放 / 拖动内部状态（2026-11-22 任务 B）
+        // 2026-12-01 新增：眼睛钮（隐藏/显示 UI）与 CG 跳转钮
+        Button btnEye;                          // UIbtn_022（游戏 TopRight/View 位）
+        Button btnCgJump;                       // UIbtn_041（相册图标，播放器侧新增入口）
+        bool immersive;                         // true = 隐藏全部 UI（眼睛钮除外）
+        readonly List<GameObject> immersiveSaved = new List<GameObject>();
         int currentCloth;                       // 当前 cloth 变体（0..2）
         int currentDiff;                        // 暴露度档位（1..3 循环；0=骨架无 Lv 档的兜底，2026-11-23）
         float zoomFactor = 1f;                  // 手动缩放乘数（SPINE_MIN/MAX 口径 0.5..2.5）
@@ -788,7 +793,7 @@ namespace TkfmPlayer
             brt.anchoredPosition = new Vector2(16, -18);
             var bimg = back.GetComponent<Image>();
             bimg.sprite = LoadedSprite("btn_back");     // 缺素材时退化为白胶囊（真值 UIbtn_043）
-            if (bimg.sprite != null) bimg.type = Image.Type.Sliced;
+            if (bimg.sprite != null) { bimg.type = Image.Type.Sliced; bimg.pixelsPerUnitMultiplier = UiSliceMul; }
             bimg.color = Color.white;
             bimg.raycastTarget = true;
             var bb = back.AddComponent<Button>();
@@ -904,7 +909,139 @@ namespace TkfmPlayer
             cicon.color = Color.white;                 // 真值 (1,1,1,1)，不随档位变
             // 游戏 BtnCloth 序列化真值只有 Icon、无数字 Text 子节点（chara_ui_dump.txt 取证）
             // → 本页不放档位数字（2026-11-23：旧 Lv Text 已删）。
+
+            BuildViewTopButtons();
         }
+
+        /* 【2026-12-01 用户反馈 #2/#6】右缘顶部两颗钮（都在衣架组之上，pivot=中心、
+         * 距右缘 76 同口径）：
+         *   ① 眼睛钮 BtnEye —— 游戏真值 UI_ChaInfo/TopRight/View 与 GrpView/SafeArea/View
+         *      是同一颗（UISprite=UIbtn_022 眼睛，112×74 @ (-131,918)）。点击真值
+         *      ClickedView → ShowView（mGrpUI 关 / mGrpView 开）；本播放器按用户口径
+         *      直接做「隐藏/显示全部 UI」= ShowViewFull（@0x21E4E2C 把两组根节点一起关掉）
+         *      的等价物。眼睛钮自己常显，否则藏起来就点不回来了。
+         *   ② CG 跳转钮 BtnCg —— 游戏没有「角色鉴赏 → CG 图鉴」的入口，属播放器侧新增；
+         *      图标用解包素材 UIbtn_041（相册/图片）。只在单人分类且该角色在图鉴里
+         *      （gallery.json chars[] 有 CG）时出现，点一下开 CG 图鉴并选中该角色。
+         * 坐标：game y=918 → 918×0.5952=546（眼睛）；CG 钮放在它上面 622（播放器自定）。 */
+        void BuildViewTopButtons()
+        {
+            var eyeGo = SlicedButton("BtnEye", viewerRootGo.transform, new Vector2(EyeW, EyeH));
+            Anchor((RectTransform)eyeGo.transform,
+                   new Vector2(1f, 0.5f), new Vector2(1f, 0.5f), new Vector2(0.5f, 0.5f),
+                   new Vector2(EyeW, EyeH), new Vector2(-SideCenterX, EyeY));
+            btnEye = eyeGo.GetComponent<Button>();
+            btnEye.onClick.AddListener(ToggleImmersive);
+            var eyeIcon = UiIcon("Icon", eyeGo.transform, "gallery/ui/btn_eye.png", new Vector2(EyeW, EyeH));
+            Stretch((RectTransform)eyeIcon.transform);
+            eyeIcon.preserveAspect = true;
+            eyeIcon.color = Color.white;
+
+            var cgGo = SlicedButton("BtnCgJump", viewerRootGo.transform, new Vector2(CgBtnW, CgBtnH));
+            Anchor((RectTransform)cgGo.transform,
+                   new Vector2(1f, 0.5f), new Vector2(1f, 0.5f), new Vector2(0.5f, 0.5f),
+                   new Vector2(CgBtnW, CgBtnH), new Vector2(-SideCenterX, CgBtnY));
+            btnCgJump = cgGo.GetComponent<Button>();
+            btnCgJump.onClick.AddListener(PressCgJump);
+            var cgIcon = UiIcon("Icon", cgGo.transform, "gallery/ui/btn_cg.png", new Vector2(CgBtnW, CgBtnH));
+            Stretch((RectTransform)cgIcon.transform);
+            cgIcon.preserveAspect = true;
+            cgIcon.color = Color.white;
+            cgGo.SetActive(false);        // 装载后按「单人 + 有 CG」再决定显隐（SyncCgJumpButton）
+        }
+
+        const float EyeW = 65f, EyeH = 44f;        // 112×74 × 0.5797/0.5952
+        const float EyeY = 546f;                   // 918 × 0.5952（游戏 View 钮真值位）
+        const float CgBtnW = 65f, CgBtnH = 44f;
+        const float CgBtnY = 622f;                 // 播放器自定（眼睛钮上方一格）
+
+        /// <summary>眼睛钮（游戏 View 钮同素材同位置）：隐藏/显示全部 UI。
+        /// 进沉浸前记下各子节点的 activeSelf，退出时原样恢复（锁标/语音页/气泡的显隐
+        /// 都有各自的真值管理，不能用"全开"一刀切）。TouchArea/眼睛钮/台词气泡不藏：
+        /// 前两者是输入通道，气泡属游戏的 GrpTalk，ShowViewFull 也不动它。</summary>
+        public void ToggleImmersive() => SetImmersive(!immersive);
+
+        public void SetImmersive(bool on)
+        {
+            if (viewerRootGo == null) return;
+            if (on == immersive) return;
+            if (on)
+            {
+                immersiveSaved.Clear();
+                ApplyImmersiveUi();
+            }
+            else
+            {
+                // 先恢复再清名单（顺序反了会把名单清空 → UI 永远回不来）
+                foreach (var go in immersiveSaved) if (go != null) go.SetActive(true);
+                immersiveSaved.Clear();
+            }
+            immersive = on;
+            Debug.Log($"[TKFM] [chara] UI {(on ? "隐藏（沉浸）" : "显示")}");
+        }
+
+        // 把 viewerRoot 下除输入通道/眼睛钮/台词气泡外的子节点全部收起来，并记下名单
+        //（退出时逐条恢复；装载/换装后新冒出来的节点也会被 SyncSelectionUi 再收一次）。
+        void ApplyImmersiveUi()
+        {
+            if (viewerRootGo == null) return;
+            foreach (Transform ch in viewerRootGo.transform)
+            {
+                var go = ch.gameObject;
+                if (!go.activeSelf) continue;
+                string n = go.name;
+                if (n == "TouchArea" || n == "BtnEye" || n == "Talk") continue;
+                if (!immersiveSaved.Contains(go)) immersiveSaved.Add(go);
+                go.SetActive(false);
+            }
+        }
+
+        public bool ImmersiveForTest => immersive;
+        /// <summary>CG 跳转钮是否可见（单人 + 图鉴有该角色才显示）。</summary>
+        public bool CgJumpVisible => btnCgJump != null && btnCgJump.gameObject.activeSelf;
+        /// <summary>眼睛钮（隐藏/显示 UI）对象是否存在且在场上。</summary>
+        public bool EyeButtonVisible => btnEye != null && btnEye.gameObject.activeSelf;
+
+        /* CG 跳转：只在「单人分类 + gallery.chars[] 有该角色」时可用。
+         * 走 Close() 而不是 PressBack（后者会回网格页并保留 backdrop），因为要整页切到 CG 图鉴：
+         * Close 会 ReleaseSpine + RestoreBg；随后 Gallery.Open() 建条带、SelectCharacter 选中该角色。 */
+        public void PressCgJump()
+        {
+            if (IsHeadless || !SpineLoaded) return;
+            if (IsTwinsMode) return;                       // 双人合并骨架没有对应 CG 角色
+            int id = SelectedId;
+            var gal = boot != null ? boot.Gallery : null;
+            if (gal == null || !HasCgOf(id))
+            {
+                Debug.Log($"[TKFM] [chara] {id} 在 CG 图鉴里没有条目，忽略跳转");
+                return;
+            }
+            Debug.Log($"[TKFM] [chara] 跳 CG 图鉴：{id}");
+            Close();
+            /* Open 在 Play 模式是分帧协程（BuildStrip/Refresh 都在后面几帧才跑），
+             * 所以选中必须走 OpenAtCharacter 挂 pending，不能 Open() 后再 Select()。 */
+            gal.OpenAtCharacter(id);
+        }
+
+        /// <summary>CG 跳转钮显隐（装载/换角色后调用）：双人 / 无 CG 条目 → 隐藏。</summary>
+        void SyncCgJumpButton()
+        {
+            if (btnCgJump == null) return;
+            bool show = SpineLoaded && !IsTwinsMode && SelectedId > 0 && HasCgOf(SelectedId);
+            btnCgJump.gameObject.SetActive(show);
+            if (show && immersive) btnCgJump.gameObject.SetActive(false);   // 沉浸态不冒头
+        }
+
+        /// <summary>「这个角色在 CG 图鉴里有没有条目」的查询口径。默认走 boot.Gallery；
+        /// 冒烟/edit-mode 没有 Gallery 时可注入（CgLookup = id => ...），见 SyncCgJumpForTest。</summary>
+        public Func<int, bool> CgLookup;
+
+        bool HasCgOf(int id)
+            => CgLookup != null ? CgLookup(id)
+               : (boot != null && boot.Gallery != null && boot.Gallery.HasCharacter(id));
+
+        /// <summary>冒烟驱动：注入口径后重新评估 CG 跳转钮显隐。</summary>
+        public void SyncCgJumpForTest() => SyncCgJumpButton();
 
         // 底部缩放条（游戏 Zoom 组序列化真值，探针取证见 PlateColor 注释）：Zoom 组
         // anchor=底中、pivot=中心、距底 360px（×0.5952=214 → 画布 y=-586，旧 -740 偏低已废）；
@@ -1030,6 +1167,7 @@ namespace TkfmPlayer
             // 分帧加载协程未跑完就被返回键关闭：Stop 掉并收掉悬挂 scope
             //（StopCoroutine 不跑迭代器 finally，必须显式 EndLoadScope 兜底）
             CancelLoadRoutine();
+            SetImmersive(false);          // 沉浸态不跨页：关页/回网格时把 UI 恢复，否则下次进来一片空白
             canvasGo.SetActive(false);
             grid?.Hide();
             ReleaseSpine();
@@ -1070,6 +1208,7 @@ namespace TkfmPlayer
         {
             Debug.Log("[TKFM] [chara] back-to-grid");
             CancelLoadRoutine();
+            SetImmersive(false);                 // 回网格页前恢复 UI（网格页有自己的节点）
             ReleaseSpine(keepSelection: true);   // 选中记录保留 → 网格卡选中态/复进同角色可用
             ShowGridPage();
             SyncSelectionUi();
@@ -1113,8 +1252,18 @@ namespace TkfmPlayer
         public void SelectChar(int id)
         {
             int i = chars.FindIndex(c => c.id == id);
-            if (i < 0) { Debug.Log($"[TKFM] [chara] 列表没有 id={id}，忽略"); return; }
-            SelectIndex(i);
+            if (i >= 0) { SelectIndex(i); return; }
+            /* 【2026-12-01】分类页里「单人 N 卡」等 spine 条目（10901..10924 / 10933 这批）
+             * 不在 chars[]（chars 只收有 CG 剧本的 214 人），旧实现直接 return →
+             * 点了没反应。这里回退到 cb 号直接装载（cb 号即 charID，CgActors.ResolveCb 恒等），
+             * 与双人条目同一条路径；SelectedIndex = -1（名字走 NameOfSpine）。 */
+            if (grid != null && grid.CategoryOf(id) != "" && !IsHeadless)
+            {
+                if (SelectedId == id && SpineLoaded) return;
+                ShowChar(id, -1);
+                return;
+            }
+            Debug.Log($"[TKFM] [chara] 列表没有 id={id}，忽略");
         }
 
         /* ---- 双人模式条目（2026-11-26 分类页）
@@ -1241,6 +1390,7 @@ namespace TkfmPlayer
             RebuildTouchZones();          // 收集 prefab 真值 Touch_NN 多边形（定位后坐标随 transChar）
             SyncViewerControls();         // 衣架可用性/高亮、束身衣档位、缩放滑条
             SyncSelectionUi();
+            SyncCgJumpButton();           // 单人 + 图鉴有该角色 → 显示 CG 跳转钮
             PrefetchTouchVoice();         // 语音包异步预载（partial）：把首点的整包解码成本挪到装载期
 
             // 沉降帧：保证 Show 之后 ≥2 次帧尾渲染才轮到 finally 的 EndScope→Hide。
@@ -1347,6 +1497,7 @@ namespace TkfmPlayer
             ResetDragState();
             SyncViewerControls();      // 未装载：衣架全部置灰加锁、束身衣/滑条回到空态
             SyncSelectionUi();
+            SyncCgJumpButton();        // 未装载 → 隐藏 CG 跳转钮
         }
 
         void SyncSelectionUi()
@@ -1355,19 +1506,17 @@ namespace TkfmPlayer
             if (nameLabel != null)
                 nameLabel.text = SelectedId > 0 && SelectedIndex >= 0 && SelectedIndex < chars.Count
                     ? chars[SelectedIndex].name
-                    : TwinsLabelOrEmpty(SelectedId);
+                    : SpineLabelOrEmpty(SelectedId);
             if (hintLabel != null) hintLabel.gameObject.SetActive(SelectedId < 0);
+            if (immersive) ApplyImmersiveUi();    // 沉浸态下新出现的 UI 不该自己亮出来
         }
 
-        // 双人条目的显示名（不在 chars[] 里，取网格分类条目的全名：
-        // "剪裁之红　安丝蒂 & 缝纫之蓝　安丝娜"）。非双人且不在列表内 = 空串。
-        string TwinsLabelOrEmpty(int id)
+        // 不在 chars[] 里的条目（双人合并 spine、单人 N 卡等分页 spine）的显示名，
+        // 取网格分类条目的全名；查不到 = 空串。
+        string SpineLabelOrEmpty(int id)
         {
-            if (id <= 0) return "";
-            var g = grid;
-            if (g == null) return "";
-            var members = g.TwinsMembersOf(id);
-            return members.Length >= 2 ? g.NameOfSpine(id) : "";
+            if (id <= 0 || grid == null) return "";
+            return grid.NameOfSpine(id) ?? "";
         }
 
         // ================================================================ 换装 / 暴露度 / 缩放
@@ -1670,7 +1819,7 @@ namespace TkfmPlayer
             rt.sizeDelta = size;
             var img = go.GetComponent<Image>();
             var sp = LoadedSprite("dlg_btn_dark");
-            if (sp != null) { img.sprite = sp; img.type = Image.Type.Sliced; }
+            if (sp != null) { img.sprite = sp; img.type = Image.Type.Sliced; img.pixelsPerUnitMultiplier = UiSliceMul; }
             img.color = PlateColor;
             img.raycastTarget = true;      // alpha=0 也吃射线（uGUI 射线不看 alpha）
             var btn = go.GetComponent<Button>();

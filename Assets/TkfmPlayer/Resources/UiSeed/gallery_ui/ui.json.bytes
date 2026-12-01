@@ -328,6 +328,22 @@
    "w": 56,
    "h": 56,
    "pathId": 7221219147173032139
+  },
+  "btn_eye": {
+   "file": "btn_eye.png",
+   "name": "UIbtn_022",
+   "atlas": "UI_Btn_O_rgb",
+   "w": 112,
+   "h": 74,
+   "pathId": -1139979590879053890
+  },
+  "btn_cg": {
+   "file": "btn_cg.png",
+   "name": "UIbtn_041",
+   "atlas": "UI_Btn_O_rgb",
+   "w": 98,
+   "h": 80,
+   "pathId": 8025895451294047682
   }
  },
  "borders": {
@@ -576,6 +592,18 @@
    28,
    28,
    2
+  ],
+  "btn_eye": [
+   18,
+   37,
+   56,
+   11
+  ],
+  "btn_cg": [
+   11,
+   40,
+   49,
+   17
   ]
  },
  "elementColors": {

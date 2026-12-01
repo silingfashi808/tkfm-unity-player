@@ -89,6 +89,13 @@ namespace TkfmPlayer
 
         // 分类常量（与 build_gallery.py SPINE_CATEGORIES / CgGalleryBuilder.SpineCategoryOrder 同序）
         public const string CategoryAll = "all";
+        // 9-slice 倍率（2026-12-01 统一补上）：上屏边框 = sprite.border ÷ pixelsPerUnitMultiplier
+        // （PPU=100、canvas referencePixelsPerUnit=100；同 CgHomeUi.PillMultiplier）。
+        // 设计稿 1242 宽 → 720 画布 k=0.5797，要让边框落到 border×0.5797 就必须 mult=1/k=1.725。
+        // 旧代码不设该值（默认 1）→ 边框按 1:1 原尺寸上屏，圆角半径在弹窗上被放大约 1.7 倍，
+        // 与游戏静帧对不上（弹窗/按钮看起来"圆角过大、像自绘"）。
+        const float SliceMul = 1242f / 720f;                   // 1.725 = 1/(720/1242)，见注释
+
         public const string CategorySolo = "solo";
         public const string CategoryEnemy = "enemy";
         public const string CategoryTwins = "twins";
@@ -576,7 +583,7 @@ namespace TkfmPlayer
             fbrt.anchoredPosition = new Vector2(-24, -20);
             var fimg = filterBtn.GetComponent<Image>();
             var fsp = LoadedSprite("dlg_btn_cancel");
-            if (fsp != null) { fimg.sprite = fsp; fimg.type = Image.Type.Sliced; }
+            if (fsp != null) { fimg.sprite = fsp; fimg.type = Image.Type.Sliced; fimg.pixelsPerUnitMultiplier = SliceMul; }
             fimg.color = Color.white;
             var filterBtn2 = filterBtn.AddComponent<Button>();
             filterBtn2.targetGraphic = fimg;
@@ -1007,7 +1014,7 @@ namespace TkfmPlayer
             crt.offsetMax = new Vector2(ChoiceExtend, ChoiceExtend);
             var cimg = choice.GetComponent<Image>();
             var csp = LoadedSprite("card_choice");
-            if (csp != null) { cimg.sprite = csp; cimg.type = Image.Type.Sliced; }
+            if (csp != null) { cimg.sprite = csp; cimg.type = Image.Type.Sliced; cimg.pixelsPerUnitMultiplier = SliceMul; }
             cimg.color = new Color(1f, 1f, 1f, 0.30f);
             cimg.raycastTarget = false;
             choice.SetActive(false);
@@ -1364,7 +1371,7 @@ namespace TkfmPlayer
             popupPanel.anchoredPosition = new Vector2(0, 10);
             var pimg = panel.GetComponent<Image>();
             var psp = LoadedSprite("dlg_soft");
-            if (psp != null) { pimg.sprite = psp; pimg.type = Image.Type.Sliced; }
+            if (psp != null) { pimg.sprite = psp; pimg.type = Image.Type.Sliced; pimg.pixelsPerUnitMultiplier = SliceMul; }
             pimg.color = new Color(0.955f, 0.952f, 0.962f, 1f);
 
             // 标题
@@ -1384,7 +1391,7 @@ namespace TkfmPlayer
             popupSearchRect.anchoredPosition = new Vector2(0, -84);
             var simg = searchBg.GetComponent<Image>();
             var ssp = LoadedSprite("dlg_soft");
-            if (ssp != null) { simg.sprite = ssp; simg.type = Image.Type.Sliced; }
+            if (ssp != null) { simg.sprite = ssp; simg.type = Image.Type.Sliced; simg.pixelsPerUnitMultiplier = SliceMul; }
             simg.color = DlgWash;
             popupSearch = searchBg.AddComponent<InputField>();
             popupSearch.targetGraphic = simg;
@@ -1455,7 +1462,7 @@ namespace TkfmPlayer
                 brt.anchoredPosition = new Vector2(cx, 0);
                 var bimg2 = btn.GetComponent<Image>();
                 var bsp2 = LoadedSprite("dlg_rarebg");
-                if (bsp2 != null) { bimg2.sprite = bsp2; bimg2.type = Image.Type.Sliced; }
+                if (bsp2 != null) { bimg2.sprite = bsp2; bimg2.type = Image.Type.Sliced; bimg2.pixelsPerUnitMultiplier = SliceMul; }
                 bimg2.color = new Color(1, 1, 1, 0.5f);
                 var wgo = new GameObject("Word", typeof(RectTransform), typeof(RawImage));
                 wgo.transform.SetParent(brt, false);
@@ -1494,7 +1501,7 @@ namespace TkfmPlayer
             crt2.anchoredPosition = new Vector2(-166, 52);
             var cimg = cancel.GetComponent<Image>();
             var csp = LoadedSprite("dlg_btn_cancel");
-            if (csp != null) { cimg.sprite = csp; cimg.type = Image.Type.Sliced; }
+            if (csp != null) { cimg.sprite = csp; cimg.type = Image.Type.Sliced; cimg.pixelsPerUnitMultiplier = SliceMul; }
             var cbtn = cancel.AddComponent<Button>();
             cbtn.targetGraphic = cimg;
             cbtn.onClick.AddListener(ResetFilters);
@@ -1510,7 +1517,7 @@ namespace TkfmPlayer
             ort.anchoredPosition = new Vector2(166, 52);
             var oimg = ok.GetComponent<Image>();
             var osp = LoadedSprite("dlg_btn_ok");
-            if (osp != null) { oimg.sprite = osp; oimg.type = Image.Type.Sliced; }
+            if (osp != null) { oimg.sprite = osp; oimg.type = Image.Type.Sliced; oimg.pixelsPerUnitMultiplier = SliceMul; }
             var obtn = ok.AddComponent<Button>();
             obtn.targetGraphic = oimg;
             obtn.onClick.AddListener(CloseFilterPopup);
@@ -1547,7 +1554,7 @@ namespace TkfmPlayer
             brt.anchoredPosition = new Vector2(0, yTop);
             var bimg = bar.GetComponent<Image>();
             var bsp = LoadedSprite("dlg_bar");
-            if (bsp != null) { bimg.sprite = bsp; bimg.type = Image.Type.Sliced; }
+            if (bsp != null) { bimg.sprite = bsp; bimg.type = Image.Type.Sliced; bimg.pixelsPerUnitMultiplier = SliceMul; }
             bimg.color = DlgWash;
             var lab = NewText("Label", brt, LoadHeavyFont(), 30, DlgLabelColor, TextAnchor.MiddleCenter);
             Stretch((RectTransform)lab.transform);
@@ -1584,7 +1591,7 @@ namespace TkfmPlayer
                 brt.anchoredPosition = new Vector2(cx, 0);
                 var bimg = btn.GetComponent<Image>();
                 var bsp = LoadedSprite("dlg_rarebg");
-                if (bsp != null) { bimg.sprite = bsp; bimg.type = Image.Type.Sliced; }
+                if (bsp != null) { bimg.sprite = bsp; bimg.type = Image.Type.Sliced; bimg.pixelsPerUnitMultiplier = SliceMul; }
                 bimg.color = new Color(1, 1, 1, 0.5f);
                 var lab = NewText("Label", brt, LoadHeavyFont(), 24, DlgTextColor, TextAnchor.MiddleCenter);
                 Stretch((RectTransform)lab.transform);

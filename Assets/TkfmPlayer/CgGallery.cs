@@ -997,12 +997,38 @@ namespace TkfmPlayer
         void Refresh(bool rebuildStrip)
         {
             var vis = FilteredChars();
+            /* 【2026-12-01】「从角色鉴赏跳过来」的选中请求：Open() 在 Play 模式是分帧协程，
+             * 调用方紧接着的 Select(id) 会早于 BuildStrip/Refresh 落地 → 被这里的
+             * "selectedId 不在 vis 就回第一张"覆盖掉。所以跳转改走 OpenAtCharacter(id)，
+             * 把目标 id 挂到 pendingSelectId，由**第一次 Refresh** 消费（无论落到哪条分帧路径）。 */
+            if (pendingSelectId > 0)
+            {
+                if (vis.Any(c => c.id == pendingSelectId)) selectedId = pendingSelectId;
+                pendingSelectId = -1;
+            }
             if (selectedId < 0 || !vis.Any(c => c.id == selectedId))
                 selectedId = vis.Count > 0 ? vis[0].id : -1;
             if (rebuildStrip) BuildStrip(vis);
             UpdateBgSize();
             BuildGrid();
         }
+
+        /// <summary>待消费的跳转选中（见 Refresh 注释）。</summary>
+        int pendingSelectId = -1;
+
+        /// <summary>从角色鉴赏跳进来：打开图鉴并定位到该角色（分帧 Open 也生效）。
+        /// 跳转语义 = "找到这个角色就选中"，所以先把筛选/搜索清回全量
+        /// （用户上一次在图鉴里筛过某项时，目标角色可能不在 FilteredChars 里 →
+        /// pending 会被 Refresh 的"不在 vis 就回第一张"吞掉，看起来像跳错人）。</summary>
+        public void OpenAtCharacter(int id)
+        {
+            if (id > 0) pendingSelectId = id;
+            if (!Visible && popupRoot != null) ResetFilters();   // 已打开（首段同步置好状态后）不再动筛选
+            Open();
+        }
+
+        /// <summary>冒烟：待消费的跳转选中（-1 = 无）。</summary>
+        public int PendingSelectForTest => pendingSelectId;
 
         void BuildStrip(List<CharEntry> vis)
         {
@@ -1879,6 +1905,10 @@ namespace TkfmPlayer
         public string Query => query;
 
         public void SelectCharacter(int id) => Select(id);
+
+        /// <summary>该角色在 CG 图鉴里是否有条目（gallery.json chars[]；角色鉴赏的
+        /// 「跳 CG」入口用它决定显隐 —— N 卡/敌人/双人骨架没有 CG 剧本）。</summary>
+        public bool HasCharacter(int id) => id > 0 && chars.Exists(c => c.id == id);
 
         /// <summary>冒烟专用：清空缩略图缓存（含“缺失”标记、队列与卡上引用），
         /// 用于断言分批路径真的在解码。
