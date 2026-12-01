@@ -727,8 +727,9 @@ public static class CgCharaViewerSmoke
                     viewer.PumpTouchFrame(1f / 60f);
                     if (viewer.EmoGuardMissingOf(10001) != 0) missFrames++;
                 }
-                Check("t-touch-emo-guard-hit", missFrames == 0,
-                      $"空表情帧={missFrames}/12（emo7+Hit，0.07s 前不得摘附件）");
+                Check("t-touch-emo-guard-hit",
+                      missFrames == 0 && viewer.EmoGuardSlotsOf(10001) > 0,
+                      $"空表情帧={missFrames}/12 守卫槽={viewer.EmoGuardSlotsOf(10001)}（emo7+Hit，0.07s 前不得摘附件）");
                 // 换一条 Hit 不会装回的表情（emo2）：整段 1s 都不得空
                 viewer.EmoteForTest(10001, 2);
                 viewer.SpineSAnim.state.SetAnimation(0, "Hit", false);
@@ -738,8 +739,9 @@ public static class CgCharaViewerSmoke
                     viewer.PumpTouchFrame(1f / 60f);
                     if (viewer.EmoGuardMissingOf(10001) != 0) miss2++;
                 }
-                Check("t-touch-emo-guard-other-emo", miss2 == 0,
-                      $"空表情帧={miss2}/30（emo2+Hit，Hit 只装回 Emo_07）");
+                Check("t-touch-emo-guard-other-emo",
+                      miss2 == 0 && viewer.EmoGuardSlotsOf(10001) > 0,
+                      $"空表情帧={miss2}/30 守卫槽={viewer.EmoGuardSlotsOf(10001)}（emo2+Hit，Hit 只装回 Emo_07）");
             }
             viewer.SetIdleEnabledForTest(false);
 

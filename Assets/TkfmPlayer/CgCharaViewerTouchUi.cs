@@ -453,6 +453,9 @@ namespace TkfmPlayer
         /// 「A=1 但附件为空」的槽数（0 = 表情完整；>0 = 又被动作动画摘了）。</summary>
         public int EmoGuardMissingOf(int npcID) => actors != null ? actors.EmoGuardMissingCount(10, npcID) : -1;
 
+        /// <summary>被守卫的表情槽数（>0 = 守卫真的装上了，冒烟排除空转）。</summary>
+        public int EmoGuardSlotsOf(int npcID) => actors != null ? actors.EmoGuardSlotCount(10, npcID) : -1;
+
         /// <summary>冒烟注入：直接给某 npcID 换表情（不经过触摸池），用于跨表情回归。</summary>
         public bool EmoteForTest(int npcID, int emoID) => actors != null && actors.EmoteOn(10, npcID, emoID);
 

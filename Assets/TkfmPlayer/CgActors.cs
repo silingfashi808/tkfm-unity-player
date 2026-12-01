@@ -1040,6 +1040,14 @@ namespace TkfmPlayer
             }
         }
 
+        /// <summary>当前表情组被守卫的槽数（0 = 没装守卫，冒烟用它排除「空转通过」）。</summary>
+        public int EmoGuardSlotCount(int actorIdx, int npcID)
+        {
+            var sa = SkelForActor(actorIdx, npcID);
+            if (sa == null) return -1;
+            return emoGuard.TryGetValue(sa, out var guard) && guard != null ? guard.Count : 0;
+        }
+
         /// <summary>当前表情组里「可见但附件为空」的槽数（冒烟断言；0 = 表情完好）。</summary>
         public int EmoGuardMissingCount(int actorIdx, int npcID)
         {
