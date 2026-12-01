@@ -232,6 +232,10 @@ namespace TkfmPlayer
         {
             if (clipCache.TryGetValue(rel, out var cached) && cached != null) { done(cached); yield break; }
             int g = gen;   // 跨批量清（ClearAudioCache）的在途装载：落地时代号已变 = 已被剧本边界作废，不再入缓存
+            // 装载耗时（>30ms 才打）：2026-11-30 角色鉴赏「首点卡一下」的取证钩子 ——
+            // 散文件路径 = SendWebRequest + DownloadHandlerAudioClip.GetContent（mp3 解码），
+            // bundle 路径 = 整包 ReadAllBytes+LoadAllAssets（见 LoadClipFromBundle）。
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             // 【设备端音频名表 P6】"<bundleFile>/<assetName>" 形态 = bundle 名表条目：
             // 直接 LoadAsset<AudioClip>，时长走装载后的真值（CacheDuration 回填推进门）。
             if (rel.Contains(".bundle/"))
@@ -250,11 +254,29 @@ namespace TkfmPlayer
                     done(null);
                     yield break;
                 }
+                long msNet = sw.ElapsedMilliseconds;
                 var clip = DownloadHandlerAudioClip.GetContent(req);
+                if (sw.ElapsedMilliseconds >= 30)
+                    LogFn($"[audio] 装载 {rel} {sw.ElapsedMilliseconds}ms（请求 {msNet}ms / 解码 {sw.ElapsedMilliseconds - msNet}ms）");
                 if (clip != null) clip.name = rel;
                 if (g == gen && clip != null) clipCache[rel] = clip;   // null 不入缓存（= 永久 miss 反复重载）
                 done(clip);
             }
+        }
+
+        /// <summary>
+        /// 角色鉴赏首点预热：把一条语音装配进 <see cref="clipCache"/>（不播放、不改任何播放状态）。
+        /// 散文件路径（PC / APK 载荷里的 mp3）在这里就是 UnityWebRequest + mp3 解码，
+        /// 预热点过之后播放期再取是纯字典命中。bundle 名表条目不走这里
+        /// （整包解码交给 <see cref="PreloadBundleAsync"/>，单条 LoadAsset 对这批包不可靠）。
+        /// </summary>
+        public void WarmVoice(string name)
+        {
+            if (!Enabled || SpeedMode) return;
+            string rel = data.ResolveVoice(name);
+            if (rel == null || rel.Contains(".bundle/")) return;
+            if (clipCache.ContainsKey(rel)) return;
+            host.StartCoroutine(LoadClip(rel, _ => { }));   // 装载即入缓存，回调丢弃
         }
 
         // bundle 名表装载：LoadAsset 后 Unload(false)（保留已加载 clip 的数据本体）。
@@ -293,11 +315,13 @@ namespace TkfmPlayer
                 done(null);
                 yield break;
             }
-            if (!LoadBundlePack(bundleFile, g, out var pack2, out _))
+            var sw2 = System.Diagnostics.Stopwatch.StartNew();
+            if (!LoadBundlePack(bundleFile, g, out var pack2, out int clipN))
             {
                 done(null);
                 yield break;
             }
+            long msPack = sw2.ElapsedMilliseconds;
             var clip = pack2 != null && pack2.TryGetValue(asset, out var c1) ? c1 : null;
             if (clip != null)
             {
@@ -305,6 +329,7 @@ namespace TkfmPlayer
                 if (g == gen) clipCache[rel] = clip;
             }
             else LogFn($"[audio] bundle 里没有 {asset}（{bundleFile}）");
+            if (msPack >= 30) LogFn($"[audio] 整包 {bundleFile} {msPack}ms（{clipN} clip，取 {asset}）");
             done(clip);
         }
 

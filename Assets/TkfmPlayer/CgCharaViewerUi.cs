@@ -29,8 +29,8 @@
 //    序列化取证 work/tmp/chara_grpass_dump.py，任务书 work/tmp/agent_reports/viewer_fix_briefs_2026-11-22.md） */
 //   - 默认摆位（2026-11-25 固定比例 + 2026-11-28 出画自检）：baseScale 恒 = SpineUnitFix
 //     （0.761，游戏 scale=1 的播放器等效值），localScale = baseScale×zoomFactor；摆位 =
-//     骨架原点按 showPos 落 (0,SpineOriginY=153)，随后**仅当** bounds 顶超出可视区顶
-//     （SpineViewTopY=696=画布顶−顶栏104）才向下平移刚好收进（出画自检）。cb prefab 的
+//     骨架原点按 showPos 落 (0,SpineOriginY=153)，随后**仅当** bounds 顶超出屏幕顶
+//     （SpineViewTopY=796；2026-12-01 顶栏删除前是 696=画布顶−104）才向下平移刚好收进（出画自检）。cb prefab 的
 //     pivot 不统一，pivot 居中的角色（10001 魔王巴尔 / 47359 待宰海鲜）只钉原点会整幅
 //     顶出屏幕上沿且拖不回来；曾试过统一脚线钉位（16217cc，被 6b62e85 回退）但会强制
 //     改动所有角色的默认摆位（连与游戏对齐的 10018 也挪走），观感被破坏，已否决——
@@ -132,16 +132,19 @@ namespace TkfmPlayer
     {
         // ---- 常量（画布 720×1600 参考系，锚点比例定位；与 CgStage.ViewW/ViewH 口径一致）
         const float ViewW = 720f, ViewH = 1600f;
-        const float TopBarH = 104f;                  // 鉴赏页顶栏高（标题 + 返回）
+        /* 【2026-12-01】鉴赏页不再有顶栏带（用户实机反馈：`角色鉴赏` 标题矩形占了顶部 104px，
+         * 把立绘/气泡的可用区压小；游戏 UI_ChaInfo 没有标题带，只有左上返回 + 内容）。
+         * 现在只保留左上角浮动返回胶囊（与网格页 GridBtnBack 同素材 btn_back、同坐标），
+         * 角色名居中显示在原来的标题位置，不铺任何背景板；spine 可视区顶因此回到画布顶。
+         * 旧常量 TopBarH=104 已删 —— 任何"UI 必须落在顶栏以下矩形内"的硬约束一并取消。 */
         // 分帧加载窗口在重活之后的沉降帧数：保证 Show 之后 ≥2 次帧尾渲染才轮到 Hide
         // （引擎事实见 BeginLoad 字段注释；与 CgGallery.OpenSettleFrames 同口径）
         const int SettleFrames = 3;
         // spine 显示区（逻辑单位，UiRoot 画布中心为原点：x∈[-360,360] y∈[-800,800]）
         //   2026-11-22 重构：右侧 236px 列表删除 → 立绘居中（x=0）；
-        //   顶栏占顶部 104 → 空区 y ∈ [-800, 696]，中心 -52。
-        //   2026-11-22 修2：SpineCenter = 顶栏下空区中心（仅「未选中」提示文字用；立绘摆位
-        //   自 2026-11-25 起改按骨架原点，见 PositionSpine）。
-        static readonly Vector3 SpineCenter = new Vector3(0f, -52f, 0f);
+        //   2026-12-01：顶栏带删除 → 可视区 = 整屏，中心回到 (0,0)。
+        //   SpineCenter 仅「未选中」提示文字用（立绘摆位自 2026-11-25 起按骨架原点，见 PositionSpine）。
+        static readonly Vector3 SpineCenter = new Vector3(0f, 0f, 0f);
         // 2026-11-25 固定比例真值（见文件头）：游戏 SPINE_DEFAULT_SCALE=(1,1,1)，不 fit。
         // SpineUnitFix = 游戏 scale=1 在播放器空间的等效 localScale。先用截图比例估算
         // 0.767（1593/903 × 旧 fit 0.435），再按渲染实测微调：0.767 时可见高度 1337px，
@@ -149,24 +152,24 @@ namespace TkfmPlayer
         // SpineOriginY = 游戏摆位原点（showPos）的画布 y。由乌鲁塔对齐反推：固定比例
         // 0.761 下 bounds 底边落在 -778（游戏脚底 1894px）时，baseline.localPosition.y
         // =257 游戏单位 × UiK(1600/2688) ≈ 153。
-        // 【2026-11-28 出画自检】pivot 靠中的角色（10001 魔王巴尔 / 47359 待宰海鲜）在原点
-        // 摆位下头顶出顶栏、且下移包络（-870 游戏单位≈518 画布px）拉不回下半页。曾试过
-        // "bounds 底边钉统一脚线 SpineFeetY=-778"（16217cc，后被 6b62e85 回退）——但那会
-        // **强制改动所有角色的默认摆位**，连与游戏逐像素对齐的 10018 等也被挪走，观感被
-        // 破坏（用户明确否决）。新口径 = 原点摆位照旧，量 bounds 后**仅当头顶超出可视区
-        // 顶（SpineViewTopY=696）才向下平移刚好收进**；未超出的角色零变化；底部裁切
-        // （10009 游戏同款）不处理。调查依据：全部 cb prefab 根节点 authored 摆位均为
-        // (0,0)、Character_C 无位置字段 → 游戏对每个角色同一原点，逐角色差异来自骨架
-        // 内部骨骼高度，不存在可读的逐角色摆位数据。
+        // 【2026-11-28 出画自检；2026-12-01 去掉顶栏后放宽】pivot 靠中的角色（10001 魔王巴尔 /
+        // 47359 待宰海鲜）在原点摆位下头顶会出屏，且下移包络（-870 游戏单位≈518 画布px）拉不回
+        // 下半页。曾试过"bounds 底边钉统一脚线 SpineFeetY=-778"（16217cc，后被 6b62e85 回退）——
+        // 但那会**强制改动所有角色的默认摆位**，连与游戏逐像素对齐的 10018 等也被挪走，观感被
+        // 破坏（用户明确否决）。口径 = 原点摆位照旧，量 bounds 后**仅当头顶超出屏幕顶
+        // （SpineViewTopY）才向下平移刚好收进**；未超出的角色零变化；底部裁切（10009 游戏同款）不处理。
+        // 调查依据：全部 cb prefab 根节点 authored 摆位均为 (0,0)、Character_C 无位置字段 →
+        // 游戏对每个角色同一原点，逐角色差异来自骨架内部骨骼高度，不存在可读的逐角色摆位数据。
         const float SpineUnitFix = 0.761f;
         const float SpineOriginY = 153f;
-        // spine 可视区顶 = 画布顶(800) − 鉴赏页顶栏(TopBarH=104)；头顶超出此线才触发下移。
-        const float SpineViewTopY = 696f;
+        // spine 可视区顶 = 画布顶(800) − 4px 余量。旧值 696 是「画布顶 − 顶栏 104」，
+        // 顶栏删除后不再预留（游戏 UI_ChaInfo 没有标题带，头顶可以顶到屏幕最上沿）。
+        const float SpineViewTopY = 796f;
         // 配色（近黑紫底 + 淡蓝点缀，与首页背景色系一致）
-        static readonly Color BarColor = new Color(0.10f, 0.08f, 0.13f, 0.92f);
-        static readonly Color RowColor = new Color(1f, 1f, 1f, 0.08f);
         static readonly Color TextColor = new Color(0.92f, 0.92f, 0.95f, 1f);
         static readonly Color HintColor = new Color(0.62f, 0.62f, 0.70f, 1f);
+        // 白底胶囊按钮上的深字（与 CgCharaGridUi.BtnDarkColor 同值：btn_back 返回钮）
+        static readonly Color BtnDarkColor = new Color32(0x13, 0x10, 0x1F, 0xFF);
         // 右缘钮组 / 缩放条配色（2026-11-22 收尾对齐 uis.bundle 序列化真值，探针
         // work/tmp/chara_color_probe.py 对 UI_ChaInfo/GrpView 全量取证）：
         //   底板 UIbtn_007 一律 alpha=0（透明，只显示 Icon；BtnR1/R2/R3、BtnCloth、
@@ -767,40 +770,40 @@ namespace TkfmPlayer
             pinchStartZoom = 1f;
         }
 
+        /* 【2026-12-01 鉴赏页去顶栏】
+         * 用户实机反馈：`角色鉴赏` 标题矩形占了顶部 104px，把立绘与触摸 UI 的可用区压小；
+         * 游戏 UI_ChaInfo 里没有标题带（只有左上返回 + 内容）。这里改成：
+         *   · 左上浮动返回胶囊（UIbtn_043 = gallery/ui/btn_back.png，与网格页 GridBtnBack
+         *     同一素材、同一坐标 150×65 @(16,-18)），不铺背景板；
+         *   · 角色名居中放在原标题位置（36 号重字，白）；未选中时为空。
+         * 顶栏带消失后 spine 可视区 = 整屏（SpineViewTopY=796），见常量注释。
+         * 点击穿透不变：返回钮自带的 Button 在更近层级先接管，其余空白射线落 TouchArea。 */
         void BuildTopBar()
         {
-            var bar = Panel("TopBar", viewerRootGo.transform, BarColor);
-            var brt = (RectTransform)bar.transform;
-            brt.anchorMin = new Vector2(0, 1); brt.anchorMax = new Vector2(1, 1);
-            brt.pivot = new Vector2(0.5f, 1f);
-            brt.sizeDelta = new Vector2(0, TopBarH);
-            brt.anchoredPosition = Vector2.zero;
-
-            var title = NewText("Title", bar.transform, font, 40, TextColor, TextAnchor.MiddleCenter);
-            title.text = "角色鉴赏";
-            title.fontStyle = FontStyle.Bold;
-            Anchor((RectTransform)title.transform,
-                   new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(0.5f, 1f),
-                   new Vector2(300, 56), new Vector2(0, -14));
-
-            var back = Panel("BtnBack", bar.transform, RowColor);
-            var brt2 = (RectTransform)back.transform;
-            brt2.anchorMin = new Vector2(0, 1); brt2.anchorMax = new Vector2(0, 1);
-            brt2.pivot = new Vector2(0, 1f);
-            brt2.sizeDelta = new Vector2(140, 68);
-            brt2.anchoredPosition = new Vector2(16, -18);
+            var back = Panel("BtnBack", viewerRootGo.transform, Color.white);
+            var brt = (RectTransform)back.transform;
+            brt.anchorMin = new Vector2(0, 1); brt.anchorMax = new Vector2(0, 1);
+            brt.pivot = new Vector2(0, 1);
+            brt.sizeDelta = new Vector2(150, 65);
+            brt.anchoredPosition = new Vector2(16, -18);
+            var bimg = back.GetComponent<Image>();
+            bimg.sprite = LoadedSprite("btn_back");     // 缺素材时退化为白胶囊（真值 UIbtn_043）
+            if (bimg.sprite != null) bimg.type = Image.Type.Sliced;
+            bimg.color = Color.white;
+            bimg.raycastTarget = true;
             var bb = back.AddComponent<Button>();
-            bb.targetGraphic = back.GetComponent<Image>();
+            bb.targetGraphic = bimg;
             bb.onClick.AddListener(PressBack);
-            var bt = NewText("Text", back.transform, font, 30, TextColor, TextAnchor.MiddleCenter);
+            var bt = NewText("Text", back.transform, LoadHeavyFont(), 28, BtnDarkColor, TextAnchor.MiddleCenter);
             bt.text = "返回";
             Stretch((RectTransform)bt.transform);
 
-            // 当前选中角色名：顶栏下方左侧（spine 区上方），未选中时空
-            nameLabel = NewText("Name", viewerRootGo.transform, font, 34, TextColor, TextAnchor.MiddleLeft);
+            // 当前选中角色名：顶部居中（原标题带的位置，不再占一整条背景）
+            nameLabel = NewText("Name", viewerRootGo.transform, LoadHeavyFont(), 36,
+                                TextColor, TextAnchor.MiddleCenter);
             Anchor((RectTransform)nameLabel.transform,
-                   new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 1),
-                   new Vector2(ViewW - 32, 52), new Vector2(16, -(TopBarH + 10)));
+                   new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(0.5f, 1f),
+                   new Vector2(520, 56), new Vector2(0, -14));
         }
 
         // 网格窗口（选人页）：全屏 ScrollRect 网格 + 筛选弹窗，实现整体在 CgCharaGridUi
@@ -1238,6 +1241,7 @@ namespace TkfmPlayer
             RebuildTouchZones();          // 收集 prefab 真值 Touch_NN 多边形（定位后坐标随 transChar）
             SyncViewerControls();         // 衣架可用性/高亮、束身衣档位、缩放滑条
             SyncSelectionUi();
+            PrefetchTouchVoice();         // 语音包异步预载（partial）：把首点的整包解码成本挪到装载期
 
             // 沉降帧：保证 Show 之后 ≥2 次帧尾渲染才轮到 finally 的 EndScope→Hide。
             for (int i = 0; i < SettleFrames; i++)

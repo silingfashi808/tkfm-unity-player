@@ -15,7 +15,7 @@
 // （命中点随重构后的立绘居中调整：SpineCenter (-118,-52) → (0,-52)。）
 // 【2026-11-25 固定比例（替代 2026-11-22 contain-fit）】
 //   select0-scale-fixed（localScale = SpineUnitFix×zoom，默认 0.761×1）；
-//   select0-viewfit-clamped（cb10001 pivot 居中 → 出画自检生效，头顶收进可视区顶 696±40；
+//   select0-viewfit-clamped（cb10001 pivot 居中 → 出画自检生效，头顶收进屏幕顶 796±40；
 //   origin-unclamped-10018（原点摆位本就摆得下的 10018 原点精确 (0,153) 零变化；2026-11-28
 //   恢复 commit 16217cc 逐角色垂直摆位——原点口径会顶飞 pivot 居中的 10001/47359）；
 //   select0-fixed-size（bounds = 原生 1823×0.761 ≈ 1387，明显大于旧 fit 的 836）。
@@ -108,6 +108,15 @@ public static class CgCharaViewerSmoke
                   && viewer.SelectedLabel == "",
                   $"{viewer.SelectedId}/{viewer.SpineLoaded}/{viewer.SelectedLabel}");
 
+            /* 【2026-12-01 鉴赏页去顶栏】用户实机反馈「角色鉴赏」标题矩形占顶部 104px，把可用区压小。
+             * 现在 ViewerRoot 下不再有 TopBar（背景带 + 标题），只有浮动返回胶囊 BtnBack 与居中角色名；
+             * spine 可视区顶随之从 696 回到 796（见 CgCharaViewerUi.SpineViewTopY）。 */
+            var vroot = viewer.transform.Find("CgCharaCanvas/ViewerRoot");
+            Check("viewer-no-title-band", vroot != null && vroot.Find("TopBar") == null
+                  && vroot.Find("BtnBack") != null && vroot.Find("Name") != null,
+                  vroot == null ? "ViewerRoot 缺失"
+                      : $"topbar={vroot.Find("TopBar") != null} back={vroot.Find("BtnBack") != null} name={vroot.Find("Name") != null}");
+
             // ---- 2a) 分类真值（2026-11-26）
             Check("cat-counts",
                   viewer.Grid.CategoryCount("all") == viewer.Grid.TotalChars
@@ -153,16 +162,16 @@ public static class CgCharaViewerSmoke
                   && Mathf.Abs(sc.x - 0.761f) < 1e-3f && Mathf.Abs(viewer.ZoomFactor - 1f) < 1e-4f,
                   $"{sc.x:F3}/{sc.y:F3}/{sc.z:F1} base={viewer.SpineBaseScale:F3} zoom={viewer.ZoomFactor:F2}（固定比例）");
             /* 摆位（2026-11-28 出画自检口径）：原点按游戏 showPos 落 (0,153)；随后量 bounds，
-             * 仅当头顶超出可视区顶（SpineViewTopY=696=画布顶−顶栏104）才向下平移刚好收进。
+             * 仅当头顶超出屏幕顶（SpineViewTopY=796；旧值 696 = 画布顶−顶栏104，2026-12-01 顶栏已删）才向下平移刚好收进。
              * cb10001 pivot 在身体中部 → 钳制生效（头顶贴可视区顶、不再顶出屏幕）。
              * 旧"统一脚线钉位"（16217cc，被 6b62e85 回退）会挪走所有本来摆对的角色，已否决。 */
             var selRoot = viewer.SpineRoot;
             var selBounds = UnionBoundsOf(selRoot);
             var selPos = selRoot != null ? selRoot.transform.position : Vector3.zero;
             Check("select0-viewfit-clamped", selBounds.HasValue && Mathf.Abs(selPos.x) < 0.5f
-                  && selBounds.Value.max.y < 696f + 40f,
+                  && selBounds.Value.max.y < 796f + 40f,
                   selBounds.HasValue
-                      ? $"originX={selPos.x:F1}≈0 top={selBounds.Value.max.y:F1}≤696±40（cb10001 pivot 居中 → 钳制生效）"
+                      ? $"originX={selPos.x:F1}≈0 top={selBounds.Value.max.y:F1}≤796±40（cb10001 pivot 居中 → 钳制生效）"
                       : "bounds 不可用");
             /* 出画自检的"未触发"对照：10018（乌鲁塔）原点摆位本身在可视区内 →
              * 原点必须精确保持 (0,153)（证明钳制不像旧脚线方案那样挪动所有角色）。
@@ -173,7 +182,7 @@ public static class CgCharaViewerSmoke
             var ctlBounds = UnionBoundsOf(ctlRoot);
             Check("origin-unclamped-10018", ctlBounds.HasValue
                   && Mathf.Abs(ctlPos.x) < 0.5f && Mathf.Abs(ctlPos.y - 153f) < 0.5f
-                  && ctlBounds.Value.max.y < 696f + 40f,
+                  && ctlBounds.Value.max.y < 796f + 40f,
                   $"origin=({ctlPos.x:F1},{ctlPos.y:F1})≈(0,153) top={ctlBounds.Value.max.y:F1}（未触发钳制 → 默认摆位零变化）");
             viewer.SelectChar(10001);
             /* 固定比例：bounds 尺寸 = 原生尺寸×0.761（cb10001 实测 raw≈1432×1823 →
@@ -663,6 +672,73 @@ public static class CgCharaViewerSmoke
             Check("t-touch-text-sc", !string.IsNullOrEmpty(viewer.LastTouchText),
                   viewer.LastTouchText);
 
+            /* 2026-11-30 实机三项修复的回归断言：
+             * ① 触摸 UI 必须用游戏解包素材（UIBak_048 气泡 / UIbtn_032 语音钮），
+             *    版式按 1242×2688 → 720×1600 真值换算（宽 800×0.5797=464、y=-340×0.595=-202）；
+             * ② BtnTalk 开关气泡（游戏 ClickedTalk → UpdateTalkIcon 的双图标切换）；
+             * ③ 触摸后回待机必须走 spine 默认混合（MixDuration>0），不能 MixDuration=0 硬切。 */
+            Check("t-talk-bubble-sprite", viewer.TalkBubbleSpriteKey == "talk_bubble",
+                  viewer.TalkBubbleSpriteKey + "（UIBak_048）");
+            var tbr = viewer.TalkBubbleRect;
+            Check("t-talk-bubble-geometry",
+                  Mathf.Abs(tbr.width - 800f * 720f / 1242f) < 2.5f
+                  && Mathf.Abs(viewer.TalkBubbleAnchoredPos.y - (-340f * 1600f / 2688f)) < 2.5f,
+                  $"w={tbr.width:F1}（真值 463.8） y={viewer.TalkBubbleAnchoredPos.y:F1}（真值 -202.4）");
+            Check("t-voice-btn-sprite", viewer.VoiceButtonSpriteKey == "btn_voice",
+                  viewer.VoiceButtonSpriteKey + "（UIbtn_032）");
+            Check("t-talk-bubble-visible", viewer.TalkBubbleVisible, viewer.TalkBubbleVisible.ToString());
+            viewer.ToggleTalk();
+            Check("t-talk-toggle-off", !viewer.TalkToggleOn && !viewer.TalkBubbleVisible,
+                  $"{viewer.TalkToggleOn}/{viewer.TalkBubbleVisible}");
+            viewer.ToggleTalk();
+            Check("t-talk-toggle-on", viewer.TalkToggleOn && viewer.TalkBubbleVisible,
+                  $"{viewer.TalkToggleOn}/{viewer.TalkBubbleVisible}");
+            // 出图（spine 不在 overlay 画布 → 只渲 UI；人眼核对气泡贴图/字号/位置）
+            var talkShot = "D:/Unity/exp/out/chara_smoke/chara_talk_ui.png";
+            Check("t-talk-bubble-capture", viewer.CapturePng(talkShot) && File.Exists(talkShot),
+                  talkShot);
+
+            // ③ 混合时长：触摸后排队 idle 的 MixDuration 必须是骨架 defaultMix（>0）
+            Check("t-touch-idle-mix", viewer.LastIdleQueued && viewer.LastIdleMix > 0.01f,
+                  $"queued={viewer.LastIdleQueued} idleMix={viewer.LastIdleMix:F3} actMix={viewer.LastAnimMix:F3}"
+                  + "（真值 AddAnimation 不写 MixDuration → defaultMix）");
+
+            // ③b 姿态签名连续性：AVG_Hit → AVG_Idle 换轨那一帧的姿态跳变不能显著大于
+            //     换轨前的正常帧间位移（硬切会产生一帧大跳 = "被强行摆正"的观感）。
+            {
+                // 骨骼姿态签名 = Σ|bone.Rotation|（与骨骼名无关，硬切回正会整帧跳变）
+                float Sig()
+                {
+                    var sa = viewer.SpineSAnim;
+                    var sk = sa != null ? sa.skeleton : null;
+                    if (sk == null) return 0f;
+                    float s = 0f;
+                    var bs = sk.Bones;
+                    for (int i = 0; i < bs.Count; i++) s += Mathf.Abs(bs.Items[i].Rotation);
+                    return s;
+                }
+                string Track() => viewer.SpineSAnim?.state?.GetCurrent(0)?.Animation?.Name ?? "";
+                viewer.SelectChar(10001);
+                viewer.SetIdleEnabledForTest(false);
+                viewer.TouchReactZone(0);
+                string prevName = Track();
+                float prevSig = Sig(), sumDelta = 0f, jump = -1f;
+                int frames = 0;
+                for (int f = 0; f < 300; f++)
+                {
+                    viewer.PumpTouchFrame(1f / 60f);
+                    string now = Track();
+                    float s = Sig();
+                    float d = Mathf.Abs(s - prevSig);
+                    if (jump < 0f && now == "AVG_Idle" && now != prevName) jump = d;
+                    if (jump < 0f) { sumDelta += d; frames++; }
+                    prevName = now; prevSig = s;
+                }
+                float avg = frames > 0 ? sumDelta / frames : 0f;
+                Check("t-touch-return-smooth", jump >= 0f && jump <= Mathf.Max(6f, avg * 4f),
+                      $"换轨帧跳变={jump:F2} / 换轨前均帧={avg:F2}（阈值 max(6, 4×均帧)）");
+            }
+
             // 多句组：12001 的双人段（pool 0 grp 1 = 3 行）→ 逐句推进到结束
             viewer.SelectChar(12001);
             Check("t-twins-pool", viewer.SpineLoaded && viewer.TouchPoolCount(0) == 12,
@@ -701,19 +777,29 @@ public static class CgCharaViewerSmoke
             Check("t-break-no-count-body", viewer.BreakClickCount == before0,
                   $"{before0}->{viewer.BreakClickCount}（touchID=0 的 brk=0）");
 
-            // 语音页：10001 22 槽全可播；n=18..22 羁绊锁；稀有度 10001=SSR 使 14..17 可见
+            // 语音页：10001 22 槽全可播；【2026-12-01】羁绊锁取消 → 22 槽恒显恒可点，改羁绊值无效
             viewer.OpenVoicePage();
             Check("t-voice-page-open", viewer.VoicePageVisible && viewer.VoiceSlotCount == 22,
                   $"{viewer.VoicePageVisible}/{viewer.VoiceSlotCount}");
+            Check("t-voice-page-sprite", viewer.VoicePanelSpriteKey == "dlg_panel",
+                  viewer.VoicePanelSpriteKey + "（UIBak_045 圆角卡片）");
+            var voiceShot = "D:/Unity/exp/out/chara_smoke/chara_voice_ui.png";
+            Check("t-voice-page-capture", viewer.CapturePng(voiceShot) && File.Exists(voiceShot), voiceShot);
             Check("t-voice-page-playable", viewer.VoicePagePlayableCount == 22,
                   viewer.VoicePagePlayableCount.ToString());
-            Check("t-voice-locked-default", viewer.VoiceUnlockedCount == 17,
-                  $"{viewer.VoiceUnlockedCount}（0 羁绊 → 18..22 锁）");
+            Check("t-voice-no-kizuna-lock", viewer.VoiceUnlockedCount == 22
+                  && viewer.VoiceSlotInteractable(0) && viewer.VoiceSlotInteractable(17)
+                  && viewer.VoiceSlotInteractable(21),
+                  $"{viewer.VoiceUnlockedCount} 槽全可点（0 羁绊下 18..22 不再锁）");
             viewer.SetKizunaForTest(5);
-            Check("t-voice-kizuna5-unlocks", viewer.VoiceUnlockedCount == 22,
-                  viewer.VoiceUnlockedCount.ToString());
+            Check("t-voice-kizuna-irrelevant", viewer.VoiceUnlockedCount == 22
+                  && viewer.VoiceSlotInteractable(21) && viewer.KizunaForTest == 5,
+                  $"{viewer.VoiceUnlockedCount}/{viewer.KizunaForTest}（改羁绊值不改变显隐/可点）");
             viewer.SetKizunaForTest(0);
-            viewer.PlayVoiceSlot(0);              // edit-mode 无 Audio → 静默，只验不抛
+            viewer.PlayVoiceSlot(21);             // 旧的锁槽 22：现在也必须能点（edit-mode 无 Audio → 静默）
+            Check("t-voice-locked-slot-clickable", viewer.VoiceLastPlayedIndex == 21,
+                  viewer.VoiceLastPlayedIndex.ToString());
+            viewer.PlayVoiceSlot(0);
             Check("t-voice-slot-play", viewer.VoiceLastPlayedIndex == 0, viewer.VoiceLastPlayedIndex.ToString());
             Check("t-voice-diff-hidden", !viewer.VoiceDiffVisible, "10176 才显示差分开关");
             viewer.CloseVoicePage();
@@ -774,9 +860,9 @@ public static class CgCharaViewerSmoke
             var clothBoundsNow = UnionBoundsOf(clothRoot);
             // 换装重跑 PositionSpine → 出画自检按 zoom 1.5 的 bounds 重算钳制（2026-11-28）
             Check("cloth-switch-viewfit", clothBoundsNow.HasValue && Mathf.Abs(clothPos.x) < 0.5f
-                  && clothBoundsNow.Value.max.y < 696f + 40f,
+                  && clothBoundsNow.Value.max.y < 796f + 40f,
                   clothBoundsNow.HasValue
-                      ? $"originX={clothPos.x:F1}≈0 top={clothBoundsNow.Value.max.y:F1}≤696±40（zoom 1.5 下仍收进）"
+                      ? $"originX={clothPos.x:F1}≈0 top={clothBoundsNow.Value.max.y:F1}≤796±40（zoom 1.5 下仍收进）"
                       : "bounds 不可用");
             Check("cloth-switch-touch-rebuilt", viewer.TouchZoneCount == 3 && viewer.TouchZonesFromPrefab,
                   $"{viewer.TouchZoneCount}/{viewer.TouchZonesFromPrefab}");
@@ -986,9 +1072,9 @@ public static class CgCharaViewerSmoke
             var swBoundsNow = UnionBoundsOf(swRoot);
             // 换角色复位后出画自检重算（2026-11-28；靶角色 cb10002 同为 pivot 居中类）
             Check("fix3-switch-viewfit", swBoundsNow.HasValue && Mathf.Abs(swPos.x) < 0.5f
-                  && swBoundsNow.Value.max.y < 696f + 40f,
+                  && swBoundsNow.Value.max.y < 796f + 40f,
                   swBoundsNow.HasValue
-                      ? $"originX={swPos.x:F1}≈0 top={swBoundsNow.Value.max.y:F1}≤696±40"
+                      ? $"originX={swPos.x:F1}≈0 top={swBoundsNow.Value.max.y:F1}≤796±40"
                       : "bounds 不可用");
 
             /* ---- 20) 双指捏合缩放（2026-11-22 修5，播放器新增入口；游戏 UI_ChaInfo 无捏合

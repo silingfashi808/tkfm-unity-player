@@ -288,6 +288,46 @@
    "w": 86,
    "h": 102,
    "pathId": -5446278201409119502
+  },
+  "talk_bubble": {
+   "file": "talk_bubble.png",
+   "name": "UIbak_048",
+   "atlas": "UI_Bak_O_rgb",
+   "w": 436,
+   "h": 200,
+   "pathId": 7830559132282279794
+  },
+  "btn_talk": {
+   "file": "btn_talk.png",
+   "name": "UIicon_120",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 138,
+   "h": 102,
+   "pathId": 6949955219892655630
+  },
+  "btn_talk_off": {
+   "file": "btn_talk_off.png",
+   "name": "UIicon_121",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 138,
+   "h": 102,
+   "pathId": -2042817158502446771
+  },
+  "btn_voice": {
+   "file": "btn_voice.png",
+   "name": "UIbtn_032",
+   "atlas": "UI_Btn_O_rgb",
+   "w": 112,
+   "h": 74,
+   "pathId": -1994864572171929343
+  },
+  "voice_play": {
+   "file": "voice_play.png",
+   "name": "UIicon_031",
+   "atlas": "UI_Icon_O_rgb",
+   "w": 56,
+   "h": 56,
+   "pathId": 7221219147173032139
   }
  },
  "borders": {
@@ -506,6 +546,36 @@
    51,
    43,
    11
+  ],
+  "talk_bubble": [
+   218,
+   128,
+   215,
+   71
+  ],
+  "btn_talk": [
+   13,
+   51,
+   69,
+   11
+  ],
+  "btn_talk_off": [
+   13,
+   51,
+   69,
+   11
+  ],
+  "btn_voice": [
+   21,
+   2,
+   56,
+   2
+  ],
+  "voice_play": [
+   2,
+   28,
+   28,
+   2
   ]
  },
  "elementColors": {

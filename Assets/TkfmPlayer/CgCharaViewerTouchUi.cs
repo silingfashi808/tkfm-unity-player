@@ -22,8 +22,10 @@
 //
 // 二、语音页（UI_ChaInfo.OpenVoicePage / InitVoiceObjList / ClickedVoiceObj）
 //   · 22 个槽 = n=1..22，标签全角色共用（CommonStr 10601+i）；
-//   · 显隐：n=1..13 恒显；n=14..17 需 rare!=0；n=18..22 需 kizuna >= n-17（1..5）；
-//   · 未解锁显示 10410「羁绊等级{0}时开放」；
+//   · **【2026-12-01 用户要求】取消全部显隐门槛**：游戏原本 n=14..17 需 rare!=0、
+//     n=18..22 需 kizuna >= n-17（未解锁灰显 alpha=0.392 + 10410 文案）；播放器没有羁绊
+//     存档 → 18..22 恒锁死，实机反馈"看不到也点不到"。现在 22 槽恒显、恒可点，
+//     本地缺音频的槽点下去只记日志（播放图标压暗作提示）。
 //   · 点播只调 AudioSys.PlaySound，**没有台词文本**（原作就这么设计的，不要硬加）；
 //   · 10176 的 mDiff==2 差分套（+51）本页用「差分」开关暴露，其余角色无此套。
 //
@@ -32,6 +34,7 @@
 //   整体替换。旧版三处硬伤（语音号段错、池划分错、随机/连点混用）在
 //   work/out/触摸系统逆向_2026-11-29.md §八 有逐条说明。
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using Newtonsoft.Json.Linq;
@@ -77,10 +80,9 @@ namespace TkfmPlayer
             public List<int> voiceExtra = new List<int>();   // n>=23 且包内有资产
             public List<int> voiceExtraN = new List<int>();
         }
-        JObject touchRoot;                                  // 原始 JSON（标签/提示）
+        JObject touchRoot;                                  // 原始 JSON（标签）
         readonly Dictionary<int, TouchChar> touchChars = new Dictionary<int, TouchChar>();
         readonly Dictionary<int, string> voiceLabels = new Dictionary<int, string>();
-        string voiceKizunaHint = "羁绊等级{0}时开放";
 
         // ---- 触摸运行时状态（UI_SpineChar）
         class TouchZoneInfo
@@ -113,19 +115,30 @@ namespace TkfmPlayer
         string lastText = "";
         int touchHitCount;                     // 最近一段窗口内的命中计数（诊断）
         double touchClock;
+        // 动画过渡观测（2026-11-30「强行回正」修复的回归钩子）：act 入场混合时长、
+        // 排队 idle 的混合时长、本次是否真的排了 idle（ani 解析不到就不排）。
+        float lastAnimMix = -1f;
+        float lastIdleMix = -1f;
+        bool lastIdleQueued;
+        // 台词气泡显示开关（= 游戏 BtnTalk / UpdateTalkIcon @0x21E3A6C 的 GConfig.e52）
+        bool talkVisible = true;
+        Image talkToggleIcon;
+        readonly Dictionary<string, Sprite> uiSpriteBorderCache = new Dictionary<string, Sprite>();
 
         // ---- 语音页
         GameObject voicePanel;                 // 弹窗根（voice 页）
         RectTransform voiceListRoot;
         ScrollRect voiceScroll;
-        Text voiceTitleText;
         readonly List<Button> voiceSlotButtons = new List<Button>();
         readonly List<Text> voiceSlotTexts = new List<Text>();
-        readonly List<Image> voiceSlotLocks = new List<Image>();
-        Text voiceHintText;
         Button voiceDiffBtn;                   // 10176 差分套开关（其余角色隐藏）
         bool voiceDiffMode;                    // mDiff==2 等价（10176 的 +51 套）
         int voicePlayingIdx = -1;
+        // 语音包预载（消除首次点击的整包解码卡顿）
+        readonly Queue<string> voicePreloadQ = new Queue<string>();      // bundle 包名
+        readonly Queue<string> voiceWarmQ = new Queue<string>();         // 散文件语音名（se<id>）
+        readonly HashSet<string> voicePreloadSeen = new HashSet<string>();
+        Coroutine voicePreloadPump;
 
         // ================================================================ 数据加载
         void LoadTouchData(string rootDir)
@@ -143,7 +156,8 @@ namespace TkfmPlayer
                 touchRoot = JObject.Parse(File.ReadAllText(p));
                 if (touchRoot["labels"] is JObject lb)
                     foreach (var kv in lb) if (int.TryParse(kv.Key, out int id)) voiceLabels[id] = (string)kv.Value ?? "";
-                voiceKizunaHint = (string)touchRoot["kizunaHint"] ?? voiceKizunaHint;
+                // kizunaHint（CommonStr 10410「羁绊等级{0}时开放」）自 2026-12-01 起不再使用：
+                // 语音页取消羁绊锁，22 槽恒显恒可点（见 RebuildVoiceSlots 注释）。
                 var charsJo = touchRoot["chars"] as JObject;
                 if (charsJo != null)
                 {
@@ -294,6 +308,26 @@ namespace TkfmPlayer
         public int VoiceUnlockedCount { get; private set; }
         public int VoiceLastPlayedIndex => voicePlayingIdx;
         public bool VoiceDiffVisible => voiceDiffBtn != null && voiceDiffBtn.gameObject.activeSelf;
+        // ---- 2026-11-30 UI 真素材 / 过渡手感 的回归钩子（冒烟断言用）
+        /// <summary>台词气泡是否显示（BtnTalk 开关 + 有台词）。</summary>
+        public bool TalkBubbleVisible => touchBubble != null && touchBubble.activeSelf && talkVisible;
+        /// <summary>台词气泡用的素材 key（"talk_bubble" = 游戏 UIBak_048；空 = 素材缺失）。</summary>
+        public string TalkBubbleSpriteKey { get; private set; } = "";
+        /// <summary>BtnTalk 开关当前状态（true = 显示台词）。</summary>
+        public bool TalkToggleOn => talkVisible;
+        /// <summary>语音入口钮用的素材 key（"btn_voice" = 游戏 UIbtn_032）。</summary>
+        public string VoiceButtonSpriteKey { get; private set; } = "";
+        /// <summary>语音页卡片素材 key（"dlg_panel" = UIBak_045）。</summary>
+        public string VoicePanelSpriteKey { get; private set; } = "";
+        /// <summary>台词气泡画布矩形（锚点顶中、y 向上；冒烟对游戏真值 463.8×h @ y=-202.4）。</summary>
+        public Rect TalkBubbleRect => touchBubble != null ? ((RectTransform)touchBubble.transform).rect : default;
+        public Vector2 TalkBubbleAnchoredPos => touchBubble != null
+            ? ((RectTransform)touchBubble.transform).anchoredPosition : Vector2.zero;
+        /// <summary>本句 act 入场的混合时长（Spine TrackEntry.MixDuration；<0 = 未播动作）。</summary>
+        public float LastAnimMix => lastAnimMix;
+        /// <summary>排队待机动画的混合时长（0 就是"硬切回正"；真值是骨架 defaultMix）。</summary>
+        public float LastIdleMix => lastIdleMix;
+        public bool LastIdleQueued => lastIdleQueued;
         /// <summary>当前角色在 touch.json 里的池大小（诊断）。</summary>
         public int TouchPoolCount(int touchID)
         {
@@ -351,6 +385,82 @@ namespace TkfmPlayer
 
         /// <summary>冒烟驱动：重置待机计时/开关（诊断用）。</summary>
         public void SetIdleEnabledForTest(bool on) => idleEnabled = on;
+
+        // ================================================================ 语音包预载（首点不卡）
+        /* 实机「单角色首次点击卡一下」的根因：设备端音频走 bundle 名表条目
+         *   rel = "soundXXXXXX_jp_assets_all_<hash>.bundle/se<voiceID>_jp"
+         * CgAudioSys.LoadClipFromBundle 在**调用当帧**同步做 File.ReadAllBytes(≈4.4MB)
+         * + AssetBundle.LoadFromMemory + LoadAllAssets<AudioClip>()（整包约 46 条解码，
+         * 实测 183~914ms）→ 点下去先冻一帧才出声。
+         * 这里在角色装载完成时把本角色触摸/语音页会用到的包异步预载进 bundleClipCache，
+         * 首次点击退化成纯字典命中（零 IO、零解码）。
+         * 同一角色 22 条语音恒在同一个 sound 包（work/out/touch/voice_index.json 全量统计：
+         * 200/200 图鉴角色 = 1 包），所以通常只排 1 个包。 */
+        void PrefetchTouchVoice()
+        {
+            if (IsHeadless || boot?.Audio == null || data == null) return;
+            var tc = TouchCharOf(SelectedId);
+            if (tc == null) return;
+            var names = new List<string>();
+            // 只预热「点击会播的那几条」= 触摸池（0/1/2/100）。语音页 22 条不预热：
+            // 那一页要玩家自己点开、点播也不是瞬发场景，32 条 clip 全驻留不值当。
+            foreach (var kv in tc.pools)
+                foreach (var g in kv.Value)
+                    foreach (var l in g.lines)
+                        if (l.voice > 0) names.Add("se" + l.voice);
+
+            var bundles = new List<string>();
+            foreach (var nm in names)
+            {
+                string rel = data.ResolveVoice(nm);
+                int bi = rel != null ? rel.IndexOf(".bundle/", StringComparison.Ordinal) : -1;
+                if (bi >= 0) AddBundleOf(rel, bundles);                 // 设备整包
+                else if (!string.IsNullOrEmpty(rel) && !voicePreloadSeen.Contains("clip:" + nm))
+                {
+                    voicePreloadSeen.Add("clip:" + nm);                 // 散文件（PC / APK 载荷）
+                    voiceWarmQ.Enqueue(nm);
+                }
+            }
+            foreach (var b in bundles) if (voicePreloadSeen.Add(b)) voicePreloadQ.Enqueue(b);
+            if (voicePreloadPump == null && (voicePreloadQ.Count > 0 || voiceWarmQ.Count > 0))
+                voicePreloadPump = StartCoroutine(PumpVoicePreload());
+        }
+
+        static void AddBundleOf(string rel, List<string> into)
+        {
+            if (string.IsNullOrEmpty(rel)) return;
+            int i = rel.IndexOf(".bundle/", StringComparison.Ordinal);
+            if (i < 0) return;                       // PC 散文件：单条 mp3 装载本来就快，不预载
+            string b = rel.Substring(0, i + 7);      // 含 ".bundle"
+            if (!into.Contains(b)) into.Add(b);
+        }
+
+        IEnumerator PumpVoicePreload()
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            // 散文件优先、一帧一条：UnityWebRequest + mp3 解码的主线程成本分摊到多帧，
+            // 且这是玩家刚进页、还没点的时候（比点下去再冻一帧好）。
+            int warmed = 0;
+            while (voiceWarmQ.Count > 0)
+            {
+                if (boot == null || boot.Audio == null) break;
+                boot.Audio.WarmVoice(voiceWarmQ.Dequeue());
+                warmed++;
+                yield return null;
+            }
+            int packs = 0;
+            while (voicePreloadQ.Count > 0)
+            {
+                string b = voicePreloadQ.Dequeue();
+                if (boot == null || boot.Audio == null) break;
+                if (boot.Audio.IsBundleLoaded(b)) continue;
+                yield return boot.Audio.PreloadBundleAsync(b);
+                packs++;
+            }
+            if (warmed > 0 || packs > 0)
+                Debug.Log($"[TKFM] [touch] 语音预热 散文件 {warmed} 条 / 整包 {packs} 个，{sw.ElapsedMilliseconds}ms");
+            voicePreloadPump = null;
+        }
 
         /// <summary>冒烟驱动：推进触摸时钟 + 手泵 spine 一帧 + 推进逐句/待机状态机。</summary>
         public void PumpTouchFrame(float dt)
@@ -478,12 +588,24 @@ namespace TkfmPlayer
                     var e = actor.SAnim.state.SetAnimation(0, aniName, false);
                     if (e != null) e.TimeScale = 1f;
                     lastReactAnimation = aniName;
+                    lastAnimMix = e != null ? e.MixDuration : -1f;
                 }
-                if (idleName != null)
+                /* 【2026-11-30 修「触摸后强行回正、看起来卡」】
+                 * 旧实现给排队 idle 写死 MixDuration = 0 → AVG_Hit 播完的下一帧直接把骨架
+                 * 硬切到 AVG_Idle 第 0 帧（一次跳变，观感是"被强行摆正"）。真值 NextInteract
+                 * @0x244AD10 只调 PlayIdle(idleID, add:true) → PlayIdle @0x2861154 是
+                 * Spine.AnimationState.AddAnimation(0, name, loop:true, delay:0)，**不写 MixDuration**
+                 * → 走 AnimationStateData.GetMix（= 骨架资产 defaultMix，实测 0.2s 的交叉淡入）。
+                 * 所以这里同样不碰 MixDuration，让 spine 用默认混合；另外真值的 idle 只在
+                 * aniID != "None" 的分支里跟着 PlayAni 一起排队（NextInteract 的 if 块），
+                 * ani 解析不到时**不能**单独排队 idle —— 那会变成每次点击都把待机动画重头播。 */
+                if (idleName != null && aniName != null)
                 {
                     var ie = actor.SAnim.state.AddAnimation(0, idleName, true, 0);
-                    if (ie != null) ie.MixDuration = 0f;
+                    if (ie != null) lastIdleMix = ie.MixDuration;
+                    lastIdleQueued = true;
                 }
+                else lastIdleQueued = false;
             }
             lastReactZone = nowTouchID;
             lineWaitingVoice = false;
@@ -551,9 +673,13 @@ namespace TkfmPlayer
             nowLineIdx = 0;
             lineTimer = -1f;
             lineWaitingVoice = false;
-            // 台词气泡保留（游戏 talk 窗口不会因段结束而消失，下一次触摸/待机才替换）
-            // 反应结束把临时表情收回默认（ChangeEmo(0) 幂等）
-            if (actor != null && actor.nowEmoID > 0) actors.ChangeEmo(10, 0, false);
+            // 台词气泡保留（游戏 GrpTalk 只在 InteractEnd/ResetInteract 里 SetActive(false)，
+            // 单句池的 mCounter 保持 -4 → 永不走 InteractEnd，气泡停在最后一句）。
+            /* 【2026-11-30】不再在这里 ChangeEmo(10, 0)：真值 UI_SpineChar.InteractEnd
+             * @0x244A134 只做「mSpineObjDic 里取对象 → 虚调用 → 隐两个 talkGrp →
+             * mInteractCounter=-4 / mIsInteracting=0 / mCounter=0」，**没有任何表情复位**；
+             * 表情只在 NextInteract 的 ChangeEmo(line.emoID) 里变。旧实现在段结束时把表情
+             * 打回 0 → 脸也"啪"地弹回默认，是"强行回正"的另一半原因。 */
         }
 
         /// <summary>破衣计数起点同步：当前位置变化的每一处（装载首档 / 换装回放 / 束身衣手动切换）
@@ -591,28 +717,65 @@ namespace TkfmPlayer
             PlayInteract(100);
         }
 
-        // ================================================================ 台词气泡
+        /* ================================================================ 台词气泡
+         * 真值（uis.bundle / UI_ChaInfo，work/tmp/probe_chara_ui3.py 取证）：
+         *   GrpTalk/Talk：UIBak_048 九宫格（436×200，m_Border=218/128/215/71），
+         *     anchor 顶中、pivot(0.5,1)、y=-340、sizeDelta=(800,0)、Vertical/HorizontalLayout
+         *     padding=(L58,R30,T40,B90) + ContentSizeFitter(vertical=PreferredSize)；
+         *   Talk/Text：字号 36、左上对齐、颜色 (0.31,0.29,0.44)、行距 1、宽 712（撑满内边距）。
+         * 设计稿 1242×2688 → 本页 720×1600：x×0.5797 / y×0.5952（两轴不同，见主文件头注释）。
+         * 2026-11-30 之前这里是自绘的深色圆角块 + 居中白字，观感与游戏完全不同（用户实机反馈）。 */
         GameObject touchBubble;
         Text touchBubbleText;
         CanvasGroup touchBubbleGroup;
 
+        // 设计稿换算 + 气泡版式常量（全部由上面真值直接乘出来，改版式只改这里）
+        const float UiSX = 720f / 1242f;                       // 0.5797
+        const float UiSY = 1600f / 2688f;                      // 0.5952
+        const float TalkWidth = 800f * UiSX;                   // 463.8
+        const float TalkTopY = -340f * UiSY;                   // -202.4（顶边距画布中心）
+        const int TalkPadL = 34, TalkPadR = 17, TalkPadT = 24, TalkPadB = 54;  // 58/30/40/90 × 换算
+        const int TalkFontSize = 21;                           // 36 × UiSY
+        const float TalkMinH = 200f * UiSY;                    // 119：素材设计高（九宫格上下饰件之和）
+        static readonly Color TalkTextColor = new Color(0.310f, 0.294f, 0.443f, 1f);  // 真值 #4F4B71
+        // 九宫格边距按设计稿缩到本页：sprite PPU=100、像素=画布单位，multiplier=1/0.5797 即
+        // 上屏边距 = 设计边距 × 0.5797（218→126、215→125、71→41、128→74）。
+        const float UiSliceMul = 1242f / 720f;                 // 1.725
+
         void EnsureTouchBubble()
         {
             if (touchBubble != null || viewerRootGo == null) return;
-            touchBubble = Panel("TouchBubble", viewerRootGo.transform, new Color(0.06f, 0.05f, 0.09f, 0.90f));
+            touchBubble = new GameObject("Talk", typeof(RectTransform), typeof(Image), typeof(CanvasGroup));
+            touchBubble.transform.SetParent(viewerRootGo.transform, false);
             var rt = (RectTransform)touchBubble.transform;
-            Anchor(rt, new Vector2(0.5f, 0f), new Vector2(0.5f, 0f), new Vector2(0.5f, 0f),
-                   new Vector2(560f, 0f), new Vector2(0f, 176f));
-            var fitter = touchBubble.AddComponent<VerticalLayoutGroup>();
-            fitter.padding = new RectOffset(18, 18, 14, 14);
-            fitter.childControlHeight = true;
-            fitter.childControlWidth = true;
-            fitter.childForceExpandHeight = false;
-            fitter.childForceExpandWidth = true;
-            var size = touchBubble.AddComponent<ContentSizeFitter>();
-            size.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
-            touchBubbleText = NewText("Text", touchBubble.transform, font, 28, TextColor, TextAnchor.MiddleCenter);
-            touchBubbleGroup = touchBubble.AddComponent<CanvasGroup>();
+            rt.anchorMin = rt.anchorMax = new Vector2(0.5f, 1f);
+            rt.pivot = new Vector2(0.5f, 1f);
+            rt.sizeDelta = new Vector2(TalkWidth, TalkMinH);
+            rt.anchoredPosition = new Vector2(0f, TalkTopY);
+
+            var img = touchBubble.GetComponent<Image>();
+            var sp = LoadedSprite("talk_bubble");
+            if (sp != null)
+            {
+                img.sprite = sp;
+                img.type = Image.Type.Sliced;
+                img.pixelsPerUnitMultiplier = UiSliceMul;
+            }
+            TalkBubbleSpriteKey = sp != null ? "talk_bubble" : "";
+            img.color = Color.white;
+            img.raycastTarget = false;
+
+            // 文本按游戏内边距四边拉伸（不用 LayoutGroup：CSF 算出的高度会小于九宫格上下
+            // 边距之和 —— 单行 21px 时只有 ~103px，而上下边距 41+74=115，气泡尾巴会被压扁）。
+            touchBubbleText = NewText("Text", touchBubble.transform, font, TalkFontSize,
+                                      TalkTextColor, TextAnchor.UpperLeft);
+            touchBubbleText.lineSpacing = 1f;
+            var trt = (RectTransform)touchBubbleText.transform;
+            trt.anchorMin = Vector2.zero; trt.anchorMax = Vector2.one;
+            trt.offsetMin = new Vector2(TalkPadL, TalkPadB);
+            trt.offsetMax = new Vector2(-TalkPadR, -TalkPadT);
+
+            touchBubbleGroup = touchBubble.GetComponent<CanvasGroup>();
             touchBubbleGroup.blocksRaycasts = false;
             touchBubble.SetActive(false);
         }
@@ -621,9 +784,16 @@ namespace TkfmPlayer
         {
             EnsureTouchBubble();
             if (touchBubble == null) return;
+            if (!talkVisible) return;          // BtnTalk 关掉气泡 → 只播动作/语音
             touchBubbleText.text = text;
+            var rt = (RectTransform)touchBubble.transform;
+            // 高度 = 文本首选高 + 内外边距，下限取素材设计高（200×0.595=119，保证九宫格
+            // 上下饰件不被压扁；游戏里单行气泡的实拍高度就是 199 设计px）
+            float h = Mathf.Max(TalkMinH, touchBubbleText.preferredHeight + TalkPadT + TalkPadB);
+            rt.sizeDelta = new Vector2(TalkWidth, h);
             touchBubble.SetActive(true);
             touchBubbleGroup.alpha = 1f;
+            LayoutRebuilder.ForceRebuildLayoutImmediate(rt);
         }
 
         void HideTouchBubble()
@@ -631,19 +801,53 @@ namespace TkfmPlayer
             if (touchBubble != null) touchBubble.SetActive(false);
         }
 
-        // ================================================================ 语音页
+        // BtnTalk 等价（UI_ChaInfo.ClickedTalk @0x21E91E4 → UpdateTalkIcon @0x21E3A6C）：
+        // 翻转「台词显示」开关 → Talk 图标换 UIicon_120/121 + 气泡父节点 SetActive。
+        public void ToggleTalk()
+        {
+            talkVisible = !talkVisible;
+            if (talkToggleIcon != null)
+            {
+                var sp = LoadedSprite(talkVisible ? "btn_talk" : "btn_talk_off");
+                if (sp != null) { talkToggleIcon.sprite = sp; talkToggleIcon.preserveAspect = true; }
+            }
+            if (touchBubble != null) touchBubble.SetActive(talkVisible && !string.IsNullOrEmpty(lastText));
+            Debug.Log($"[TKFM] [touch] 台词气泡 {(talkVisible ? "开" : "关")}");
+        }
+
+        // ================================================================ 语音页 / 右缘钮
+        /* 右缘两个钮的真值（UI_ChaInfo 序列化）：
+         *   GrpUI/TopRight/Voice：UISprite=UIbtn_032(112×74)，anchor 右中、pos(-131,794)
+         *     → 本页 65×44 @ (-76, 473)。旧版是自绘深色块 + "语音"两个字（用户实机反馈要求换真素材）。
+         *   GrpView/BtnTalk：底板 UIbtn_007（恒透明热区）+ Icon=UIicon_120(138×102) @ (10,6)，
+         *     168×168 @ (-131,-280) → 97×100 @ (-76,-167)，图标 80×61 @ (6,4)。
+         *     点击 = 台词气泡显示开关（见 ToggleTalk）。 */
         void BuildVoiceUi()
         {
-            // 右缘「语音」入口钮（衣架组下方、束身衣之上；与右缘钮同一几何口径）
+            // 语音页入口（游戏右上 Voice 钮的图标）
             var go = SlicedButton("BtnVoice", viewerRootGo.transform, new Vector2(VoiceBtnW, VoiceBtnH));
             Anchor((RectTransform)go.transform,
                    new Vector2(1, 0.5f), new Vector2(1, 0.5f), new Vector2(0.5f, 0.5f),
                    new Vector2(VoiceBtnW, VoiceBtnH), new Vector2(-SideCenterX, VoiceBtnY));
             var btn = go.GetComponent<Button>();
             btn.onClick.AddListener(OpenVoicePage);
-            var label = NewText("Label", go.transform, font, 26, TextColor, TextAnchor.MiddleCenter);
-            label.text = "语音";
-            Stretch((RectTransform)label.transform);
+            var icon = UiIcon("Icon", go.transform, "gallery/ui/btn_voice.png", new Vector2(VoiceBtnW, VoiceBtnH));
+            Stretch((RectTransform)icon.transform);
+            icon.preserveAspect = true;
+            VoiceButtonSpriteKey = icon.sprite != null ? "btn_voice" : "";
+
+            // 台词气泡开关（BtnTalk）
+            var tg = SlicedButton("BtnTalk", viewerRootGo.transform, new Vector2(TalkBtnW, TalkBtnH));
+            Anchor((RectTransform)tg.transform,
+                   new Vector2(1, 0.5f), new Vector2(1, 0.5f), new Vector2(0.5f, 0.5f),
+                   new Vector2(TalkBtnW, TalkBtnH), new Vector2(-SideCenterX, TalkBtnY));
+            var tbtn = tg.GetComponent<Button>();
+            tbtn.onClick.AddListener(ToggleTalk);
+            talkToggleIcon = UiIcon("Icon", tg.transform, "gallery/ui/btn_talk.png",
+                                    new Vector2(TalkIconW, TalkIconH));
+            var trt = (RectTransform)talkToggleIcon.transform;
+            trt.anchoredPosition = new Vector2(10f * UiSX, 6f * UiSY);
+            talkToggleIcon.preserveAspect = true;
         }
 
         /// <summary>打开语音页（UI_ChaInfo.OpenVoicePage）：按当前角色生成 22 槽。</summary>
@@ -665,37 +869,60 @@ namespace TkfmPlayer
             if (boot?.Audio != null) boot.Audio.StopVoiceBox();
         }
 
+        /* 语音页版式（UI_ChaInfo/Voice 序列化真值；设计稿 1242×2688 → 本页 720×1600）：
+         *   Mask       全屏 UIBak_001 × 黑 a=0.502（点击 = 关闭）
+         *   Background UIBak_045（250²，m_Border=123）→ 宽撑满、高 1300×0.595=774 的圆角卡片
+         *   TitleText  CommonStr 10408「声音鉴赏」，重字 72×0.595≈43，色 (0.30,0.28,0.52)
+         *   Scroll View UIBak_039（软面板）+ 单列 BtnPlay（UIBak_039 底 + UIicon_031 播放图标
+         *              + 标签 48×0.595≈29）；宽 1170×0.58=678、高 904×0.595=538、y=+40×0.595
+         *   BtnOk      UIbtn_006（418×108 → 241×64），文案 CommonStr 11003「关闭」
+         * 【2026-12-01】显隐不再按真值过滤：22 槽恒显、恒可点（游戏那套
+         * n=14..17 需 rare!=0 / n=18..22 需羁绊 的规则已按用户要求取消，见 RebuildVoiceSlots）。 */
         void EnsureVoicePanel()
         {
             if (voicePanel != null || viewerRootGo == null) return;
-            voicePanel = Panel("VoicePanel", viewerRootGo.transform, new Color(0.05f, 0.045f, 0.08f, 0.985f));
+            voicePanel = new GameObject("VoicePage", typeof(RectTransform));
+            voicePanel.transform.SetParent(viewerRootGo.transform, false);
             Stretch((RectTransform)voicePanel.transform);
 
-            var title = NewText("Title", voicePanel.transform, font, 40, TextColor, TextAnchor.MiddleCenter);
-            title.text = "语音鉴赏";
-            title.fontStyle = FontStyle.Bold;
-            Anchor((RectTransform)title.transform,
-                   new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(0.5f, 1f),
-                   new Vector2(360f, 60f), new Vector2(0f, -16f));
+            // 全屏暗底 = 游戏 Mask（点击关闭；uGUI 射线只看 Graphic 是否 raycastTarget）
+            var mask = Panel("Mask", voicePanel.transform, new Color(0f, 0f, 0f, 0.502f));
+            Stretch((RectTransform)mask.transform);
+            var maskBtn = mask.AddComponent<Button>();
+            maskBtn.targetGraphic = mask.GetComponent<Image>();
+            maskBtn.transition = Selectable.Transition.None;
+            maskBtn.onClick.AddListener(CloseVoicePage);
 
-            var close = Panel("BtnVoiceClose", voicePanel.transform, RowColor);
-            var crt = (RectTransform)close.transform;
-            crt.anchorMin = new Vector2(0, 1); crt.anchorMax = new Vector2(0, 1);
-            crt.pivot = new Vector2(0, 1f);
-            crt.sizeDelta = new Vector2(140, 68);
-            crt.anchoredPosition = new Vector2(16, -18);
-            var cb = close.AddComponent<Button>();
-            cb.targetGraphic = close.GetComponent<Image>();
-            cb.onClick.AddListener(CloseVoicePage);
-            var ct = NewText("Text", close.transform, font, 30, TextColor, TextAnchor.MiddleCenter);
-            ct.text = "返回";
-            Stretch((RectTransform)ct.transform);
+            // 圆角卡片（UIBak_045 九宫格；真值边距 123 按 0.5797 缩到 71）
+            var card = new GameObject("Background", typeof(RectTransform), typeof(Image));
+            card.transform.SetParent(voicePanel.transform, false);
+            var crt = (RectTransform)card.transform;
+            crt.anchorMin = crt.anchorMax = new Vector2(0.5f, 0.5f);
+            crt.pivot = new Vector2(0.5f, 0.5f);
+            crt.sizeDelta = new Vector2(ViewW, VoiceCardH);
+            crt.anchoredPosition = Vector2.zero;
+            var cimg = card.GetComponent<Image>();
+            cimg.sprite = SlicedSprite("dlg_panel", new Vector4(123, 123, 123, 123));
+            cimg.type = Image.Type.Sliced;
+            cimg.pixelsPerUnitMultiplier = UiSliceMul;
+            cimg.color = Color.white;
+            // 卡片必须吃射线：否则点卡片空白处会穿透到全屏 Mask（= 关页），而游戏里点卡片
+            // 是无效区（真值 Background 的 UISprite.m_RaycastTarget = 1）。
+            cimg.raycastTarget = true;
+            VoicePanelSpriteKey = cimg.sprite != null ? "dlg_panel" : "";
+
+            var title = NewText("TitleText", card.transform, LoadHeavyFont(), 43,
+                                new Color(0.30f, 0.28f, 0.52f, 1f), TextAnchor.MiddleCenter);
+            title.text = "声音鉴赏";        // CommonStr 10408（sc）
+            Anchor((RectTransform)title.transform,
+                   new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(0.5f, 0.5f),
+                   new Vector2(360f, 65f), new Vector2(0f, -51f));
 
             // 10176 专用「差分」开关（其余角色隐藏；mDiff==2 → 语音页整页 +51）
-            var diffGo = SlicedButton("BtnVoiceDiff", voicePanel.transform, new Vector2(120f, 60f));
+            var diffGo = SlicedButton("BtnVoiceDiff", card.transform, new Vector2(120f, 60f));
             Anchor((RectTransform)diffGo.transform,
                    new Vector2(1f, 1f), new Vector2(1f, 1f), new Vector2(1f, 1f),
-                   new Vector2(120f, 60f), new Vector2(-16f, -22f));
+                   new Vector2(120f, 60f), new Vector2(-16f, -18f));
             voiceDiffBtn = diffGo.GetComponent<Button>();
             voiceDiffBtn.onClick.AddListener(ToggleVoiceDiff);
             var dl = NewText("Text", diffGo.transform, font, 26, TextColor, TextAnchor.MiddleCenter);
@@ -703,22 +930,34 @@ namespace TkfmPlayer
             Stretch((RectTransform)dl.transform);
             diffGo.SetActive(false);
 
-            // 列表：ScrollRect + 单列 22 槽（每槽 = 标签 + 播放状态）
-            var viewGo = new GameObject("VoiceScroll", typeof(RectTransform), typeof(Image), typeof(ScrollRect));
-            viewGo.transform.SetParent(voicePanel.transform, false);
+            // 列表（游戏 Scroll View：软面板底 + 单列按钮）
+            var viewGo = new GameObject("Scroll View", typeof(RectTransform), typeof(Image), typeof(ScrollRect));
+            viewGo.transform.SetParent(card.transform, false);
             var vrt = (RectTransform)viewGo.transform;
-            vrt.anchorMin = new Vector2(0f, 0f); vrt.anchorMax = new Vector2(1f, 1f);
-            vrt.offsetMin = new Vector2(24f, 96f); vrt.offsetMax = new Vector2(-24f, -96f);
+            vrt.anchorMin = vrt.anchorMax = new Vector2(0.5f, 0.5f);
+            vrt.pivot = new Vector2(0.5f, 0.5f);
+            vrt.sizeDelta = new Vector2(678f, 538f);
+            vrt.anchoredPosition = new Vector2(0f, 24f);
             var vimg = viewGo.GetComponent<Image>();
-            vimg.color = new Color(0, 0, 0, 0f);
+            vimg.sprite = LoadedSprite("dlg_soft");
+            if (vimg.sprite != null) { vimg.type = Image.Type.Sliced; vimg.pixelsPerUnitMultiplier = UiSliceMul; }
             voiceScroll = viewGo.GetComponent<ScrollRect>();
             voiceScroll.horizontal = false;
             voiceScroll.vertical = true;
             voiceScroll.movementType = ScrollRect.MovementType.Clamped;
             voiceScroll.scrollSensitivity = 30f;
 
+            // Viewport 铺满 + 透明 raycast Image（滑动命中面，见 CgCharaGridUi 同款踩坑）
+            var viewport = new GameObject("Viewport", typeof(RectTransform), typeof(Image), typeof(Mask));
+            viewport.transform.SetParent(viewGo.transform, false);
+            Stretch((RectTransform)viewport.transform);
+            var vpImg = viewport.GetComponent<Image>();
+            vpImg.color = new Color(1f, 1f, 1f, 0.002f);
+            viewport.GetComponent<Mask>().showMaskGraphic = false;
+            voiceScroll.viewport = (RectTransform)viewport.transform;
+
             var content = new GameObject("Content", typeof(RectTransform), typeof(VerticalLayoutGroup), typeof(ContentSizeFitter));
-            content.transform.SetParent(viewGo.transform, false);
+            content.transform.SetParent(viewport.transform, false);
             voiceListRoot = (RectTransform)content.transform;
             voiceListRoot.anchorMin = new Vector2(0f, 1f);
             voiceListRoot.anchorMax = new Vector2(1f, 1f);
@@ -727,7 +966,7 @@ namespace TkfmPlayer
             voiceListRoot.sizeDelta = new Vector2(0f, 0f);
             var vlg = content.GetComponent<VerticalLayoutGroup>();
             vlg.spacing = 6f;
-            vlg.padding = new RectOffset(0, 0, 6, 6);
+            vlg.padding = new RectOffset(VoiceRowPadX, VoiceRowPadX, 8, 8);
             vlg.childControlHeight = false;
             vlg.childControlWidth = true;
             vlg.childForceExpandHeight = false;
@@ -736,10 +975,24 @@ namespace TkfmPlayer
             vfit.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
             voiceScroll.content = voiceListRoot;
 
-            voiceHintText = NewText("Hint", voicePanel.transform, font, 26, HintColor, TextAnchor.MiddleCenter);
-            Anchor((RectTransform)voiceHintText.transform,
-                   new Vector2(0.5f, 0f), new Vector2(0.5f, 0f), new Vector2(0.5f, 0f),
-                   new Vector2(600f, 50f), new Vector2(0f, 22f));
+            // 关闭（游戏 BtnOk：UIbtn_006 + CommonStr 11003）
+            var ok = new GameObject("BtnOk", typeof(RectTransform), typeof(Image), typeof(Button));
+            ok.transform.SetParent(card.transform, false);
+            var ort = (RectTransform)ok.transform;
+            ort.anchorMin = ort.anchorMax = new Vector2(0.5f, 0f);
+            ort.pivot = new Vector2(0.5f, 0.5f);
+            ort.sizeDelta = new Vector2(241f, 64f);
+            ort.anchoredPosition = new Vector2(0f, 82f);
+            var oimg = ok.GetComponent<Image>();
+            oimg.sprite = LoadedSprite("dlg_btn_ok");
+            if (oimg.sprite != null) oimg.type = Image.Type.Sliced;
+            var obtn = ok.GetComponent<Button>();
+            obtn.targetGraphic = oimg;
+            obtn.onClick.AddListener(CloseVoicePage);
+            var otext = NewText("Text", ok.transform, LoadHeavyFont(), 29,
+                                new Color(0.19f, 0.19f, 0.19f, 1f), TextAnchor.MiddleCenter);
+            otext.text = "关闭";            // CommonStr 11003（sc）
+            Stretch((RectTransform)otext.transform);
 
             voicePanel.SetActive(false);
         }
@@ -760,98 +1013,83 @@ namespace TkfmPlayer
                 old.SetActive(false);          // Play 模式 Destroy 延迟到帧尾，先隐藏防同帧叠层
                 DestroyNow(old);
             }
-            voiceSlotButtons.Clear(); voiceSlotTexts.Clear(); voiceSlotLocks.Clear();
+            voiceSlotButtons.Clear(); voiceSlotTexts.Clear();
             voicePlayingIdx = -1;
             if (voiceDiffBtn != null) voiceDiffBtn.gameObject.SetActive(SelectedId == 10176);
             voiceDiffMode = voiceDiffMode && SelectedId == 10176;
 
-            // 稀有度（Character_C）：14..17 槽需 rare!=0 —— gallery.json 的 rarity 同源。
-            int rare = 0;
-            try { rare = GalleryRarityOf(SelectedId); } catch { }
-            int kizuna = kizunaForTest;   // 播放器无存档：默认 0 → 18..22 全锁（冒烟用 SetKizunaForTest 覆盖）
-
+            /* 【2026-12-01 用户要求：去掉羁绊锁，22 槽默认全部显示、全部可点】
+             * 旧实现照抄游戏的三条显隐规则（14..17 需 rare!=0；18..22 需 kizuna >= n-17，
+             * 不足则灰显 alpha=0.392 + CommonStr 10410 文案）。播放器没有存档，kizuna 恒 0 →
+             * 18..22 永远锁死，玩家看不到也点不到（实机反馈）。
+             * 现在：22 槽无条件生成、满不透明、Button 恒 interactable —— 本地缺音频的那几条
+             * 点下去只记日志（PlayVoiceSlot 的 rel==null 分支），不再是不可点。
+             * 数据真值不变（voicePage 仍是 22 个 voiceID），只是不再按稀有度/羁绊过滤。 */
             int unlocked = 0;
             for (int i = 0; i < 22; i++)
             {
                 int n = i + 1;
                 int idx = i;
-                bool visible = n <= 13 || (n <= 17 ? rare != 0 : kizuna >= n - 17);
-                bool locked = n >= 18 && kizuna < n - 17;
-                if (!visible) locked = true;   // 14..17 N 卡不显示（原作灰显 + ???）
-                if (!locked) unlocked++;
                 int vid = i < tc.voicePage.Count ? tc.voicePage[i] : 0;
                 if (voiceDiffMode && SelectedId == 10176) vid += 51;   // mDiff==2 差分套（+0x33）
                 bool hasAudio = vid > 0 && data.ResolveVoice("se" + vid) != null;
+                unlocked++;
 
                 var rowGo = new GameObject("VoiceSlot" + n, typeof(RectTransform), typeof(Image), typeof(Button));
                 rowGo.transform.SetParent(voiceListRoot, false);
-                ((RectTransform)rowGo.transform).sizeDelta = new Vector2(0f, 78f);
+                ((RectTransform)rowGo.transform).sizeDelta = new Vector2(0f, VoiceRowH);
                 var rowImg = rowGo.GetComponent<Image>();
-                rowImg.color = locked ? new Color(1f, 1f, 1f, 0.05f) : new Color(1f, 1f, 1f, 0.10f);
+                var rowSp = GradientSprite("dlg_soft", VoiceRowGradLeft, VoiceRowGradRight,
+                                           new Vector4(23, 23, 23, 23));
+                if (rowSp != null) { rowImg.sprite = rowSp; rowImg.type = Image.Type.Sliced; rowImg.pixelsPerUnitMultiplier = UiSliceMul; }
+                rowImg.color = Color.white;                     // 无锁：不再有 0.392 未解锁态
                 var rowBtn = rowGo.GetComponent<Button>();
                 rowBtn.targetGraphic = rowImg;
-                rowBtn.interactable = !locked && hasAudio;
+                rowBtn.transition = Selectable.Transition.None;
+                rowBtn.interactable = true;                     // 全部可点（缺音频 = 点了静默）
                 rowBtn.onClick.AddListener(() => PlayVoiceSlot(idx));
 
-                var num = NewText("Num", rowGo.transform, font, 26, locked ? HintColor : TextColor, TextAnchor.MiddleLeft);
-                num.text = n.ToString("D2");
-                Anchor((RectTransform)num.transform,
+                var pi = UiIcon("Icon", rowGo.transform, "gallery/ui/voice_play.png", new Vector2(40f, 40f));
+                Anchor((RectTransform)pi.transform,
                        new Vector2(0f, 0.5f), new Vector2(0f, 0.5f), new Vector2(0f, 0.5f),
-                       new Vector2(60f, 50f), new Vector2(18f, 0f));
+                       new Vector2(40f, 40f), new Vector2(16f, 0f));
+                pi.preserveAspect = true;
+                // 缺音频的槽：播放图标压暗（只作提示，不影响点击）
+                if (!hasAudio) pi.color = new Color(1f, 1f, 1f, 0.45f);
 
-                var label = NewText("Label", rowGo.transform, font, 30, locked ? HintColor : TextColor, TextAnchor.MiddleLeft);
+                var label = NewText("Text", rowGo.transform, font, 29, Color.white, TextAnchor.MiddleLeft);
                 label.text = voiceLabels.TryGetValue(10601 + i, out var lb) ? lb : ("语音 " + n);
                 Anchor((RectTransform)label.transform,
                        new Vector2(0f, 0.5f), new Vector2(1f, 0.5f), new Vector2(0f, 0.5f),
-                       new Vector2(-340f, 50f), new Vector2(84f, 0f));
+                       new Vector2(-96f, 48f), new Vector2(66f, 0f));
                 label.alignment = TextAnchor.MiddleLeft;
 
-                var state = NewText("State", rowGo.transform, font, 24,
-                                    locked ? HintColor : (hasAudio ? TextColor : HintColor), TextAnchor.MiddleRight);
-                state.text = locked
-                    ? (n >= 18 ? string.Format(voiceKizunaHint, n - 17) : "未解锁")
-                    : (hasAudio ? "▶" : "缺音频");
-                Anchor((RectTransform)state.transform,
-                       new Vector2(1f, 0.5f), new Vector2(1f, 0.5f), new Vector2(1f, 0.5f),
-                       new Vector2(320f, 50f), new Vector2(-20f, 0f));
-
-                if (locked)
-                {
-                    var lk = UiIcon("Lock", rowGo.transform, "gallery/ui/lock_icon.png", new Vector2(28f, 33f));
-                    Anchor((RectTransform)lk.transform,
-                           new Vector2(1f, 0.5f), new Vector2(1f, 0.5f), new Vector2(1f, 0.5f),
-                           new Vector2(28f, 33f), new Vector2(-150f, 0f));
-                    voiceSlotLocks.Add(lk);
-                }
                 voiceSlotButtons.Add(rowBtn);
-                voiceSlotTexts.Add(state);
+                voiceSlotTexts.Add(label);
             }
             VoiceUnlockedCount = unlocked;
-            if (voiceHintText != null)
-                voiceHintText.text = $"共 22 条 · 已解锁 {unlocked} · 羁绊 {kizuna}/5（{voiceKizunaHint.Replace("{0}", "N")}）";
         }
 
-        int GalleryRarityOf(int cid)
-        {
-            var g = grid;
-            return g != null ? g.RarityOf(cid) : 0;
-        }
-
-        /// <summary>冒烟驱动：设置羁绊值并刷新语音页（0..5）。</summary>
+        /// <summary>冒烟驱动：设置羁绊值并刷新语音页（0..5）。
+        /// 【2026-12-01】羁绊锁已取消 —— 这里保留入口只为回归断言「改羁绊值不影响任何槽的
+        /// 显隐/可点」，不再是解锁手段。</summary>
         public void SetKizunaForTest(int kizuna)
         {
             kizunaForTest = Mathf.Clamp(kizuna, 0, 5);
             if (VoicePageVisible) RebuildVoiceSlots();
         }
         int kizunaForTest;
+        /// <summary>当前羁绊档（0..5）。2026-12-01 起只作观测值，不影响语音页显隐（无锁）。</summary>
+        public int KizunaForTest => kizunaForTest;
+
+        /// <summary>第 idx 槽是否可点（冒烟断言：22 槽恒 true）。</summary>
+        public bool VoiceSlotInteractable(int idx)
+            => idx >= 0 && idx < voiceSlotButtons.Count && voiceSlotButtons[idx].interactable;
 
         public void PlayVoiceSlot(int idx)
         {
             var tc = TouchCharOf(SelectedId);
             if (tc == null || idx < 0 || idx >= tc.voicePage.Count) return;
-            int n = idx + 1;
-            int kizuna = kizunaForTest;
-            if (n >= 18 && kizuna < n - 17) return;
             int vid = tc.voicePage[idx];
             if (voiceDiffMode && SelectedId == 10176) vid += 51;
             var sys = boot != null ? boot.Audio : null;
@@ -872,8 +1110,65 @@ namespace TkfmPlayer
             // （原作 VoiceObj 只有按下态，没有"正在播"常亮；这里保持简单）
         }
 
-        // ================================================================ 几何常量（语音入口钮）
-        const float VoiceBtnW = 116f, VoiceBtnH = 70f;
-        const float VoiceBtnY = -140f;         // 束身衣 y=-54 之下
+        // ================================================================ 几何常量（游戏真值 × 换算）
+        // 右缘钮：语言页入口 = UI_ChaInfo/TopRight/Voice（112×74 @ -131,794）
+        const float VoiceBtnW = 65f, VoiceBtnH = 44f;      // 112×0.5797 / 74×0.5952
+        const float VoiceBtnY = 473f;                      // 794×0.5952（衣架组之上）
+        // 台词气泡开关 = GrpView/BtnTalk（168×168 @ -131,-280；Icon 138×102 @ 10,6）
+        const float TalkBtnW = 97f, TalkBtnH = 100f;
+        const float TalkBtnY = -167f;                      // -280×0.5952
+        const float TalkIconW = 80f, TalkIconH = 61f;      // 138×0.5797 / 102×0.5952
+        // 语音页卡片 = Voice/Background（宽撑满 × 高 1300）、行高 120→71、左右内边距 31
+        const float VoiceCardH = 774f;                     // 1300×0.5952
+        const float VoiceRowH = 71f;                       // BtnPlay 120×0.5952
+        const int VoiceRowPadX = 31;                       // (1170-1060)/2×0.5797
+        // VOICE_UNUSED_ALPHA=0.392（未解锁行的灰显）随羁绊锁一起删除（2026-12-01）。
+        // 语音行渐变（BtnPlay 的 UIEffect.GradientColor 真值：左深紫 → 右亮紫，横向）
+        static readonly Color VoiceRowGradLeft = new Color(0.173f, 0.102f, 0.263f, 1f);
+        static readonly Color VoiceRowGradRight = new Color(0.376f, 0.318f, 0.678f, 1f);
+
+        /// <summary>同一张已导出 PNG 按指定九宫格边距再切一个 Sprite（游戏真值边距 ≠ ui.json
+        /// 里给对话框调过的边距时用；按 key+边距缓存，避免重复建纹理）。</summary>
+        Sprite SlicedSprite(string key, Vector4 border)
+        {
+            string ck = key + "@" + border;
+            if (uiSpriteBorderCache.TryGetValue(ck, out var cached) && cached != null) return cached;
+            var tex = LoadTex("gallery/ui/" + key + ".png");
+            if (tex == null) return null;
+            var sp = Sprite.Create(tex, new Rect(0, 0, tex.width, tex.height),
+                                   new Vector2(0.5f, 0.5f), 100f, 0, SpriteMeshType.FullRect, border);
+            uiSpriteBorderCache[ck] = sp;
+            return sp;
+        }
+
+        /* 语音页行底 = UIBak_039 + UIEffect.GradientColor（真值：ColorLeft 深紫
+         * (0.173,0.102,0.263) → ColorRight (0.376,0.318,0.678) 横向渐变）。
+         * uGUI 的 Image 没有渐变能力，这里把渐变**烘进贴图**（保留原图 alpha 形状与九宫格
+         * 边距）：白色素材 × 渐变 = 游戏里那道深紫到亮紫的横条，白字才看得见。
+         * 只烘一次并按 key+双色缓存（每行共用同一张 Sprite）。 */
+        Sprite GradientSprite(string key, Color left, Color right, Vector4 border)
+        {
+            string ck = "grad:" + key + ":" + ColorUtility.ToHtmlStringRGBA(left)
+                        + ColorUtility.ToHtmlStringRGBA(right) + "@" + border;
+            if (uiSpriteBorderCache.TryGetValue(ck, out var cached) && cached != null) return cached;
+            var src = LoadTex("gallery/ui/" + key + ".png");
+            if (src == null) return null;
+            int w = src.width, h = src.height;
+            var tex = new Texture2D(w, h, TextureFormat.RGBA32, false) { wrapMode = TextureWrapMode.Clamp };
+            var px = src.GetPixels();
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    var c = Color.Lerp(left, right, (x + 0.5f) / w);
+                    c.a = px[y * w + x].a;          // 形状完全沿用原图 alpha
+                    px[y * w + x] = c;
+                }
+            tex.SetPixels(px);
+            tex.Apply(false, false);
+            var sp = Sprite.Create(tex, new Rect(0, 0, w, h), new Vector2(0.5f, 0.5f), 100f, 0,
+                                   SpriteMeshType.FullRect, border);
+            uiSpriteBorderCache[ck] = sp;
+            return sp;
+        }
     }
 }
