@@ -11,7 +11,13 @@
 // 用法：
 //   "D:/Unity/2022.3.62f2/Editor/Unity.exe" -batchmode -projectPath D:/Unity/exp/p3895 \
 //     -executeMethod TkfmPlayerApkBuild.Build -logFile D:/Unity/exp/out/apk/player_build.log -quit
-//   追加 `-- --dev` 出 Development 包（运行时控制台 + 可调试）。
+//   追加 `-- --rel` 出 release 包；追加 `-- --alt` 把产物写到 TkfmPlayer.dev_nodebug.apk
+//   （构建选项对照用，不覆盖主产物）。
+//   【2026-12-01】默认从 Development | AllowDebugging 改为**只留 Development**：
+//   AllowDebugging = Script Debugging（远程断点 / DEBUG 符号 / IL2CPP --enable-debugger），
+//   对播放器无用却让 IL2CPP 多生成 54 个 _Debugger.c + 799MB dbg.so；Development 本身
+//   仍写 android:debuggable=true（run-as 可用）、带 Profiler 与 DEVELOPMENT_BUILD 探针。
+//   载荷已改为 APK 侧自行导入/更新，不再依赖 PC 侧 run-as 推送数据。
 //
 // 后端/图形设置照抄 TkfmApkBuild 的结案结论：IL2CPP + 仅 ARM64（Mono 无 ARM64、目标机无 ARMv7）、
 // GLES3 优先（Vulkan 下游戏 shader blob 全灭）。
@@ -27,6 +33,7 @@ using TkfmPlayer;
 public static class TkfmPlayerApkBuild
 {
     const string OutApk = @"D:\Unity\exp\out\apk\TkfmPlayer.apk";
+    const string OutApkAlt = @"D:\Unity\exp\out\apk\TkfmPlayer.dev_nodebug.apk";
     const string PackageId = "com.tkfm.cgplayer";
 
     // 运行时 Shader.Find 名单：构建里 Shader.Find 只能命中 Always Included Shaders 表。
@@ -84,21 +91,23 @@ public static class TkfmPlayerApkBuild
             var scenes = new[] { CgPlayerPlayMenu.ScenePath };
             EditorBuildSettings.scenes = scenes.Select(s => new EditorBuildSettingsScene(s, true)).ToArray();
 
-            Directory.CreateDirectory(Path.GetDirectoryName(OutApk));
-            // 默认 Development（debuggable）：这台 Redmi/Android 16 上 adb 对
-            // /sdcard/Android/data 受限（TkfmApkBuild 的结案注释），只能靠 run-as 往内部 files
-            // 里投递 playerdata；release 包 run-as 直接被拒。要干净正式包就加 `-- --rel`。
-            bool rel = Environment.GetCommandLineArgs().Contains("--rel");
-            var opts = rel ? BuildOptions.None : BuildOptions.Development | BuildOptions.AllowDebugging;
+            var args = Environment.GetCommandLineArgs();
+            string outApk = args.Contains("--alt") ? OutApkAlt : OutApk;
+            Directory.CreateDirectory(Path.GetDirectoryName(outApk));
+            // 默认 Development（debuggable，保留 Profiler / run-as / DEVELOPMENT_BUILD 探针），
+            // 但不开 AllowDebugging（脚本断点调试，对播放器无用且拖慢 IL2CPP，见文件头注释）。
+            // release 包既不可调试也不能 run-as，要干净正式包就加 `-- --rel`。
+            bool rel = args.Contains("--rel");
+            var opts = rel ? BuildOptions.None : BuildOptions.Development;
 
-            var report = BuildPipeline.BuildPlayer(scenes, OutApk, BuildTarget.Android, opts);
+            var report = BuildPipeline.BuildPlayer(scenes, outApk, BuildTarget.Android, opts);
             var sum = report.summary;
             Debug.Log($"[TkfmPlayerApkBuild] result={sum.result} size={sum.totalSize / 1048576}MB "
                 + $"errors={sum.totalErrors} warnings={sum.totalWarnings} release={rel} pkg={PackageId}");
             foreach (var s in report.steps.Where(s => s.duration.TotalSeconds > 1))
                 Debug.Log($"[TkfmPlayerApkBuild] step {s.name} duration={s.duration.TotalSeconds:F1}s");
-            if (File.Exists(OutApk))
-                Debug.Log($"[TkfmPlayerApkBuild] APK {OutApk} = {new FileInfo(OutApk).Length / 1048576}MB");
+            if (File.Exists(outApk))
+                Debug.Log($"[TkfmPlayerApkBuild] APK {outApk} = {new FileInfo(outApk).Length / 1048576}MB");
 
             EditorApplication.Exit(sum.result == UnityEditor.Build.Reporting.BuildResult.Succeeded ? 0 : 1);
         }

@@ -1,0 +1,55 @@
+{
+  "_comment": "导入/更新页版式参数（2026-12-01 外置）。改这里不需要改 C#、不触发 IL2CPP 重编；数值单位 = 设计像素（设计宽 1242）。缺省字段回退 AndroidImportUi 内置默认值。",
+  "designWidth": 1242.0,
+  "mask": {
+    "sprite": "ui_bak_white.png",
+    "border": [10, 10, 10, 10],
+    "color": "#000000C8"
+  },
+  "card": {
+    "sprite": "ui_bak_panel.png",
+    "border": [123, 123, 123, 123],
+    "color": "#FFFFFFFF",
+    "width": 1122.0,
+    "height": 1200.0,
+    "offsetY": 20.0
+  },
+  "padX": 60.0,
+  "title": {
+    "size": 52,
+    "height": 96.0,
+    "top": 52.0,
+    "color": "#4D4785FF"
+  },
+  "rule": {
+    "sprite": "ui_bak_white.png",
+    "border": [10, 10, 10, 10],
+    "color": "#4D478538",
+    "top": 170.0,
+    "height": 3.0
+  },
+  "body": {
+    "size": 44,
+    "top": 200.0,
+    "height": 500.0,
+    "color": "#4F4C72FF",
+    "lineSpacing": 1.35
+  },
+  "status": {
+    "size": 34,
+    "top": 700.0,
+    "height": 290.0,
+    "color": "#4F4C72C7",
+    "lineSpacing": 1.2
+  },
+  "button": {
+    "primarySprite": "ui_btn_apply.png",
+    "secondarySprite": "ui_btn_cancel.png",
+    "width": 418.0,
+    "height": 108.0,
+    "bottom": 88.0,
+    "gap": 40.0,
+    "textSize": 46,
+    "textColor": "#303030FF"
+  }
+}

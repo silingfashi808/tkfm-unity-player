@@ -22,6 +22,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using Newtonsoft.Json.Linq;
 using UnityEngine;
 using UnityEngine.EventSystems;
 using UnityEngine.UI;
@@ -30,25 +31,144 @@ namespace TkfmPlayer
 {
     public static class AndroidImportUi
     {
-        const float DesignWidth = 1242f;          // 与 CgDialogUi / CgConfirmPopup 同设计宽
+        /* 【2026-12-01 参数外置】下面这些**不再是 const**：值来自
+         * Resources/UiLayout/import_ui.json.bytes（改版式只改 JSON，不碰 C# → 不触发
+         * IL2CPP 重编，APK 重建可省约 2 分钟）。这里保留的是缺省值：配置缺失/坏 JSON
+         * 时原样回退，保证首次导入、无数据根的设备也能出图。 */
+        static float DesignWidth = 1242f;          // 与 CgDialogUi / CgConfirmPopup 同设计宽
         // 卡片几何（设计单位；高度按最长文案「首次启动需要导入游戏数据」约 8 行正文留够）
-        const float CardW = 1122f, CardH = 1200f, CardY = 20f;
-        const float PadX = 60f;                    // 卡片左右内边距
-        const float TitleH = 96f, TitleTop = 52f;  // 标题：贴上沿
-        const float RuleTop = 170f;                // 标题下分隔线
-        const float BodyTop = 200f, BodyH = 500f;  // 正文块（44 号 1.35 行距 ≈ 8 行）
-        const float StatusTop = 700f, StatusH = 290f;   // 状态行（按钮上方留 36px 余量）
-        const float BtnW = 418f, BtnH = 108f, BtnBottom = 88f;
-        const float BtnTextSize = 46f;
-        const int TitleSize = 52, BodySize = 44, StatusSize = 34;
+        static float CardW = 1122f, CardH = 1200f, CardY = 20f;
+        static float PadX = 60f;                    // 卡片左右内边距
+        static float TitleH = 96f, TitleTop = 52f;  // 标题：贴上沿
+        static float RuleTop = 170f, RuleH = 3f;    // 标题下分隔线
+        static float BodyTop = 200f, BodyH = 500f;  // 正文块（44 号 1.35 行距 ≈ 8 行）
+        static float StatusTop = 700f, StatusH = 290f;   // 状态行（按钮上方留 36px 余量）
+        static float BtnW = 418f, BtnH = 108f, BtnBottom = 88f, BtnGap = 40f;
+        static float BtnTextSize = 46f;
+        static int TitleSize = 52, BodySize = 44, StatusSize = 34;
+        static float BodyLineSpacing = 1.35f, StatusLineSpacing = 1.2f;
+        static string SpriteMask = "ui_bak_white.png", SpriteCard = "ui_bak_panel.png",
+                      SpriteRule = "ui_bak_white.png", SpritePrimary = "ui_btn_apply.png",
+                      SpriteSecondary = "ui_btn_cancel.png";
+        static Vector4 MaskBorder = new Vector4(10, 10, 10, 10),
+                      CardBorder = new Vector4(123, 123, 123, 123),
+                      RuleBorder = new Vector4(10, 10, 10, 10);
 
-        static readonly Color MaskColor = new Color(0f, 0f, 0f, 0.784f);          // 游戏 logMask
-        static readonly Color CardColor = Color.white;                            // UIBak_045 原色
-        static readonly Color TitleColor = new Color(0.3019608f, 0.2784314f, 0.5215687f, 1f);  // #4D4785
-        static readonly Color BodyColor = new Color(0.3098039f, 0.2980392f, 0.4470588f, 1f);   // #4F4C72
-        static readonly Color StatusColor = new Color(0.3098039f, 0.2980392f, 0.4470588f, 0.78f);
-        static readonly Color BtnTextColor = new Color(0.1882353f, 0.1882353f, 0.1882353f, 1f); // #303030
-        static readonly Color RuleColor = new Color(0.3019608f, 0.2784314f, 0.5215687f, 0.22f); // 紫细线
+        static Color MaskColor = new Color(0f, 0f, 0f, 0.784f);          // 游戏 logMask
+        static Color CardColor = Color.white;                            // UIBak_045 原色
+        static Color TitleColor = new Color(0.3019608f, 0.2784314f, 0.5215687f, 1f);  // #4D4785
+        static Color BodyColor = new Color(0.3098039f, 0.2980392f, 0.4470588f, 1f);   // #4F4C72
+        static Color StatusColor = new Color(0.3098039f, 0.2980392f, 0.4470588f, 0.78f);
+        static Color BtnTextColor = new Color(0.1882353f, 0.1882353f, 0.1882353f, 1f); // #303030
+        static Color RuleColor = new Color(0.3019608f, 0.2784314f, 0.5215687f, 0.22f); // 紫细线
+
+        // ---------------------------------------------------------------- 版式配置读取
+        static bool layoutLoaded;
+
+        static void LoadLayout()
+        {
+            if (layoutLoaded) return;
+            layoutLoaded = true;
+            var ta = Resources.Load<TextAsset>("UiLayout/import_ui");
+            if (ta == null) return;                 // 没带配置包时全用上面的缺省值
+            try
+            {
+                var j = JObject.Parse(ta.text);
+                DesignWidth = F(j, "designWidth", DesignWidth);
+                PadX = F(j, "padX", PadX);
+                var mask = j["mask"] as JObject;
+                if (mask != null)
+                {
+                    SpriteMask = S(mask, "sprite", SpriteMask);
+                    MaskBorder = V4(mask, "border", MaskBorder);
+                    MaskColor = C(mask, "color", MaskColor);
+                }
+                var card = j["card"] as JObject;
+                if (card != null)
+                {
+                    SpriteCard = S(card, "sprite", SpriteCard);
+                    CardBorder = V4(card, "border", CardBorder);
+                    CardColor = C(card, "color", CardColor);
+                    CardW = F(card, "width", CardW);
+                    CardH = F(card, "height", CardH);
+                    CardY = F(card, "offsetY", CardY);
+                }
+                var title = j["title"] as JObject;
+                if (title != null)
+                {
+                    TitleSize = I(title, "size", TitleSize);
+                    TitleH = F(title, "height", TitleH);
+                    TitleTop = F(title, "top", TitleTop);
+                    TitleColor = C(title, "color", TitleColor);
+                }
+                var rule = j["rule"] as JObject;
+                if (rule != null)
+                {
+                    SpriteRule = S(rule, "sprite", SpriteRule);
+                    RuleBorder = V4(rule, "border", RuleBorder);
+                    RuleColor = C(rule, "color", RuleColor);
+                    RuleTop = F(rule, "top", RuleTop);
+                    RuleH = F(rule, "height", RuleH);
+                }
+                var body = j["body"] as JObject;
+                if (body != null)
+                {
+                    BodySize = I(body, "size", BodySize);
+                    BodyTop = F(body, "top", BodyTop);
+                    BodyH = F(body, "height", BodyH);
+                    BodyColor = C(body, "color", BodyColor);
+                    BodyLineSpacing = F(body, "lineSpacing", BodyLineSpacing);
+                }
+                var status = j["status"] as JObject;
+                if (status != null)
+                {
+                    StatusSize = I(status, "size", StatusSize);
+                    StatusTop = F(status, "top", StatusTop);
+                    StatusH = F(status, "height", StatusH);
+                    StatusColor = C(status, "color", StatusColor);
+                    StatusLineSpacing = F(status, "lineSpacing", StatusLineSpacing);
+                }
+                var button = j["button"] as JObject;
+                if (button != null)
+                {
+                    SpritePrimary = S(button, "primarySprite", SpritePrimary);
+                    SpriteSecondary = S(button, "secondarySprite", SpriteSecondary);
+                    BtnW = F(button, "width", BtnW);
+                    BtnH = F(button, "height", BtnH);
+                    BtnBottom = F(button, "bottom", BtnBottom);
+                    BtnGap = F(button, "gap", BtnGap);
+                    BtnTextSize = F(button, "textSize", BtnTextSize);
+                    BtnTextColor = C(button, "textColor", BtnTextColor);
+                }
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[AndroidImportUi] 版式配置解析失败，用内置默认值: " + e.Message);
+            }
+        }
+
+        static float F(JObject j, string k, float def) { var t = j[k]; return t == null ? def : (float)t; }
+        static int I(JObject j, string k, int def) { var t = j[k]; return t == null ? def : (int)t; }
+        static string S(JObject j, string k, string def) { var t = j[k]; return t == null ? def : (string)t ?? def; }
+        static Color C(JObject j, string k, Color def)
+        {
+            var s = S(j, k, null);
+            Color c;
+            return s != null && ColorUtility.TryParseHtmlString(s, out c) ? c : def;
+        }
+        static Vector4 V4(JObject j, string k, Vector4 def)
+        {
+            var a = j[k] as JArray;
+            if (a == null || a.Count != 4) return def;
+            return new Vector4((float)a[0], (float)a[1], (float)a[2], (float)a[3]);
+        }
+
+        /// <summary>编辑器/探针用：丢弃当前画布，下次 EnsureUi 重读 JSON（改配置后不重开编辑器）。</summary>
+        public static void ReloadLayoutForTest()
+        {
+            Hide();
+            layoutLoaded = false;
+        }
 
         static GameObject root;
         static RectTransform designRoot;
@@ -72,6 +192,7 @@ namespace TkfmPlayer
         static void EnsureUi()
         {
             if (root != null) return;
+            LoadLayout();
             if (UnityEngine.Object.FindObjectOfType<EventSystem>() == null)
                 new GameObject("ImportEventSystem", typeof(EventSystem), typeof(StandaloneInputModule));
 
@@ -94,7 +215,7 @@ namespace TkfmPlayer
             var mask = NewPanel("Mask", designRoot);
             Stretch((RectTransform)mask.transform);
             var mimg = mask.GetComponent<Image>();
-            mimg.sprite = LoadSprite("ui_bak_white.png", new Vector4(10, 10, 10, 10));
+            mimg.sprite = LoadSprite(SpriteMask, MaskBorder);
             mimg.type = Image.Type.Sliced;
             mimg.color = MaskColor;
             mimg.raycastTarget = true;
@@ -107,7 +228,7 @@ namespace TkfmPlayer
             crt.sizeDelta = new Vector2(CardW, CardH);
             crt.anchoredPosition = new Vector2(0f, CardY);
             var cimg = card.GetComponent<Image>();
-            cimg.sprite = LoadSprite("ui_bak_panel.png", new Vector4(123, 123, 123, 123));
+            cimg.sprite = LoadSprite(SpriteCard, CardBorder);
             cimg.type = Image.Type.Sliced;
             cimg.color = CardColor;
             cimg.raycastTarget = true;
@@ -122,10 +243,10 @@ namespace TkfmPlayer
             var rrt = (RectTransform)rule.transform;
             rrt.anchorMin = new Vector2(0.5f, 1f); rrt.anchorMax = new Vector2(0.5f, 1f);
             rrt.pivot = new Vector2(0.5f, 1f);
-            rrt.sizeDelta = new Vector2(CardW - PadX * 2, 3f);
+            rrt.sizeDelta = new Vector2(CardW - PadX * 2, RuleH);
             rrt.anchoredPosition = new Vector2(0f, -RuleTop);
             var rimg = rule.GetComponent<Image>();
-            rimg.sprite = LoadSprite("ui_bak_white.png", new Vector4(10, 10, 10, 10));
+            rimg.sprite = LoadSprite(SpriteRule, RuleBorder);
             rimg.type = Image.Type.Sliced;
             rimg.color = RuleColor;
             rimg.raycastTarget = false;
@@ -137,7 +258,7 @@ namespace TkfmPlayer
             brt.pivot = new Vector2(0.5f, 1f);
             brt.sizeDelta = new Vector2(CardW - PadX * 2, BodyH);
             brt.anchoredPosition = new Vector2(0f, -BodyTop);
-            bodyText.lineSpacing = 1.35f;
+            bodyText.lineSpacing = BodyLineSpacing;
 
             // 状态/进度行（比正文小一号、半透明）
             statusText = NewText("Status", crt, font, StatusSize, StatusColor, TextAnchor.UpperCenter);
@@ -146,10 +267,10 @@ namespace TkfmPlayer
             srt.pivot = new Vector2(0.5f, 1f);
             srt.sizeDelta = new Vector2(CardW - PadX * 2, StatusH);
             srt.anchoredPosition = new Vector2(0f, -StatusTop);
-            statusText.lineSpacing = 1.2f;
+            statusText.lineSpacing = StatusLineSpacing;
 
-            primary = NewButton("Primary", crt, "ui_btn_apply.png", out primaryLabel);
-            secondary = NewButton("Secondary", crt, "ui_btn_cancel.png", out secondaryLabel);
+            primary = NewButton("Primary", crt, SpritePrimary, out primaryLabel);
+            secondary = NewButton("Secondary", crt, SpriteSecondary, out secondaryLabel);
 
             ApplyScale();
         }
@@ -399,10 +520,10 @@ namespace TkfmPlayer
         {
             if (primary == null) return;
             var prt = (RectTransform)primary.transform;
-            prt.anchoredPosition = new Vector2(twoButtons ? -(BtnW * 0.5f + 20f) : 0f, BtnBottom);
+            prt.anchoredPosition = new Vector2(twoButtons ? -(BtnW * 0.5f + BtnGap * 0.5f) : 0f, BtnBottom);
             if (secondary == null) return;
             ((RectTransform)secondary.transform).anchoredPosition =
-                new Vector2(BtnW * 0.5f + 20f, BtnBottom);
+                new Vector2(BtnW * 0.5f + BtnGap * 0.5f, BtnBottom);
         }
 
         /// <summary>主消息文字：按首个空行拆「标题 / 正文」（调用方文案不用改）。</summary>
