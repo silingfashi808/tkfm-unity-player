@@ -131,6 +131,25 @@ namespace TkfmPlayer
         readonly HashSet<string> loadedCbFiles = new HashSet<string>();
         CgStage stage;
 
+        /* 【2026-12-01 实机反馈 #2】表情 × 动作互斥的保护表。
+         * 事故链（TouchEmoProbe 逐帧实证，work/out 同名文档）：
+         *   · cb 骨架的 `Hit`（以及部分 Act_NN）自带 AttachmentTimeline，关键帧把
+         *     `Emo_01..N` 的附件在 t=0 置 null，0.07s 才只把**某一条**（10001 = Emo_07）装回；
+         *   · 真值 ChangeEmo 只写槽 alpha（A=1），从不 SetAttachment；
+         *   · ⇒ 同一次触摸里「变表情 + 播动作」时，A=1 但 Attachment=null → 表情空 3 帧
+         *     （10001 Hit 实测 f0..f2），换成别条表情则整段 Hit 都回不来（概率/角色差异来源）。
+         * 修法：每次 ApplyEmoGroup 之后把「本组当前可见槽」记下来，在 SkeletonAnimation.
+         * UpdateComplete（state.Apply 之后、SkeletonRenderer.LateUpdate 渲染之前）把这些槽的
+         * setup 附件装回。附件按**当前皮肤**每次重解（换装 Lv1..Lv3 后不会装回旧皮肤）。
+         * 只装附件、不钉 alpha：AnimationState.Apply 的 setup-pose 回填（AnimationState.cs
+         * 260-271）只重置 attachment，alpha 由 ChangeEmo 写一次后本就稳定；而个别彩蛋动作
+         * 真有表情槽 ColorTimeline（10198 Act_11 → Emo_09_X，抽样 8 角色唯一一处），
+         * 钉 alpha 会压掉动画自己的淡变。只保护当前表情组、不碰 A=0 的其它槽，
+         * 避免影响皮肤/差分/马赛克的正常显隐。 */
+        readonly Dictionary<SkeletonAnimation, HashSet<int>> emoGuard =
+            new Dictionary<SkeletonAnimation, HashSet<int>>();
+        readonly HashSet<SkeletonAnimation> emoGuardHooked = new HashSet<SkeletonAnimation>();
+
         // 游戏 UI 像素（GConst.UI_HEIGHT=2688，dump.cs 实测常量）→ 播放器 UI 单位（1600）
         public const float UiK = 1600f / 2688f;
 
@@ -292,6 +311,7 @@ namespace TkfmPlayer
 
         public void ReleaseAll()
         {
+            ClearEmoGuards();                 // 先退订 UpdateComplete（对象销毁后事件不可用）
             foreach (var a in list)
                 if (a.Root != null) UnityEngine.Object.DestroyImmediate(a.Root);
             list.Clear();
@@ -979,6 +999,70 @@ namespace TkfmPlayer
                     if (slots.Items[k].Attachment == null) SetupAttachmentOn(sa, k);
                     slots.Items[k].A = 1f; on++;
                 }
+            /* 【2026-12-01 实机反馈 #2】记下本组「可见槽」→ 交给 UpdateComplete 守卫。
+             * 动作动画的 AttachmentTimeline 会在 Apply 时把附件摘成 null（见字段注释），
+             * 守卫在每次 Apply 之后立刻装回，渲染前不存在空白帧。 */
+            var guard = new HashSet<int> { nb };
+            if (blushSlot.TryGetValue(emoID, out int gbl) && !closeBlush) guard.Add(gbl);
+            if (emoExtra.TryGetValue(emoID, out var gex))
+                foreach (var k in gex) guard.Add(k);
+            emoGuard[sa] = guard;
+            EnsureEmoGuardHook(sa);
+        }
+
+        void EnsureEmoGuardHook(SkeletonAnimation sa)
+        {
+            if (sa == null || emoGuardHooked.Contains(sa)) return;
+            emoGuardHooked.Add(sa);
+            sa.UpdateComplete += OnEmoGuardUpdate;
+        }
+
+        void OnEmoGuardUpdate(ISkeletonAnimation animated)
+        {
+            var sa = animated as SkeletonAnimation;
+            if (sa != null) RestoreEmoGuard(sa);
+        }
+
+        /// <summary>把当前表情组可见槽的 setup 附件装回（动作动画 Apply 之后调用）。</summary>
+        void RestoreEmoGuard(SkeletonAnimation sa)
+        {
+            if (!emoGuard.TryGetValue(sa, out var guard) || guard == null) return;
+            var sk = sa.skeleton;
+            if (sk == null) return;
+            var slots = sk.Slots;
+            foreach (int idx in guard)
+            {
+                if (idx < 0 || idx >= slots.Count) continue;
+                var slot = slots.Items[idx];
+                string attName = slot.Data.AttachmentName;
+                var want = string.IsNullOrEmpty(attName) ? null : sk.GetAttachment(idx, attName);
+                if (!ReferenceEquals(slot.Attachment, want)) slot.Attachment = want;
+            }
+        }
+
+        /// <summary>当前表情组里「可见但附件为空」的槽数（冒烟断言；0 = 表情完好）。</summary>
+        public int EmoGuardMissingCount(int actorIdx, int npcID)
+        {
+            var sa = SkelForActor(actorIdx, npcID);
+            if (sa?.skeleton == null) return -1;
+            if (!emoGuard.TryGetValue(sa, out var guard) || guard == null) return 0;
+            int miss = 0;
+            var slots = sa.skeleton.Slots;
+            foreach (int idx in guard)
+            {
+                if (idx < 0 || idx >= slots.Count) continue;
+                var slot = slots.Items[idx];
+                if (slot.A > 0.5f && slot.Attachment == null) miss++;
+            }
+            return miss;
+        }
+
+        public void ClearEmoGuards()
+        {
+            foreach (var sa in emoGuardHooked)
+                if (sa != null) sa.UpdateComplete -= OnEmoGuardUpdate;
+            emoGuardHooked.Clear();
+            emoGuard.Clear();
         }
 
         /* 鉴赏页触摸的表情入口（真值 GTwinsSpineCharObj.ChangeEmo(npcID, emoID) 的路由）：

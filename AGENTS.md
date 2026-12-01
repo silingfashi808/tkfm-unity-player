@@ -116,6 +116,12 @@ Python：`D:\py-uv`（所有第三方库，勿再建 venv）；ffmpeg：`C:\User
 > 重跑：`CgCharaViewerSmoke` **222**、`CgGallerySmoke` **67**、`CgUpdateImportSmoke` **56**、`CgDevicePipelineSmoke` 失败 0、`CgCharaShot` ALL PASS。
 > APK（2026-12-01 09:49）：`D:/Unity/exp/out/apk/TkfmPlayer.apk` 97MB，只留 Development、`debuggable=true`、0 error；导入页外置前后三张出图逐像素一致；构建稳态 58.4s（详见下节三档实测）。
 
+### 2026-12-01 第三轮实机反馈（分批；本轮 #2，详见 `D:/手游文件夹/tkfm/work/out/表情动作互斥_2026-12-01.md`）
+
+| 任务 | 落点 | 口径 |
+|---|---|---|
+| 触摸表情 × 动作互斥（#2） | `CgActors.emoGuard`/`ApplyEmoGroup`/`RestoreEmoGuard` + `CgCharaViewerTouchUi.EmoGuardMissingOf` | 根因不是概率：`Hit` 的 `AttachmentTimeline` 在 t=0 把 `Emo_*` 摘 null，10001 只在 0.07s 装回 `Emo_07`（其它表情整段空）；`Idle` 则整段不装回。`ChangeEmo` 真值只写 alpha ⇒ 修法 = `ApplyEmoGroup` 记「当前组可见槽」，挂 `SkeletonAnimation.UpdateComplete`（state.Apply 之后、渲染之前）按当前皮肤装回 setup 附件；**不钉 alpha**（`AnimationState.Apply` 只回填 attachment；10198 `Act_11` 有 `Emo_09_X` ColorTimeline，钉 alpha 会压掉淡变）。`ReleaseAll` 先退订。探针 `TouchEmoProbe`：修复前 `badFrames=3` → 修复后 0；冒烟新增 `t-touch-emo-guard-hit`（0/12）、`t-touch-emo-guard-other-emo`（0/30），`CgCharaViewerSmoke` **227 PASS / 0 FAIL** |
+
 ## 二、常用命令
 
 ```bash

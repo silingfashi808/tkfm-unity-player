@@ -449,6 +449,13 @@ namespace TkfmPlayer
             return isAlt ? TwinEmoOf(npcID) : actor.nowEmoID;
         }
 
+        /// <summary>【2026-12-01 实机反馈 #2】表情守卫生效判定：当前表情组里
+        /// 「A=1 但附件为空」的槽数（0 = 表情完整；>0 = 又被动作动画摘了）。</summary>
+        public int EmoGuardMissingOf(int npcID) => actors != null ? actors.EmoGuardMissingCount(10, npcID) : -1;
+
+        /// <summary>冒烟注入：直接给某 npcID 换表情（不经过触摸池），用于跨表情回归。</summary>
+        public bool EmoteForTest(int npcID, int emoID) => actors != null && actors.EmoteOn(10, npcID, emoID);
+
         /// <summary>冒烟驱动：某分区多边形内部的任意世界点（画布坐标；null = 无该分区）。
         /// 用于"必须走真实命中"的断言（破衣计数）——直接取 bounds 中心对凹多边形不可靠，
         /// 这里在 bounds 内按网格采样并用 PointInPoly 校验（Touch_NN 是手绘凹多边形）。</summary>
