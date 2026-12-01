@@ -346,7 +346,7 @@ namespace TkfmPlayer
 
             // ---- spine 分类页（2026-11-26，PC build_gallery.py build_spines 的设备端等价物）
             // 分类规则与 PC 逐条同构：
-            //   twins（prefab 内 model_<成员ID> ≥ 2）> solo（isOpen==1 && rare>=1）> enemy（有行）> unclassified
+            //   twins（prefab 内 model_<成员ID> ≥ 2）> solo（isOpen==1）> enemy（有行）> unclassified
             var spinesArr = new JArray();
             var spineCounts = new Dictionary<string, int>();
             if (spineIndex != null)
@@ -482,8 +482,12 @@ namespace TkfmPlayer
                 var members = idx.TwinsMembers.TryGetValue(cb, out var mm) ? mm : new List<int>();
                 var prefabs = idx.Prefabs.TryGetValue(cb, out var pf) ? pf : new List<string>();
 
+                // 【2026-12-01 用户口径】N 卡从「敌人/换装」划入「单人」：solo 门槛只看
+                // IsOpen==1，不再要求 Rare>=1（25 个 isOpen 的 N 卡单位：10901..10924 / 10933
+                // 这批有立绘有触摸数据的可玩 N 角色）。未开放（IsOpen==0）的换装皮/剧情单位
+                // 仍归 enemy。与 PC build_gallery.build_spines 同口径。
                 string cat = members.Count >= 2 ? "twins"
-                    : (hasRow && row.IsOpen == 1 && row.Rare >= 1) ? "solo"
+                    : (hasRow && row.IsOpen == 1) ? "solo"
                     : hasRow ? "enemy" : "unclassified";
 
                 // bundle 号 ≠ prefab 号：内部 prefab 的 cb 号（cb21771 → 21711）

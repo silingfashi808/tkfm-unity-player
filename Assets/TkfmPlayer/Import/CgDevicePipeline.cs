@@ -1394,6 +1394,11 @@ namespace TkfmPlayer
                         ["idle"] = r.Idle,
                         ["emo"] = r.Emo,
                         ["brk"] = r.IsBreakCloth,
+                        // 【2026-12-01】双人路由真值（与 PC build_touch.py 逐字段同构）：
+                        // GTwinsSpineCharObj.PlayAni/ChangeEmo 的第一参 npcID 决定动作/表情
+                        // 落主骨还是副骨；talker 决定气泡挂谁的说话者名。
+                        ["actor"] = r.Actor,
+                        ["talker"] = r.Talker,
                     });
                 }
                 foreach (var pv in byTouch)
