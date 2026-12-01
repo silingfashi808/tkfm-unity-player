@@ -85,6 +85,17 @@ namespace TkfmPlayer
         public readonly Dictionary<int, int> altEmoSlot = new Dictionary<int, int>();
         public readonly Dictionary<int, int> altBlushSlot = new Dictionary<int, int>();
         public readonly Dictionary<int, List<int>> altEmoExtra = new Dictionary<int, List<int>>();
+        /* 【2026-12-01 双人触摸路由】npcID → 骨架。
+         * 真值 GTwinsSpineCharObj.PlayAni/ChangeEmo @0x2862C64 / @0x286228C 的第一个参数就是
+         * npcID，实现里 `charidLeft == npcID ? charAnimation_L : charAnimation`（csel eq，
+         * 0xF0 vs 0x30）——即**哪一句谁说的、动作/表情就落到谁那副骨上**。
+         * 玩家的触摸表 TInteractData 每行都带 actorID（双人段左右轮流），旧实现一律打到主骨，
+         * 所以双人模式只有一个人会动/变表情。这里按 prefab 的 `model_<成员ID>` 节点名建表
+         *（5 个双人 prefab 实测都是 model_10034/model_10035 这种命名，见 gallery.json
+         * spines[].models），装载期一次建好，运行期零查找成本。 */
+        public readonly Dictionary<int, SkeletonAnimation> twinSkel = new Dictionary<int, SkeletonAnimation>();
+        /// <summary>副骨当前表情 id（按 npcID 记账；主骨仍用 nowEmoID）。</summary>
+        public readonly Dictionary<int, int> twinNowEmo = new Dictionary<int, int>();
         // op13 kind1/2 的位移基准 + kind3/4 的 actor 震动（VibrateEff 等价）
         public bool shaking;
         public double shakeT0, shakeDur, shakeNextJitter;
@@ -200,6 +211,23 @@ namespace TkfmPlayer
                     if (actor.SAnimAlt != null && !actor.SAnimAlt.valid) actor.SAnimAlt.Initialize(true);
                     LogFn($"[actor] {actor.assetName} 双人副骨 = {actor.SAnimAlt?.transform.parent?.name ?? "未找到"}"
                         + $"（主骨 {actor.SAnim.transform.parent?.name}；allAnims={allAnims.Length}）");
+                }
+                /* 【2026-12-01】npcID → 骨架表（双人触摸路由的真值入口）。
+                 * 命名真值：每个 SkeletonAnimation 直接挂在 `model_<成员ID>` 节点下
+                 *（cb12001 实测 model_10034 / model_10035，与 gallery.json spines[].models 同源）。
+                 * 主骨也登记进去（它同样叫 model_<charID>，普通角色就是 model_10001 这一层），
+                 * 这样调用方拿 actorID 查表命中率 100%；查不到再回退 SAnim。 */
+                actor.twinSkel.Clear();
+                actor.twinNowEmo.Clear();
+                foreach (var sa in allAnims)
+                {
+                    if (sa == null) continue;
+                    // 命名真值实测：SkeletonAnimation 组件就挂在 `model_<成员ID>` 这个 GameObject 上
+                    //（其 transform.parent 是变体根 cb12001_0，所以必须读自己的名字，不能读 parent）
+                    string gn = sa.gameObject.name;
+                    if (!gn.StartsWith("model_", StringComparison.Ordinal)) continue;
+                    if (int.TryParse(gn.Substring(6), out int modelId) && modelId > 0)
+                        actor.twinSkel[modelId] = sa;
                 }
                 /* 【眼睛消失的真根因 2026-11-13】cb prefab 的 SkeletonAnimation._animationName 是
                  * "Idle"，Initialize(true) 会立刻起播它。而 cb 的 Idle 带 AttachmentTimeline，
@@ -913,33 +941,81 @@ namespace TkfmPlayer
                 LogFn($"[op3] {a.assetName} emo={emoID} 已是当前表情（no-op）");
                 return 0;
             }
-            var slots = a.SAnim.skeleton.Slots;
             int off = 0, on = 0;
-            // 3) 旧组清零
-            if (a.emoSlot.TryGetValue(a.nowEmoID, out int ob)) { slots.Items[ob].A = 0f; off++; }
-            if (a.blushSlot.TryGetValue(a.nowEmoID, out int obl)) { slots.Items[obl].A = 0f; off++; }
-            if (a.emoExtra.TryGetValue(a.nowEmoID, out var oex))
-                foreach (var k in oex) { slots.Items[k].A = 0f; off++; }
-            // 4) 新组点亮：base=1、blush=closeBlush?0:1、extra 全 1
-            int nb = a.emoSlot[emoID];
-            if (slots.Items[nb].Attachment == null) SetupAttachment(a, nb);
-            slots.Items[nb].A = 1f; on++;
-            if (a.blushSlot.TryGetValue(emoID, out int nbl))
-            {
-                if (slots.Items[nbl].Attachment == null) SetupAttachment(a, nbl);
-                slots.Items[nbl].A = closeBlush ? 0f : 1f; on++;
-            }
-            if (a.emoExtra.TryGetValue(emoID, out var nex))
-                foreach (var k in nex)
-                {
-                    if (slots.Items[k].Attachment == null) SetupAttachment(a, k);
-                    slots.Items[k].A = 1f; on++;
-                }
+            ApplyEmoGroup(a.SAnim, a.emoSlot, a.blushSlot, a.emoExtra, a.nowEmoID, emoID, closeBlush, ref off, ref on);
             // 5) 记账
             a.nowEmoID = emoID;
             LogFn($"[op3] {a.assetName} emo={emoID} closeBlush={closeBlush} 旧组灭 {off} 新组亮 {on}"
                 + (a.emoExtra.TryGetValue(emoID, out var x) ? $"（base 1 + extra {x.Count}）" : "（仅 base）"));
             return 0;   // 真值块尾 b 0x2164844 = ++ 后 return，不阻塞
+        }
+
+        /* 槽位算法本体（ChangeEmo 与鉴赏页 EmoteOn 共用，2026-12-01 抽出）：
+         * 3) 旧组（base/blush/extra）全 A=0 → 4) 新组 base A=1、blush=closeBlush?0:1、extra 全 1。
+         * 目标骨架由调用方给（主骨 / 双人副骨），槽表也随骨给 —— 副骨三表是 altEmoSlot 等。 */
+        void ApplyEmoGroup(SkeletonAnimation sa, Dictionary<int, int> emoSlot,
+                           Dictionary<int, int> blushSlot, Dictionary<int, List<int>> emoExtra,
+                           int oldEmo, int emoID, bool closeBlush, ref int off, ref int on)
+        {
+            if (sa?.skeleton == null) return;
+            var slots = sa.skeleton.Slots;
+            // 3) 旧组清零
+            if (emoSlot.TryGetValue(oldEmo, out int ob)) { slots.Items[ob].A = 0f; off++; }
+            if (blushSlot.TryGetValue(oldEmo, out int obl)) { slots.Items[obl].A = 0f; off++; }
+            if (emoExtra.TryGetValue(oldEmo, out var oex))
+                foreach (var k in oex) { slots.Items[k].A = 0f; off++; }
+            // 4) 新组点亮：base=1、blush=closeBlush?0:1、extra 全 1
+            int nb = emoSlot[emoID];
+            if (slots.Items[nb].Attachment == null) SetupAttachmentOn(sa, nb);
+            slots.Items[nb].A = 1f; on++;
+            if (blushSlot.TryGetValue(emoID, out int nbl))
+            {
+                if (slots.Items[nbl].Attachment == null) SetupAttachmentOn(sa, nbl);
+                slots.Items[nbl].A = closeBlush ? 0f : 1f; on++;
+            }
+            if (emoExtra.TryGetValue(emoID, out var nex))
+                foreach (var k in nex)
+                {
+                    if (slots.Items[k].Attachment == null) SetupAttachmentOn(sa, k);
+                    slots.Items[k].A = 1f; on++;
+                }
+        }
+
+        /* 鉴赏页触摸的表情入口（真值 GTwinsSpineCharObj.ChangeEmo(npcID, emoID) 的路由）：
+         * npcID 命中双人副骨 → 用副骨骨与副骨三表；否则走主骨（= 普通角色唯一路径）。
+         * 返回 false = 该骨架没有这个 emoID（真值同样静默忽略，只表情不变）。 */
+        public bool EmoteOn(int actorIdx, int npcID, int emoID)
+        {
+            var a = InRange(actorIdx);
+            if (a?.SAnim?.skeleton == null || emoID <= 0) return false;
+            var sa = a.SAnim;
+            var emo = a.emoSlot;
+            var blush = a.blushSlot;
+            var extra = a.emoExtra;
+            int oldEmo = a.nowEmoID;
+            bool alt = npcID > 0 && a.twinSkel.TryGetValue(npcID, out var altSa)
+                       && altSa != null && altSa != a.SAnim;
+            if (alt)
+            {
+                sa = a.twinSkel[npcID];
+                emo = a.altEmoSlot; blush = a.altBlushSlot; extra = a.altEmoExtra;
+                a.twinNowEmo.TryGetValue(npcID, out oldEmo);
+            }
+            if (emo == null || !emo.ContainsKey(emoID)) return false;
+            int off = 0, on = 0;
+            ApplyEmoGroup(sa, emo, blush, extra, oldEmo, emoID, false, ref off, ref on);
+            if (alt) a.twinNowEmo[npcID] = emoID; else a.nowEmoID = emoID;
+            return true;
+        }
+
+        /// <summary>鉴赏页触摸的动作入口：按 npcID 选骨（双人副骨 / 主骨）。
+        /// 真值 GTwinsSpineCharObj.PlayAni 的 csel 路由；非双人时恒主骨。</summary>
+        public SkeletonAnimation SkelForActor(int actorIdx, int npcID)
+        {
+            var a = InRange(actorIdx);
+            if (a == null) return null;
+            if (npcID > 0 && a.twinSkel.TryGetValue(npcID, out var sa) && sa != null) return sa;
+            return a.SAnim;
         }
 
         /* op4 DoActorSpItem @0x2167290 → GSpineCharObj.SetSlot(slotID, isShow, mosaic:false)
@@ -1089,9 +1165,12 @@ namespace TkfmPlayer
             return 0;
         }
 
-        void SetupAttachment(CgActor a, int slotIndex)
+        void SetupAttachment(CgActor a, int slotIndex) => SetupAttachmentOn(a.SAnim, slotIndex);
+
+        /// <summary>按目标骨架装回 setup 附件（ChangeEmo / EmoteOn 共用；副骨也能装）。</summary>
+        void SetupAttachmentOn(SkeletonAnimation sa, int slotIndex)
         {
-            var sk = a.SAnim.skeleton;
+            var sk = sa.skeleton;
             var slot = sk.Slots.Items[slotIndex];
             var att = slot.Data.AttachmentName;
             slot.Attachment = string.IsNullOrEmpty(att) ? null : sk.GetAttachment(slotIndex, att);

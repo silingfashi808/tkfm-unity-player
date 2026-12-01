@@ -39,6 +39,7 @@ using System.Collections.Generic;
 using System.IO;
 using Newtonsoft.Json.Linq;
 using Spine;
+using Spine.Unity;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -65,6 +66,7 @@ namespace TkfmPlayer
             public string textJp;
             public int voice;            // voiceID（0 = 无语音）
             public int ani, idle, emo, brk;
+            public int actor, talker;    // 双人路由真值（单人时 == 角色 id）
         }
         class TouchGroup
         {
@@ -111,6 +113,7 @@ namespace TkfmPlayer
         // 观测钩子
         string lastReactAnimation = "";
         int lastReactZone = -1;
+        int lastEmoApplied = -1;               // 最近一次表情落到的 npcID（双人路由断言）
         string lastVoiceRel = "";
         string lastText = "";
         int touchHitCount;                     // 最近一段窗口内的命中计数（诊断）
@@ -131,6 +134,14 @@ namespace TkfmPlayer
         ScrollRect voiceScroll;
         readonly List<Button> voiceSlotButtons = new List<Button>();
         readonly List<Text> voiceSlotTexts = new List<Text>();
+        // 选中态视觉（2026-12-01 用户反馈 #3「强化选中单个语音的视觉显示效果」）：
+        // 逐槽记 底图/播放图标/左侧强调条/是否有音频，高亮时统一切换（见 ApplyVoiceSlotHighlight）。
+        readonly List<Image> voiceSlotBgs = new List<Image>();
+        readonly List<Image> voiceSlotIcons = new List<Image>();
+        readonly List<GameObject> voiceSlotAccents = new List<GameObject>();
+        readonly List<bool> voiceSlotHasAudio = new List<bool>();
+        Sprite voiceRowSpriteNormal, voiceRowSpriteActive;
+        float voicePlayLeft;                   // 当前语音剩余时长（秒）；<=0 清高亮
         Button voiceDiffBtn;                   // 10176 差分套开关（其余角色隐藏）
         bool voiceDiffMode;                    // mDiff==2 等价（10176 的 +51 套）
         int voicePlayingIdx = -1;
@@ -186,6 +197,8 @@ namespace TkfmPlayer
                                             idle = (int?)ljo["idle"] ?? 0,
                                             emo = (int?)ljo["emo"] ?? 0,
                                             brk = (int?)ljo["brk"] ?? 0,
+                                            actor = (int?)ljo["actor"] ?? 0,
+                                            talker = (int?)ljo["talker"] ?? 0,
                                         });
                                     }
                                     list.Add(g);
@@ -307,6 +320,38 @@ namespace TkfmPlayer
         public int VoiceSlotCount => voiceSlotButtons.Count;
         public int VoiceUnlockedCount { get; private set; }
         public int VoiceLastPlayedIndex => voicePlayingIdx;
+        /// <summary>第 idx 槽是否处于「选中高亮」（底图换亮档 + 左侧强调条；冒烟断言）。</summary>
+        public bool VoiceSlotHighlighted(int idx)
+        {
+            if (idx < 0 || idx >= voiceSlotBgs.Count) return false;
+            return idx == voicePlayingIdx
+                   && voiceSlotBgs[idx].sprite == voiceRowSpriteActive
+                   && idx < voiceSlotAccents.Count && voiceSlotAccents[idx].activeSelf;
+        }
+
+        /// <summary>诊断：某槽底图的九宫格实况（type / sprite.border / multiplier / rect）。</summary>
+        public string VoiceSlotBgInfo(int idx)
+        {
+            if (idx < 0 || idx >= voiceSlotBgs.Count || voiceSlotBgs[idx] == null) return "null";
+            var im = voiceSlotBgs[idx];
+            var sp = im.sprite;
+            string px = "?";
+            if (sp != null && sp.texture != null)
+            {
+                try
+                {
+                    var t0 = sp.texture.GetPixel(0, 0);
+                    var tc = sp.texture.GetPixel(sp.texture.width / 2, sp.texture.height / 2);
+                    px = $"a00={t0.a:F2} ac={tc.a:F2} rgb_c={tc.r:F2}/{tc.g:F2}/{tc.b:F2}";
+                }
+                catch (Exception e) { px = e.GetType().Name; }
+            }
+            return $"type={im.type} mult={im.pixelsPerUnitMultiplier:F2} "
+                   + $"border={(sp != null ? sp.border.ToString() : "null")} "
+                   + $"rect={(sp != null ? sp.rect.size.ToString() : "null")} {px}";
+        }
+        /// <summary>最近一次表情落到的 npcID（双人路由断言：应等于该行的 actorID）。</summary>
+        public int LastEmoNpc => lastEmoApplied;
         public bool VoiceDiffVisible => voiceDiffBtn != null && voiceDiffBtn.gameObject.activeSelf;
         // ---- 2026-11-30 UI 真素材 / 过渡手感 的回归钩子（冒烟断言用）
         /// <summary>台词气泡是否显示（BtnTalk 开关 + 有台词）。</summary>
@@ -355,6 +400,53 @@ namespace TkfmPlayer
         {
             if (IsHeadless || !SpineLoaded) return;
             PlayInteract(zone);
+        }
+
+        /// <summary>冒烟驱动：指定池里的第 gi 段（确定性复现某一行，避免随机池抖动）。
+        /// 返回 false = 越界/无数据。</summary>
+        public bool TouchGroupForTest(int touchID, int gi)
+        {
+            var tc = TouchCharOf(SelectedId);
+            if (tc == null || !tc.pools.TryGetValue(touchID, out var pool)) return false;
+            if (gi < 0 || gi >= pool.Count) return false;
+            StartGroup(pool[gi], touchID);
+            return true;
+        }
+
+        /// <summary>池里第 gi 段首行的 aniID（冒烟找"彩蛋动作段"用）。</summary>
+        public int TouchGroupAni(int touchID, int gi)
+        {
+            var tc = TouchCharOf(SelectedId);
+            if (tc == null || !tc.pools.TryGetValue(touchID, out var pool)) return -1;
+            if (gi < 0 || gi >= pool.Count || pool[gi].lines.Count == 0) return -1;
+            return pool[gi].lines[0].ani;
+        }
+
+        /// <summary>某 npcID 对应的骨架（双人走副骨表，其余走主骨；冒烟与触摸共用）。</summary>
+        public SkeletonAnimation SkelOfNpc(int npcID) => actors != null ? actors.SkelForActor(10, npcID) : null;
+
+        /// <summary>指定骨架是否有该动画（彩蛋动作可用性；冒烟断言 Act_NN 只存在于部分换装）。</summary>
+        public bool SpineHasAnimationOf(int npcID, string name)
+            => SkelOfNpc(npcID)?.skeleton?.Data?.FindAnimation(name) != null;
+
+        /// <summary>当前（主）骨架是否有该动画。</summary>
+        public bool SpineHasAnimation(string name)
+            => actor?.SAnim?.skeleton?.Data?.FindAnimation(name) != null;
+
+        /// <summary>双人路由表里的骨架数（cb12001 应为 2：model_10034 + model_10035）。</summary>
+        public int TwinsSkeletonCount => actor != null ? actor.twinSkel.Count : 0;
+
+        /// <summary>双人某成员当前表情 id（0 = 没切过；副骨路由断言用）。</summary>
+        public int TwinEmoOf(int npcID)
+            => actor != null && actor.twinNowEmo.TryGetValue(npcID, out var v) ? v : 0;
+
+        /// <summary>某 npcID 的当前表情（主骨读 nowEmoID、副骨读 twinNowEmo；冒烟路由断言）。</summary>
+        public int EmoOf(int npcID)
+        {
+            if (actor == null) return 0;
+            bool isAlt = npcID > 0 && actor.twinSkel.TryGetValue(npcID, out var sa)
+                         && sa != null && sa != actor.SAnim;
+            return isAlt ? TwinEmoOf(npcID) : actor.nowEmoID;
         }
 
         /// <summary>冒烟驱动：某分区多边形内部的任意世界点（画布坐标；null = 无该分区）。
@@ -523,6 +615,7 @@ namespace TkfmPlayer
         public bool TouchAt(float uiX, float uiY)
         {
             if (!SpineLoaded) return false;
+            if (VoicePageVisible) return false;      // 语音页盖住时不摸（全屏 Mask 已挡射线，这里再守一层）
             int zone = TouchZoneAt(uiX, uiY);
             if (zone < 0) return false;
             // 原作 PlayInteract：多句段正在播时不打断
@@ -576,36 +669,54 @@ namespace TkfmPlayer
             var line = nowLines[nowLineIdx];
             nowLineIdx++;
 
-            if (!string.IsNullOrEmpty(line.text)) { ShowTouchBubble(line.text); lastText = line.text; }
-            if (line.emo > 0) actors.ChangeEmo(10, line.emo, false);
-            if ((line.ani > 0 || line.idle > 0) && actor?.SAnim?.state != null)
+            if (!string.IsNullOrEmpty(line.text)) { ShowTouchBubble(line.text, line.talker); lastText = line.text; }
+            /* 【表情：按 actorID 选骨】真值 GTwinsSpineCharObj.ChangeEmo(npcID, emoID)
+             *（@0x286228C）实现里 `charidLeft == npcID ? 副骨 : 主骨`。双人段每行都带
+             * actorID（左右轮流），旧实现一律打主骨 → 只有一个人会变表情。 */
+            int actorNpc = line.actor > 0 ? line.actor : SelectedId;
+            lastEmoApplied = actorNpc;                 // 双人路由的观测值（冒烟断言用）
+            if (line.emo > 0) actors.EmoteOn(10, actorNpc, line.emo);
+            /* 【动作口径（2026-12-01 逐指令定稿，解释用户实机反馈）】
+             * 真值三处加起来才完整：
+             *   ① NextInteract @0x244AC38-AC74：把 aniID 按枚举 ToString() 与常量
+             *      0x4f32000#0xa58 比较，**相等就整块跳过**（不进 PlayAni/PlayIdle）。
+             *      dump.cs `EAvgAniKind`（TypeDefIndex 222）= { Hit=1, Idle=2, AVG_Hit=3,
+             *      AVG_Idle=4 }，而该常量就是 AVG_Idle → **aniID==4 时完全不播动作**。
+             *      数据分布：ani=4 有 2956 行（80.5%），ani=3 有 572 行，ani>9 有 141 行。
+             *      ⇒ 八成触摸"只有表情变化"，与用户实机观感一致。
+             *   ② GSpineCharObj.PlayAni @0x2861350 的 `aniID<=9` 分支读**固定常量**
+             *      0x4f4f000#0xee0（= CHAR_HIT_NAME，即 "Hit"）：1/2/3 三个值都落这一支，
+             *      所以"有动作的那些触摸，动作永远是同一个"——用户说的"只有一个动作"。
+             *   ③ aniID>9 → `Act_{0:D2}`（141 行 / 16 个角色），只存在于**特定换装骨架**
+             *      （逐 cb 扫 skel 证实：cb10198 的 Act_11 三个变体都有，但 HitC/HitD/
+             *      IdleE/IdleH 各变体不同；cb10213 只有 Act_121I 且没有基础 Idle）。
+             * 落地 = 完全照抄：ani==4 不动骨架；ani∈1..3 播 "Hit"（骨架无则跳过）；
+             * ani>9 且该骨有 Act_NN 才播。idle 侧同理：≤9 恒 "AVG_Idle"、>9 才 Act_NN。 */
+            var skel = actors.SkelForActor(10, actorNpc);
+            bool aniIsAvgIdle = line.ani == 4;                 // EAvgAniKind.AVG_Idle → 跳过
+            string actName = aniIsAvgIdle ? null : AniNameOf(line.ani, skel);
+            if (actName != null && skel?.state != null)
             {
-                // PlayAni 真值：aniID>9 → Act_NN；≤9 → 基础受击（AVG_Hit）。idleID → AVG_Idle。
-                string aniName = AniNameOf(line.ani, false);
-                string idleName = AniNameOf(line.idle, true);
-                if (aniName != null)
+                var e = skel.state.SetAnimation(0, actName, false);
+                if (e != null) e.TimeScale = 1f;
+                lastReactAnimation = actName;
+                lastAnimMix = e != null ? e.MixDuration : -1f;
+                /* 单次动作播完必须回待机（真值 PlayAni 之后紧跟 PlayIdle(idle, add:true)）。 */
+                string idleName = IdleNameOf(line.idle, skel);
+                if (idleName != null)
                 {
-                    var e = actor.SAnim.state.SetAnimation(0, aniName, false);
-                    if (e != null) e.TimeScale = 1f;
-                    lastReactAnimation = aniName;
-                    lastAnimMix = e != null ? e.MixDuration : -1f;
-                }
-                /* 【2026-11-30 修「触摸后强行回正、看起来卡」】
-                 * 旧实现给排队 idle 写死 MixDuration = 0 → AVG_Hit 播完的下一帧直接把骨架
-                 * 硬切到 AVG_Idle 第 0 帧（一次跳变，观感是"被强行摆正"）。真值 NextInteract
-                 * @0x244AD10 只调 PlayIdle(idleID, add:true) → PlayIdle @0x2861154 是
-                 * Spine.AnimationState.AddAnimation(0, name, loop:true, delay:0)，**不写 MixDuration**
-                 * → 走 AnimationStateData.GetMix（= 骨架资产 defaultMix，实测 0.2s 的交叉淡入）。
-                 * 所以这里同样不碰 MixDuration，让 spine 用默认混合；另外真值的 idle 只在
-                 * aniID != "None" 的分支里跟着 PlayAni 一起排队（NextInteract 的 if 块），
-                 * ani 解析不到时**不能**单独排队 idle —— 那会变成每次点击都把待机动画重头播。 */
-                if (idleName != null && aniName != null)
-                {
-                    var ie = actor.SAnim.state.AddAnimation(0, idleName, true, 0);
+                    var ie = skel.state.AddAnimation(0, idleName, true, 0);
                     if (ie != null) lastIdleMix = ie.MixDuration;
                     lastIdleQueued = true;
                 }
                 else lastIdleQueued = false;
+            }
+            else
+            {
+                // 纯表情路（aniID==4 或该骨没有对应动画）：不动骨架、不排 idle
+                lastReactAnimation = "";
+                lastAnimMix = -1f;
+                lastIdleQueued = false;
             }
             lastReactZone = nowTouchID;
             lineWaitingVoice = false;
@@ -631,17 +742,50 @@ namespace TkfmPlayer
             else if (!lineWaitingVoice) lineTimer = 1.2f;
         }
 
-        // aniID → 动画名（真值 GSpineCharObj.PlayAni @0x2861350 / PlayIdle @0x28610A8）：
-        //   >9 → "Act_{0:D2}"（两处同）；≤9 → PlayAni 走 CHAR_HIT_NAME="AVG_Hit"、
-        //   PlayIdle 走 CHAR_IDLE_NAME="AVG_Idle"。数据里 ani 只有 3/4 与 11..20，
-        //   idle 只有 4 与 11..20 —— 3/4 都落基础受击、4 落 AVG_Idle，与真值一致。
-        string AniNameOf(int id, bool idleBranch)
+        /* aniID → 动画名（2026-12-01 重写：只有 >9 才有动作）。
+         * 真值 GSpineCharObj.PlayAni @0x2861350：aniID > 9 → String.Format("Act_{0:D2}")；
+         * ≤9 → **一个固定常量名字**（与 aniID 无关，3/4 落到同一个）→ 见 PlayNextLine 注释，
+         * 本播放器按用户实机口径把 ≤9 视为"无动作"，只走表情/语音/台词。
+         * 16 个角色有 Act_11..Act_20（141 行），且只存在于**特定换装骨架**里 —— 所以这里
+         * 还要用当前骨架的 AnimationData 当门：该变体没有这条动画就不播（= 不是所有角色/换装
+         * 都有彩蛋动作）。*/
+        /* aniID → 动画名（2026-12-01 按 NextInteract + PlayAni 逐指令定稿）：
+         *   · aniID == 4（EAvgAniKind.AVG_Idle）→ null：NextInteract 的判等分支直接跳过整块，
+         *     既不播动作也不排 idle（数据里 2956/3671 行都是 4，这是"大部分触摸只有表情"的根因）。
+         *   · aniID ∈ 1..3（Hit / Idle / AVG_Hit）→ 固定常量 "Hit"（PlayAni 的 ≤9 分支读
+         *     0x4f4f000#0xee0 = CHAR_HIT_NAME；1/2/3 全落这一支，所以"只有一个动作"）。
+         *     "Idle"（=2）理论上也该是待机，但真值这分支没有区分，照抄不改。
+         *   · aniID > 9 → `Act_{0:D2}`，只在该骨真有这条动画时才播（部分换装的彩蛋动作）。
+         * 骨架没有对应动画名 → null（SetAnimation 会静默失败，干脆不动骨架）。*/
+        string AniNameOf(int id, SkeletonAnimation skel)
+        {
+            if (id <= 0 || id == 4) return null;
+            var data = skel?.skeleton?.Data;
+            if (data == null) return null;
+            if (id > 9)
+            {
+                string act = string.Format("Act_{0:D2}", id);
+                return data.FindAnimation(act) != null ? act : null;
+            }
+            return data.FindAnimation("Hit") != null ? "Hit" : null;
+        }
+
+        /* idleID → 排队待机动画名。真值 PlayIdle @0x28610A8：>9 → Act_NN；≤9 → 基础待机
+         *（AVG_Idle）。这里 ≤9 只认 AVG_Idle（回退 Idle 会把表情附件摘掉，见 CgActors 注释）。
+         * skel 用**路由后的那副骨**：双人两条 model_ 各有自己的 SkeletonData，
+         * 彩蛋动作只存在于其中一套时不能拿主骨的动画表判断。*/
+        string IdleNameOf(int id, SkeletonAnimation skel)
         {
             if (id <= 0) return null;
-            var data = actor?.SAnim?.skeleton?.Data;
+            var data = skel?.skeleton?.Data;
             if (data == null) return null;
-            string want = id > 9 ? string.Format("Act_{0:D2}", id) : (idleBranch ? "AVG_Idle" : "AVG_Hit");
-            return data.FindAnimation(want) != null ? want : null;
+            if (id > 9)
+            {
+                string act = string.Format("Act_{0:D2}", id);
+                if (data.FindAnimation(act) != null) return act;
+            }
+            return data.FindAnimation("AVG_Idle") != null ? "AVG_Idle"
+                 : (data.FindAnimation("Idle") != null ? "Idle" : null);
         }
 
         float AudioDurationOf(string rel)
@@ -706,9 +850,17 @@ namespace TkfmPlayer
         }
 
         // 待机（UI_ChaInfo.Update / PlayDefaultInteract）：counter<0 不计，超时抽 touchID=100
+        /* 【2026-12-01 用户反馈 #3】语音页打开时**禁止待机自动播报**：
+         * 旧实现 TickIdle 只看 interactActive，语音页一开 8 秒后仍会抽 touchID=100 →
+         * 正在挑语音听的时候突然冒出角色待机台词/待机语音，把用户点的那条压掉。
+         * 口径：语音页开 = 待机计时冻结（不累加、不触发）；关页后从 0 重新计冷却。 */
         void TickIdle(float dt)
         {
-            if (!idleEnabled || !SpineLoaded || interactActive) { idleCounter = -TouchIdleCooldownSec; return; }
+            if (!idleEnabled || !SpineLoaded || interactActive || VoicePageVisible)
+            {
+                idleCounter = -TouchIdleCooldownSec;
+                return;
+            }
             idleCounter += dt;
             if (idleCounter < TouchIdleWaitSec) return;
             idleCounter = -TouchIdleCooldownSec;
@@ -736,10 +888,26 @@ namespace TkfmPlayer
         const float TalkTopY = -340f * UiSY;                   // -202.4（顶边距画布中心）
         const int TalkPadL = 34, TalkPadR = 17, TalkPadT = 24, TalkPadB = 54;  // 58/30/40/90 × 换算
         const int TalkFontSize = 21;                           // 36 × UiSY
-        const float TalkMinH = 200f * UiSY;                    // 119：素材设计高（九宫格上下饰件之和）
+        /* 【2026-12-01 气泡口径（对照用户实机截图定稿）】
+         * 用 863×1920 截图量出来：气泡宽 548/863、高 133/1920（单行）→ 换算设计稿
+         * ≈800×186，而 UIBak_048 的原始尺寸是 436×200、m_Border=(218,128,215,71)。
+         * 即游戏就是把这颗 sprite 按九宫格塞进 800×180~330 的设计框：
+         *   · 横向：L+R=433≈436 → 中段拉宽到 800-433=367；
+         *   · 纵向：T+B=199≈200 → 中段几乎为 0，所以**单行时整图近似等比缩放**
+         *     （186/200≈0.93），多行时才把中间段纵向拉开（尾巴尺寸保持不变）。
+         * 所以正确做法 = Sliced + 正确倍率（1.725）+ 高度下限 = 素材设计高 119
+         * （= 200×0.5952，恰好等于 T+B 的上屏值 41+74=115，再小就会压扁饰件）。
+         * 之前那版把倍率写成 57.97（乘除方向反了）→ 边框只剩 3.8px、九宫格失效，
+         * 整图被当白带拉伸、"两端尖"—— 这才是玩家说的"废案气泡"。 */
+        const float TalkMinH = 200f * UiSY;                    // 119：素材设计高（= 上下饰件之和上屏值）
         static readonly Color TalkTextColor = new Color(0.310f, 0.294f, 0.443f, 1f);  // 真值 #4F4B71
-        // 九宫格边距按设计稿缩到本页：sprite PPU=100、像素=画布单位，multiplier=1/0.5797 即
-        // 上屏边距 = 设计边距 × 0.5797（218→126、215→125、71→41、128→74）。
+        // 九宫格倍率（**2026-12-01 二次修正，实测口径**）：
+        //   Unity 实际上屏边框 = sprite.border ÷ pixelsPerUnitMultiplier（sprite PPU=100、
+        //   canvas referencePixelsPerUnit=100；CgHomeUi.PillMultiplier 的
+        //   `border_UIpx = 136 × showH/108 ⇔ mult = 108/showH` 同一条公式）。
+        //   本页设计稿 1242 宽 → 720 画布（k=0.5797），要让边框落到 218×0.5797=126px，
+        //   必须 mult = 1/k = 1242/720 = 1.725（不是 100k，那是把乘除方向搞反，边框只剩 3.8px
+        //   ≈ 直角）。旧值 1.725 本来就是对的，被误改过一次已回滚。
         const float UiSliceMul = 1242f / 720f;                 // 1.725
 
         void EnsureTouchBubble()
@@ -758,6 +926,8 @@ namespace TkfmPlayer
             if (sp != null)
             {
                 img.sprite = sp;
+                /* 九宫格（倍率见 UiSliceMul）：单行时高度=119≈T+B，视觉等同等比缩放；
+                 * 多行往下加高时只拉伸中段，尾巴与八边轮廓尺寸不变（与游戏同一套行为）。 */
                 img.type = Image.Type.Sliced;
                 img.pixelsPerUnitMultiplier = UiSliceMul;
             }
@@ -778,18 +948,57 @@ namespace TkfmPlayer
             touchBubbleGroup = touchBubble.GetComponent<CanvasGroup>();
             touchBubbleGroup.blocksRaycasts = false;
             touchBubble.SetActive(false);
+
+            /* 【2026-12-01 双人模式】真值 UI_SpineChar.PlayInteractText @0x244A6CC：
+             * 双人（mMultiTalkGrp 分支）会把 GData.GetCharName(talkerID) 写进 mMultiTalkName，
+             * 即气泡上多一行**说话者名字**；单人分支没有这行。这里在气泡内侧左上角补一行
+             * （18 号，紫灰偏亮），有名字时正文整体下移，高度一起算进去。 */
+            bubbleSpeaker = NewText("Speaker", touchBubble.transform, LoadHeavyFont(), 18,
+                                    TalkSpeakerColor, TextAnchor.MiddleLeft);
+            var srt = (RectTransform)bubbleSpeaker.transform;
+            srt.anchorMin = new Vector2(0f, 1f); srt.anchorMax = new Vector2(1f, 1f);
+            srt.pivot = new Vector2(0.5f, 1f);
+            srt.offsetMin = new Vector2(TalkPadL, 0f);
+            srt.offsetMax = new Vector2(-TalkPadR, -TalkPadT + 2f);
+            srt.sizeDelta = new Vector2(srt.sizeDelta.x, TalkSpeakerH);
+            bubbleSpeaker.gameObject.SetActive(false);
         }
 
-        void ShowTouchBubble(string text)
+        // 双人气泡的说话者行高（设计 30 × 0.595 ≈ 18）
+        const float TalkSpeakerH = 18f;
+        static readonly Color TalkSpeakerColor = new Color(0.478f, 0.412f, 0.757f, 1f);  // #7A69C1
+        Text bubbleSpeaker;
+
+        // 成员显示名（双人成员 id 在 chars[] 里时用它，否则退回网格条目的全名）
+        string SpeakerNameOf(int npcID)
+        {
+            int i = chars.FindIndex(c => c.id == npcID);
+            if (i >= 0) return chars[i].name;
+            string n = grid != null ? grid.NameOfSpine(npcID) : null;
+            if (!string.IsNullOrEmpty(n)) return n;
+            return npcID.ToString();
+        }
+
+        void ShowTouchBubble(string text, int talker = 0)
         {
             EnsureTouchBubble();
             if (touchBubble == null) return;
             if (!talkVisible) return;          // BtnTalk 关掉气泡 → 只播动作/语音
             touchBubbleText.text = text;
+            bool withName = IsTwinsMode && talker > 0;
+            if (bubbleSpeaker != null)
+            {
+                bubbleSpeaker.gameObject.SetActive(withName);
+                if (withName) bubbleSpeaker.text = SpeakerNameOf(talker);
+            }
+            // 有说话者行 → 正文下移一行（名字行 + 间距）
+            var trt = (RectTransform)touchBubbleText.transform;
+            trt.offsetMax = new Vector2(-TalkPadR, -(TalkPadT + (withName ? TalkSpeakerH + 2f : 0f)));
             var rt = (RectTransform)touchBubble.transform;
             // 高度 = 文本首选高 + 内外边距，下限取素材设计高（200×0.595=119，保证九宫格
             // 上下饰件不被压扁；游戏里单行气泡的实拍高度就是 199 设计px）
-            float h = Mathf.Max(TalkMinH, touchBubbleText.preferredHeight + TalkPadT + TalkPadB);
+            float h = Mathf.Max(TalkMinH, touchBubbleText.preferredHeight + TalkPadT + TalkPadB
+                                               + (withName ? TalkSpeakerH + 2f : 0f));
             rt.sizeDelta = new Vector2(TalkWidth, h);
             touchBubble.SetActive(true);
             touchBubbleGroup.alpha = 1f;
@@ -800,6 +1009,10 @@ namespace TkfmPlayer
         {
             if (touchBubble != null) touchBubble.SetActive(false);
         }
+
+        /// <summary>台词气泡当前显示（可见）的说话者名；单人/未显示 = ""。</summary>
+        public string TouchBubbleSpeaker
+            => bubbleSpeaker != null && bubbleSpeaker.gameObject.activeSelf ? bubbleSpeaker.text : "";
 
         // BtnTalk 等价（UI_ChaInfo.ClickedTalk @0x21E91E4 → UpdateTalkIcon @0x21E3A6C）：
         // 翻转「台词显示」开关 → Talk 图标换 UIicon_120/121 + 气泡父节点 SetActive。
@@ -856,6 +1069,15 @@ namespace TkfmPlayer
             if (IsHeadless || !SpineLoaded) return;
             var tc = TouchCharOf(SelectedId);
             if (tc == null || tc.voicePage.Count == 0) { Debug.Log($"[TKFM] [voice] {SelectedId} 无语音页数据"); return; }
+            /* 【2026-12-01 用户反馈 #3】进语音页先把「正在播的触摸语音」掐掉，并让触摸段结束：
+             * 否则待机台词/上一句触摸的 se<id> 会跟玩家点的那条语音叠在一起播（AudioSys 的
+             * 人声是双单槽，触摸语音与语音页共用，不 Stop 就会两条同时在响）。 */
+            interactActive = false;
+            nowLines = null;
+            lineTimer = -1f;
+            lineWaitingVoice = false;
+            idleCounter = -TouchIdleCooldownSec;
+            if (boot?.Audio != null) boot.Audio.StopVoiceBox();
             EnsureVoicePanel();
             if (voicePanel == null) return;
             voicePanel.SetActive(true);
@@ -866,7 +1088,9 @@ namespace TkfmPlayer
         {
             if (voicePanel != null) voicePanel.SetActive(false);
             voicePlayingIdx = -1;
+            voicePlayLeft = 0f;
             if (boot?.Audio != null) boot.Audio.StopVoiceBox();
+            idleCounter = -TouchIdleCooldownSec;      // 关页后待机重新从冷却开始计
         }
 
         /* 语音页版式（UI_ChaInfo/Voice 序列化真值；设计稿 1242×2688 → 本页 720×1600）：
@@ -985,7 +1209,7 @@ namespace TkfmPlayer
             ort.anchoredPosition = new Vector2(0f, 82f);
             var oimg = ok.GetComponent<Image>();
             oimg.sprite = LoadedSprite("dlg_btn_ok");
-            if (oimg.sprite != null) oimg.type = Image.Type.Sliced;
+            if (oimg.sprite != null) { oimg.type = Image.Type.Sliced; oimg.pixelsPerUnitMultiplier = UiSliceMul; }
             var obtn = ok.GetComponent<Button>();
             obtn.targetGraphic = oimg;
             obtn.onClick.AddListener(CloseVoicePage);
@@ -1014,7 +1238,15 @@ namespace TkfmPlayer
                 DestroyNow(old);
             }
             voiceSlotButtons.Clear(); voiceSlotTexts.Clear();
+            voiceSlotBgs.Clear(); voiceSlotIcons.Clear(); voiceSlotAccents.Clear(); voiceSlotHasAudio.Clear();
             voicePlayingIdx = -1;
+            voicePlayLeft = 0f;
+            if (voiceRowSpriteNormal == null)
+                voiceRowSpriteNormal = GradientSprite("dlg_soft", VoiceRowGradLeft, VoiceRowGradRight,
+                                                      new Vector4(23, 23, 23, 23));
+            if (voiceRowSpriteActive == null)
+                voiceRowSpriteActive = GradientSprite("dlg_soft", VoiceRowGradLeftOn, VoiceRowGradRightOn,
+                                                      new Vector4(23, 23, 23, 23));
             if (voiceDiffBtn != null) voiceDiffBtn.gameObject.SetActive(SelectedId == 10176);
             voiceDiffMode = voiceDiffMode && SelectedId == 10176;
 
@@ -1039,9 +1271,12 @@ namespace TkfmPlayer
                 rowGo.transform.SetParent(voiceListRoot, false);
                 ((RectTransform)rowGo.transform).sizeDelta = new Vector2(0f, VoiceRowH);
                 var rowImg = rowGo.GetComponent<Image>();
-                var rowSp = GradientSprite("dlg_soft", VoiceRowGradLeft, VoiceRowGradRight,
-                                           new Vector4(23, 23, 23, 23));
-                if (rowSp != null) { rowImg.sprite = rowSp; rowImg.type = Image.Type.Sliced; rowImg.pixelsPerUnitMultiplier = UiSliceMul; }
+                if (voiceRowSpriteNormal != null)
+                {
+                    rowImg.sprite = voiceRowSpriteNormal;
+                    rowImg.type = Image.Type.Sliced;
+                    rowImg.pixelsPerUnitMultiplier = UiSliceMul;
+                }
                 rowImg.color = Color.white;                     // 无锁：不再有 0.392 未解锁态
                 var rowBtn = rowGo.GetComponent<Button>();
                 rowBtn.targetGraphic = rowImg;
@@ -1049,10 +1284,24 @@ namespace TkfmPlayer
                 rowBtn.interactable = true;                     // 全部可点（缺音频 = 点了静默）
                 rowBtn.onClick.AddListener(() => PlayVoiceSlot(idx));
 
+                // 左侧强调条（选中态才显示；真值没有这个元素 —— 纯播放器侧的"当前在播"提示，
+                // 因为游戏的 VoiceObj 只有按下态，没有常亮态，实机听感上分不清在播哪条）
+                var accent = new GameObject("Accent", typeof(RectTransform), typeof(Image));
+                accent.transform.SetParent(rowGo.transform, false);
+                var art = (RectTransform)accent.transform;
+                art.anchorMin = new Vector2(0f, 0f); art.anchorMax = new Vector2(0f, 1f);
+                art.pivot = new Vector2(0f, 0.5f);
+                art.sizeDelta = new Vector2(5f, -8f);
+                art.anchoredPosition = new Vector2(3f, 0f);
+                var aimg = accent.GetComponent<Image>();
+                aimg.color = VoiceRowAccent;
+                aimg.raycastTarget = false;
+                accent.SetActive(false);
+
                 var pi = UiIcon("Icon", rowGo.transform, "gallery/ui/voice_play.png", new Vector2(40f, 40f));
                 Anchor((RectTransform)pi.transform,
                        new Vector2(0f, 0.5f), new Vector2(0f, 0.5f), new Vector2(0f, 0.5f),
-                       new Vector2(40f, 40f), new Vector2(16f, 0f));
+                       new Vector2(40f, 40f), new Vector2(22f, 0f));
                 pi.preserveAspect = true;
                 // 缺音频的槽：播放图标压暗（只作提示，不影响点击）
                 if (!hasAudio) pi.color = new Color(1f, 1f, 1f, 0.45f);
@@ -1061,12 +1310,17 @@ namespace TkfmPlayer
                 label.text = voiceLabels.TryGetValue(10601 + i, out var lb) ? lb : ("语音 " + n);
                 Anchor((RectTransform)label.transform,
                        new Vector2(0f, 0.5f), new Vector2(1f, 0.5f), new Vector2(0f, 0.5f),
-                       new Vector2(-96f, 48f), new Vector2(66f, 0f));
+                       new Vector2(-96f, 48f), new Vector2(72f, 0f));
                 label.alignment = TextAnchor.MiddleLeft;
 
                 voiceSlotButtons.Add(rowBtn);
                 voiceSlotTexts.Add(label);
+                voiceSlotBgs.Add(rowImg);
+                voiceSlotIcons.Add(pi);
+                voiceSlotAccents.Add(accent);
+                voiceSlotHasAudio.Add(hasAudio);
             }
+            ApplyVoiceSlotHighlight();
             VoiceUnlockedCount = unlocked;
         }
 
@@ -1096,18 +1350,56 @@ namespace TkfmPlayer
             string name = "se" + vid;
             string rel = data.ResolveVoice(name);
             voicePlayingIdx = idx;          // 先记播放槽（edit-mode 无 Audio 也保留观测值）
+            voicePlayLeft = 0f;
             lastVoiceRel = rel ?? "";
-            if (rel == null || sys == null) { Debug.Log($"[TKFM] [voice] {name} 无音频"); return; }
+            if (rel == null || sys == null)
+            {
+                ApplyVoiceSlotHighlight();  // 仍高亮（让玩家看到"点到了哪一条"）
+                Debug.Log($"[TKFM] [voice] {name} 无音频");
+                return;
+            }
             sys.StopVoiceBox();
             sys.PlayVoice(name);
+            // 高亮时长 = 该条语音时长（缺时长按 3 s）→ TickVoicePlayback 到点清掉
+            float d = data.DurationOf(rel);
+            voicePlayLeft = d > 0.05f ? d : 3f;
+            ApplyVoiceSlotHighlight();
         }
 
-        // 语音播放态刷新（只做 UI 高亮；真实播放由 AudioSys 异步装载）
+        /* 选中态视觉（用户反馈 #3）：底图换亮一档的渐变 + 左侧白强调条 + 播放图标满白放大，
+         * 其余槽回到常态（缺音频的图标仍压暗）。整表重刷，22 条成本可忽略。 */
+        void ApplyVoiceSlotHighlight()
+        {
+            for (int i = 0; i < voiceSlotBgs.Count; i++)
+            {
+                bool on = i == voicePlayingIdx;
+                var bg = voiceSlotBgs[i];
+                if (bg != null && voiceRowSpriteActive != null && voiceRowSpriteNormal != null)
+                    bg.sprite = on ? voiceRowSpriteActive : voiceRowSpriteNormal;
+                if (i < voiceSlotAccents.Count && voiceSlotAccents[i] != null)
+                    voiceSlotAccents[i].SetActive(on);
+                if (i < voiceSlotIcons.Count && voiceSlotIcons[i] != null)
+                {
+                    var ic = voiceSlotIcons[i];
+                    bool has = i < voiceSlotHasAudio.Count && voiceSlotHasAudio[i];
+                    ic.color = on ? Color.white : new Color(1f, 1f, 1f, has ? 1f : 0.45f);
+                    ic.rectTransform.localScale = on ? new Vector3(1.18f, 1.18f, 1f) : Vector3.one;
+                }
+                if (i < voiceSlotTexts.Count && voiceSlotTexts[i] != null)
+                    voiceSlotTexts[i].color = on ? VoiceLabelOn : Color.white;
+            }
+        }
+
+        // 语音播放态刷新：到点清高亮（AudioSys 无 IsVoicePlaying 公开接口，按时长计）
         void TickVoicePlayback()
         {
-            if (!VoicePageVisible || voicePlayingIdx < 0) return;
-            // AudioSys 无 IsVoicePlaying 公开接口；以固定 0.5s 后清高亮避免残留
-            // （原作 VoiceObj 只有按下态，没有"正在播"常亮；这里保持简单）
+            if (voicePlayingIdx < 0 || voicePlayLeft <= 0f) return;
+            voicePlayLeft -= Time.unscaledDeltaTime;
+            if (voicePlayLeft > 0f) return;
+            voicePlayLeft = 0f;
+            if (!VoicePageVisible) { voicePlayingIdx = -1; return; }
+            voicePlayingIdx = -1;
+            ApplyVoiceSlotHighlight();
         }
 
         // ================================================================ 几何常量（游戏真值 × 换算）
@@ -1126,6 +1418,11 @@ namespace TkfmPlayer
         // 语音行渐变（BtnPlay 的 UIEffect.GradientColor 真值：左深紫 → 右亮紫，横向）
         static readonly Color VoiceRowGradLeft = new Color(0.173f, 0.102f, 0.263f, 1f);
         static readonly Color VoiceRowGradRight = new Color(0.376f, 0.318f, 0.678f, 1f);
+        // 选中态（播放器侧新增，无游戏真值）：同色系提亮一档 + 左侧白强调条 + 字色提亮
+        static readonly Color VoiceRowGradLeftOn = new Color(0.263f, 0.157f, 0.392f, 1f);
+        static readonly Color VoiceRowGradRightOn = new Color(0.541f, 0.463f, 0.949f, 1f);
+        static readonly Color VoiceRowAccent = new Color(1f, 0.914f, 0.659f, 1f);   // #FFE9A8
+        static readonly Color VoiceLabelOn = new Color(1f, 0.949f, 0.816f, 1f);     // #FFF2D0
 
         /// <summary>同一张已导出 PNG 按指定九宫格边距再切一个 Sprite（游戏真值边距 ≠ ui.json
         /// 里给对话框调过的边距时用；按 key+边距缓存，避免重复建纹理）。</summary>
