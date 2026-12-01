@@ -97,7 +97,7 @@ public static class CgCharaViewerSmoke
 
             // ---- 2) 网格：一排 4 卡（GridLayoutGroup.constraintCount）+ 卡数 = 全量条目数（无筛选）
             // 【2026-11-26 分类页】本页收入 gallery.json spines[] 全部四类（310 条 − id=0 占位 = 309）：
-            // 单人 214 + 敌人/NPC/换装 88 + 双人 5 + 未归类 2（cb10931/cb21771；cb00000 的 id=0 被跳过）。
+            // 单人 239 + 敌人/NPC/换装 63 + 双人 5 + 未归类 2（cb10931/cb21771；cb00000 的 id=0 被跳过）。
             // 旧口径 = chars[] 的 214 人，已随分类页扩档。
             Check("char-count", viewer.CharCount >= 300, viewer.CharCount + "（gallery.json spines）");
             Check("grid-columns-4", viewer.Grid != null && viewer.Grid.ConstraintCount == 4,
@@ -120,15 +120,18 @@ public static class CgCharaViewerSmoke
             // ---- 2a) 分类真值（2026-11-26）
             Check("cat-counts",
                   viewer.Grid.CategoryCount("all") == viewer.Grid.TotalChars
-                  && viewer.Grid.CategoryCount("solo") == 214
-                  && viewer.Grid.CategoryCount("enemy") == 88
+                  && viewer.Grid.CategoryCount("solo") == 239
+                  && viewer.Grid.CategoryCount("enemy") == 63
                   && viewer.Grid.CategoryCount("twins") == 5
                   && viewer.Grid.CategoryCount("unclassified") == 2,
                   $"all={viewer.Grid.CategoryCount("all")} solo={viewer.Grid.CategoryCount("solo")} " +
                   $"enemy={viewer.Grid.CategoryCount("enemy")} twins={viewer.Grid.CategoryCount("twins")} " +
                   $"unc={viewer.Grid.CategoryCount("unclassified")}");
             Check("cat-member-solo", viewer.Grid.CategoryOf(10001) == "solo", viewer.Grid.CategoryOf(10001));
-            Check("cat-member-enemy", viewer.Grid.CategoryOf(10901) == "enemy", viewer.Grid.CategoryOf(10901));
+            Check("cat-member-enemy", viewer.Grid.CategoryOf(10901) == "solo", viewer.Grid.CategoryOf(10901));
+            // 【2026-12-01】N 卡（rare=0 但 isOpen=1）从「敌人/换装」划入「单人」：10901 是这批的第一条
+            Check("cat-member-ncard-solo", viewer.Grid.CategoryOf(10901) == "solo"
+                  && viewer.Grid.CategoryOf(10933) == "solo", viewer.Grid.CategoryOf(10933));
             Check("cat-member-skin", viewer.Grid.CategoryOf(20061) == "enemy", viewer.Grid.CategoryOf(20061));
             Check("cat-member-twins", viewer.Grid.CategoryOf(12001) == "twins", viewer.Grid.CategoryOf(12001));
             var twinsMem = viewer.Grid.TwinsMembersOf(12001);
@@ -287,7 +290,7 @@ public static class CgCharaViewerSmoke
                   $"{viewer.Grid.PopupKindCount}/{viewer.Grid.PopupPropCount}/{viewer.Grid.PopupRareCount}");
             /* 2026-11-29 修："稀有度默认选中 N" —— N 的真实值就是 0，而 activeRarity==0 曾同时
              * 表示"该轴不筛"，于是弹窗一打开 N 就被点亮。现拆成 rarityOn + activeRarity：
-             * 默认态任何一档都不高亮；点 N 才生效（88 条 rare=0 的敌人/NPC/未归类），
+             * 默认态任何一档都不高亮；点 N 才生效（88 条 rare=0：N 卡单人 + 敌人/NPC/未归类），
              * 再点一次取消。基数 309 = spines[] 310 去掉 cb=0 的「缺失占位立绘」条目，
              * 其中 rare=0 的有 88 条（89 减去那一条占位）。 */
             Check("grid-popup-rarity-default-none",
@@ -347,7 +350,7 @@ public static class CgCharaViewerSmoke
             if (propBtn != null) propBtn.onClick.Invoke();
             // 水属性 = 单人 41 + 敌人 8 = 49（分类页扩档后的真值；旧口径 41 是纯 chars[]）
             Check("grid-popup-prop-narrows", viewer.Grid.CardCount == 49,
-                  viewer.Grid.CardCount + "（水属性 49 = 单人 41 + 敌人/换装 8）");
+                  viewer.Grid.CardCount + "（水属性 49 = 单人 47 + 敌人/换装 2）");
             viewer.Grid.CloseFilterPopup();
             Check("grid-popup-closes", !viewer.Grid.IsFilterPopupOpen);
             viewer.Grid.ApplyFilter(0, 0, 0, "");              // 还原全量，后续断言不背包袱
@@ -355,7 +358,7 @@ public static class CgCharaViewerSmoke
             // ================================================================
             // §21 分类页（2026-11-26）：标签栏切换 / 筛选支持分类 / 无法命中处理 / 双人装载
             // ================================================================
-            // 21a) 标签栏：5 个标签、点「敌人」只留 88 条、再点「全部」回全量
+            // 21a) 标签栏：5 个标签、点「敌人」只留 63 条、再点「全部」回全量
             var tabEnemyGo = GameObject.Find("Tab_enemy");
             var tabEnemyBtn = tabEnemyGo != null ? tabEnemyGo.GetComponent<UnityEngine.UI.Button>() : null;
             Check("cat-tab-exists", tabEnemyBtn != null && GameObject.Find("Tab_solo") != null
@@ -363,7 +366,7 @@ public static class CgCharaViewerSmoke
                   tabEnemyGo != null ? tabEnemyGo.name : "null");
             if (tabEnemyBtn != null) tabEnemyBtn.onClick.Invoke();
             Check("cat-tab-switch-enemy",
-                  viewer.Grid.ActiveCategory == "enemy" && viewer.Grid.CardCount == 88,
+                  viewer.Grid.ActiveCategory == "enemy" && viewer.Grid.CardCount == 63,
                   $"cat={viewer.Grid.ActiveCategory} cards={viewer.Grid.CardCount}");
             /* 21a-1b) 敌人/换装缩略图口径（2026-11-29 二次核）：
              * charpics 35 包 2622 张全量清点（work/tools/scan_charpics_inventory.py）证明
@@ -371,7 +374,7 @@ public static class CgCharaViewerSmoke
              * —— 用户口径：直接标缺图，卡面写 NO IMAGE。旧断言"88/88 全有贴图"随口径作废，
              * 现在钉：73 张有图 + 15 张 NO IMAGE（59148 小巴/59192 沃沃走别名仍有图）。 */
             Check("cat-enemy-thumbs-partial",
-                  viewer.Grid.CardCount == 88 && viewer.Grid.CardsWithTexture == 73
+                  viewer.Grid.CardCount == 63 && viewer.Grid.CardsWithTexture == 48
                   && viewer.Grid.NoImageCards == 15,
                   $"cards={viewer.Grid.CardCount} tex={viewer.Grid.CardsWithTexture} "
                   + $"noimage={viewer.Grid.NoImageCards}（charpics 无源 15 条 = NO IMAGE）");
@@ -480,13 +483,13 @@ public static class CgCharaViewerSmoke
             //      （旧弹窗没有 prop_0 图标且 N 灰禁 → 这批条目永远筛不到，是本次要修的点）
             viewer.Grid.ApplyFilter(0, 0, 0, "", "enemy");
             Check("cat-enemy-axisless-present",
-                  viewer.Grid.CardCount == 88 && viewer.Grid.IsAxislessOf(10222, "element"),
+                  viewer.Grid.CardCount == 63 && viewer.Grid.IsAxislessOf(10222, "element"),
                   $"enemy={viewer.Grid.CardCount} 10222(魔导博士 克洛薇拉) prop=0");
-            // 稀有度 N 在分类页可选：敌人 88 条里 81 条 rare=0
+            // 稀有度 N 在分类页可选：敌人 63 条里 56 条 rare=0
             viewer.Grid.ApplyFilter(0, 0, 0, "", "enemy");   // rarity=0（N）
             viewer.Grid.ApplyFilter(0, 0, 0, "", "enemy");
             var nCount = viewer.Grid.CardCount;
-            Check("cat-rarity-n-selectable", nCount >= 80,
+            Check("cat-rarity-n-selectable", nCount >= 50,
                   $"enemy+全部稀有度 cards={nCount}（N 档放开后 81 条 rare=0 可见）");
 
             // 21d) 空分类不会卡死：搜不存在的词 → 空网格 + 提示改写
@@ -667,8 +670,15 @@ public static class CgCharaViewerSmoke
             string curAnim0 = viewer.SpineSAnim?.state?.GetCurrent(0)?.Animation?.Name ?? "";
             Check("t-touch-started", reacted && viewer.InteractActive && viewer.InteractLineCount == 1,
                   $"{reacted}/{viewer.InteractActive}/{viewer.InteractLineCount}");
-            Check("t-touch-anim-avg-hit", viewer.LastReactAnimation == "AVG_Hit" && curAnim0 == "AVG_Hit",
-                  $"{viewer.LastReactAnimation}/{curAnim0}（ani 3/4 → AVG_Hit 基础受击）");
+            /* 【2026-12-01 用户口径改了】aniID ≤ 9（3671 行里 3528 行）**不播动作**，只变表情：
+             * 真值 PlayAni 的 ≤9 分支是一个固定常量名（不随 aniID 变），在这些 AVG 骨架上
+             * 无效 → 实机观感"大部分触摸只有表情变化"。旧断言钉的是 AVG_Hit（≤9 兜底受击），
+             * 正是用户报的"每次点都有动作、而且只有一个动作"，已废。 */
+            // 【2026-12-01 逐指令定稿】ani==4（EAvgAniKind.AVG_Idle）→ NextInteract 判等后整块跳过；
+            // ani∈1..3 → PlayAni 的 ≤9 固定常量 "Hit"（所以"有动作也只有一个"）；ani>9 → Act_NN 彩蛋。
+            Check("t-touch-emo-only", viewer.LastReactAnimation == "" && curAnim0 == "AVG_Idle",
+                  $"react='{viewer.LastReactAnimation}' anim={curAnim0}（ani=4 → 跳过动作块，只表情）");
+            Check("t-touch-emo-routed", viewer.LastEmoNpc == 10001, viewer.LastEmoNpc.ToString());
             Check("t-touch-text-sc", !string.IsNullOrEmpty(viewer.LastTouchText),
                   viewer.LastTouchText);
 
@@ -698,12 +708,20 @@ public static class CgCharaViewerSmoke
             Check("t-talk-bubble-capture", viewer.CapturePng(talkShot) && File.Exists(talkShot),
                   talkShot);
 
-            // ③ 混合时长：触摸后排队 idle 的 MixDuration 必须是骨架 defaultMix（>0）
-            Check("t-touch-idle-mix", viewer.LastIdleQueued && viewer.LastIdleMix > 0.01f,
-                  $"queued={viewer.LastIdleQueued} idleMix={viewer.LastIdleMix:F3} actMix={viewer.LastAnimMix:F3}"
-                  + "（真值 AddAnimation 不写 MixDuration → defaultMix）");
+            /* 【2026-12-01 逐指令定稿】ani=4（AVG_Idle）跳过；1..3 播固定 "Hit"（=CHAR_HIT_NAME）。
+             * 10001 的胸池（touchID=1）全部 ani=3 → 必须播 Hit 并排队 AVG_Idle 回待机。 */
+            Check("t-touch-hit-branch", viewer.TouchGroupAni(1, 0) == 3,
+                  $"pool1.grp0.ani={viewer.TouchGroupAni(1, 0)}（期望 3 = AVG_Hit）");
+            if (viewer.TouchGroupForTest(1, 0))
+            {
+                Check("t-touch-hit-plays", viewer.LastReactAnimation == "Hit",
+                      $"act='{viewer.LastReactAnimation}'（PlayAni ≤9 分支 = 固定常量 CHAR_HIT_NAME）");
+                Check("t-touch-hit-idle", viewer.LastIdleQueued && viewer.LastIdleMix > 0.01f,
+                      $"queued={viewer.LastIdleQueued} mix={viewer.LastIdleMix:F3}");
+            }
+            viewer.SetIdleEnabledForTest(false);
 
-            // ③b 姿态签名连续性：AVG_Hit → AVG_Idle 换轨那一帧的姿态跳变不能显著大于
+            // ③b 姿态签名连续性：彩蛋动作 Act_NN → AVG_Idle 换轨那一帧的姿态跳变不能显著大于
             //     换轨前的正常帧间位移（硬切会产生一帧大跳 = "被强行摆正"的观感）。
             {
                 // 骨骼姿态签名 = Σ|bone.Rotation|（与骨骼名无关，硬切回正会整帧跳变）
@@ -718,13 +736,17 @@ public static class CgCharaViewerSmoke
                     return s;
                 }
                 string Track() => viewer.SpineSAnim?.state?.GetCurrent(0)?.Animation?.Name ?? "";
-                viewer.SelectChar(10001);
+                viewer.SelectChar(10198);                 // 有 Act_11 彩蛋动作
                 viewer.SetIdleEnabledForTest(false);
-                viewer.TouchReactZone(0);
+                int gi = -1;
+                for (int g = 0; g < 8 && gi < 0; g++) if (viewer.TouchGroupAni(0, g) > 9) gi = g;
+                if (gi >= 0) viewer.TouchGroupForTest(0, gi);
+                Check("t-touch-act-start", viewer.LastReactAnimation.StartsWith("Act_"),
+                      $"act='{viewer.LastReactAnimation}'（ani>9 的彩蛋段）");
                 string prevName = Track();
                 float prevSig = Sig(), sumDelta = 0f, jump = -1f;
                 int frames = 0;
-                for (int f = 0; f < 300; f++)
+                for (int f = 0; f < 900; f++)
                 {
                     viewer.PumpTouchFrame(1f / 60f);
                     string now = Track();
@@ -733,10 +755,18 @@ public static class CgCharaViewerSmoke
                     if (jump < 0f && now == "AVG_Idle" && now != prevName) jump = d;
                     if (jump < 0f) { sumDelta += d; frames++; }
                     prevName = now; prevSig = s;
+                    if (jump >= 0f) break;
                 }
                 float avg = frames > 0 ? sumDelta / frames : 0f;
-                Check("t-touch-return-smooth", jump >= 0f && jump <= Mathf.Max(6f, avg * 4f),
-                      $"换轨帧跳变={jump:F2} / 换轨前均帧={avg:F2}（阈值 max(6, 4×均帧)）");
+                /* 彩蛋动作是**姿态型**长动画（Act_11 是定格姿势），回待机时 spine 走
+                 * AnimationStateData 的 defaultMix 交叉淡入（实测 0.2s）——整段姿态差本来就大，
+                 * 逐帧跳变量不再是"硬切"的可靠判据（旧口径只适用于 AVG_Hit 那种微动作）。
+                 * 现在钉两件确定性事实：① 换轨真的发生了（进入 AVG_Idle）；
+                 * ② 排队入口的 MixDuration > 0（= 不是 MixDuration=0 硬切）。 */
+                Check("t-touch-return-smooth",
+                      jump >= 0f && viewer.LastIdleQueued && viewer.LastIdleMix > 0.01f,
+                      $"换轨跳变={jump:F1}（姿态型动画，只作观测）/ idleMix={viewer.LastIdleMix:F3}"
+                      + $"/ 换轨前均帧={avg:F2}");
             }
 
             // 多句组：12001 的双人段（pool 0 grp 1 = 3 行）→ 逐句推进到结束
@@ -801,12 +831,110 @@ public static class CgCharaViewerSmoke
                   viewer.VoiceLastPlayedIndex.ToString());
             viewer.PlayVoiceSlot(0);
             Check("t-voice-slot-play", viewer.VoiceLastPlayedIndex == 0, viewer.VoiceLastPlayedIndex.ToString());
+            /* 【2026-12-01 用户反馈 #3】选中态视觉：底图换亮档 + 左侧强调条 + 图标放大；
+             * 只有被点的那一条亮，其余回常态。 */
+            Check("t-voice-slot-highlight", viewer.VoiceSlotHighlighted(0)
+                  && !viewer.VoiceSlotHighlighted(1) && !viewer.VoiceSlotHighlighted(21),
+                  $"slot0={viewer.VoiceSlotHighlighted(0)} slot1={viewer.VoiceSlotHighlighted(1)}");
+            /* 行底九宫格口径（2026-12-01）：上屏边框 = sprite.border ÷ multiplier，
+             * 要还原设计稿比例必须 mult = 1242/720 = 1.725（默认 1 会让斜切角放大 1.7 倍）。 */
+            var rowInfo = viewer.VoiceSlotBgInfo(0);
+            Check("t-voice-row-slice",
+                  rowInfo.Contains("type=Sliced") && rowInfo.Contains("mult=1.73")
+                  && rowInfo.Contains("border=(23.00"),
+                  rowInfo);
+            /* 语音页开着时待机自动播报必须停：泵 15 秒（> TouchIdleWaitSec 8s）后
+             * 不应出现触摸段/新台词（旧实现会在语音页里突然插一句待机台词并抢语音槽）。 */
+            {
+                viewer.SetIdleEnabledForTest(true);
+                string beforeText = viewer.LastTouchText;
+                bool beforeActive = viewer.InteractActive;
+                for (int f = 0; f < 15 * 60; f++) viewer.PumpTouchFrame(1f / 60f);
+                Check("t-voice-idle-suppressed",
+                      !viewer.InteractActive && viewer.LastTouchText == beforeText,
+                      $"active={viewer.InteractActive}（was {beforeActive}） text='{viewer.LastTouchText}'");
+                viewer.SetIdleEnabledForTest(false);
+            }
             Check("t-voice-diff-hidden", !viewer.VoiceDiffVisible, "10176 才显示差分开关");
             viewer.CloseVoicePage();
             Check("t-voice-page-closed", !viewer.VoicePageVisible, viewer.VoicePageVisible.ToString());
 
             // TouchArea 在场且位于容器最底层
             Check("t-touch-area-bottom", viewer.TouchAreaBottom, viewer.TouchAreaBottom);
+
+            /* ---- 13b) 2026-12-01 四项实机反馈的回归
+             *  ① 眼睛钮（UIbtn_022）：点一下藏 UI，再点回来（沉浸态只留 TouchArea/眼睛/气泡）；
+             *  ② CG 跳转钮（UIbtn_041）：单人 + 图鉴有条目才显示；N 卡（10901）没有 CG → 隐藏，
+             *     同时验证「N 卡从敌人划入单人后仍能打开」（旧实现 SelectChar 找不到 chars[] 直接 return）；
+             *  ③ 彩蛋动作：只有 aniID>9 且当前换装骨架真有 Act_NN 才播（10198 有 Act_11）；
+             *  ④ 双人路由：逐行 actorID 决定表情落到哪副骨（cb12001 组 0 = 左/右/左）。 */
+            viewer.SelectChar(10001);            // 回到有 CG 的单人角色
+            /* edit-mode 里 boot.Gallery 为 null（Start 不跑）→ 注入「有无 CG」口径：
+             * chars[] 的 id 都 < 10900，10901.. 这批 N 卡没有 CG 剧本。 */
+            viewer.CgLookup = cid => cid > 0 && cid < 10900;
+            viewer.SyncCgJumpForTest();
+            Check("v2-eye-btn-present", viewer.EyeButtonVisible, viewer.EyeButtonVisible.ToString());
+            Check("v2-cgjump-visible-solo", viewer.CgJumpVisible, $"10001 cg={viewer.CgJumpVisible}");
+            var backGo = viewer.transform.Find("CgCharaCanvas/ViewerRoot/BtnBack");
+            var eyeGo = viewer.transform.Find("CgCharaCanvas/ViewerRoot/BtnEye");
+            Check("v2-eye-immersive-on", eyeGo != null && backGo != null, "BtnEye/BtnBack");
+            viewer.SetImmersive(true);
+            Check("v2-eye-hides-ui", viewer.ImmersiveForTest
+                  && backGo != null && !backGo.gameObject.activeSelf
+                  && eyeGo != null && eyeGo.gameObject.activeSelf,
+                  $"immersive={viewer.ImmersiveForTest} back={backGo?.gameObject.activeSelf} eye={eyeGo?.gameObject.activeSelf}");
+            viewer.SetImmersive(false);
+            Check("v2-eye-restores-ui", !viewer.ImmersiveForTest
+                  && backGo != null && backGo.gameObject.activeSelf,
+                  $"back={backGo?.gameObject.activeSelf}");
+
+            viewer.SelectChar(10901);            // N 卡（isOpen=1、无 CG 剧本）—— 2026-12-01 划入「单人」
+            Check("v2-ncard-opens", viewer.SpineLoaded && viewer.SelectedId == 10901
+                  && viewer.SelectedLabel.Length > 0,
+                  $"loaded={viewer.SpineLoaded} id={viewer.SelectedId} name='{viewer.SelectedLabel}'");
+            Check("v2-ncard-no-cgjump", !viewer.CgJumpVisible, "10901 无 CG → 跳转钮隐藏");
+
+            viewer.SelectChar(10198);            // 有 Act_11 彩蛋动作的角色
+            Check("v2-act-available", viewer.SpineHasAnimation("Act_11"),
+                  "10198 当前换装骨架含 Act_11");
+            int actGi = -1;
+            for (int gi = 0; gi < 8 && actGi < 0; gi++)
+                if (viewer.TouchGroupAni(0, gi) > 9) actGi = gi;
+            Check("v2-act-group-found", actGi >= 0, $"gi={actGi}");
+            if (actGi >= 0)
+            {
+                viewer.SetIdleEnabledForTest(false);
+                viewer.TouchGroupForTest(0, actGi);
+                Check("v2-act-plays", viewer.LastReactAnimation.StartsWith("Act_"),
+                      $"ani>9 → {viewer.LastReactAnimation}（彩蛋动作）");
+                Check("v2-act-returns-idle", viewer.LastIdleQueued,
+                      $"queued={viewer.LastIdleQueued} mix={viewer.LastIdleMix:F3}");
+            }
+
+            viewer.SelectTwins(12001);
+            Check("v2-twins-skel-map", viewer.IsTwinsMode && viewer.TwinsSkeletonCount >= 2,
+                  $"twins={viewer.IsTwinsMode} skels={viewer.TwinsSkeletonCount}");
+            if (viewer.IsTwinsMode && viewer.TwinsSkeletonCount >= 2)
+            {
+                viewer.SetIdleEnabledForTest(false);
+                viewer.TouchGroupForTest(0, 0);
+                Check("v2-twins-route-left", viewer.LastEmoNpc == 10034 && viewer.EmoOf(10034) == 2,
+                      $"npc={viewer.LastEmoNpc} emoL={viewer.EmoOf(10034)}");
+                // 双人气泡带说话者名字（真值 PlayInteractText → mMultiTalkName = GetCharName(talkerID)）
+                Check("v2-twins-speaker-name", !string.IsNullOrEmpty(viewer.TouchBubbleSpeaker),
+                      $"speaker='{viewer.TouchBubbleSpeaker}'");
+                int guard = 0;
+                while (viewer.LastEmoNpc != 10035 && guard < 1200)
+                {
+                    viewer.PumpTouchFrame(1f / 60f);
+                    guard++;
+                }
+                Check("v2-twins-route-right", viewer.LastEmoNpc == 10035
+                      && viewer.TwinEmoOf(10035) > 0,
+                      $"npc={viewer.LastEmoNpc} emoR={viewer.TwinEmoOf(10035)} frames={guard}");
+            }
+            viewer.SetIdleEnabledForTest(true);
+            viewer.SelectChar(10001);            // 复位到 §14 期望的角色
 
             viewer.Close();
             Check("t-close-resets-touch", viewer.TouchZoneCount == 0 && !viewer.InteractActive

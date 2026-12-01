@@ -292,6 +292,16 @@ public static class CgGallerySmoke
             Check("play-closes-gallery", !gallery.Visible);
             Check("play-script-id", session.Runner.scriptId == "10091", session.Runner.scriptId);
 
+            /* 【2026-12-01】角色鉴赏「跳 CG」入口：OpenAtCharacter(id) 把目标挂 pending，
+             * 由第一次 Refresh 消费（Play 模式 Open 是分帧协程，紧接的 Select 会被覆盖，
+             * 所以必须走 pending 而不是 Open()+Select）。这里顺带验证 pending 会被吃掉。 */
+            gallery.OpenAtCharacter(10001);
+            Check("open-at-character", gallery.SelectedCharacter == 10001
+                  && gallery.PendingSelectForTest == -1,
+                  $"sel={gallery.SelectedCharacter} pending={gallery.PendingSelectForTest} "
+                  + $"q='{gallery.Query}' el={gallery.ActiveElement} r={gallery.ActiveRarity} "
+                  + $"k={gallery.ActiveKind} cat={gallery.ActiveCategory}");
+
             // 新补的 19 页：10001 第 1 槽 = 10011 → cg10012 必须在 playerdata 里可播
             gallery.Open();
             gallery.ApplyFilter(0, 0, 0, "10011");
