@@ -991,6 +991,9 @@ namespace TkfmPlayer
                 if (!go.activeSelf) continue;
                 string n = go.name;
                 if (n == "TouchArea" || n == "BtnEye" || n == "Talk") continue;
+                /* BreakFlash（破衣闪屏）是演出层，不是 UI：它自己只有 0.4s 生命周期，
+                 * 进沉浸时不去动它（动它会让"隐藏 UI"后的破衣反馈消失）。 */
+                if (n == "BreakFlash") continue;
                 if (!immersiveSaved.Contains(go)) immersiveSaved.Add(go);
                 go.SetActive(false);
             }

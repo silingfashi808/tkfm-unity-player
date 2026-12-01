@@ -793,10 +793,24 @@ public static class CgCharaViewerSmoke
             int hitZone1 = breastPt.HasValue ? viewer.TouchZoneAt(breastPt.Value.x, breastPt.Value.y) : -1;
             Check("t-break-zone1-hit", hitZone1 == 1, $"zone={hitZone1}（Touch_01 胸区）");
             int diffBefore = viewer.CurrentDiff;
+            Check("t-break-flash-idle", !viewer.BreakFlashPlaying, "点之前不在播");
             for (int i = 0; i < 5; i++) viewer.TouchAt(breastPt.Value.x, breastPt.Value.y);
             Check("t-break-cloth-level-up", viewer.CurrentDiff == Mathf.Min(3, diffBefore + 1)
                   && viewer.BreakClickCount == 0,
                   $"diff {diffBefore}->{viewer.CurrentDiff} count={viewer.BreakClickCount}");
+            /* 【2026-12-01 实机反馈 #1】破衣升档必须播「屏幕变白模拟射精」素材：
+             * screen_cum.png = EF_ScreenCum_001（解包全屏白浊贴图）必须装载成功，
+             * 且升档瞬间 White/Cum 两层都起播、alpha 从 0 开始往上走。*/
+            Check("t-break-flash-starts", viewer.BreakFlashPlaying && viewer.BreakFlashHasSprite,
+                  $"playing={viewer.BreakFlashPlaying} sprite={viewer.BreakFlashHasSprite}");
+            viewer.PumpTouchFrame(0.1f);
+            Check("t-break-flash-peak", viewer.BreakFlashWhiteAlpha > 0.2f
+                  && viewer.BreakFlashCumAlpha > 0.05f,
+                  $"白={viewer.BreakFlashWhiteAlpha:F2} 白浊={viewer.BreakFlashCumAlpha:F2}");
+            for (int i = 0; i < 60; i++) viewer.PumpTouchFrame(1f / 60f);
+            Check("t-break-flash-ends", !viewer.BreakFlashPlaying
+                  && viewer.BreakFlashWhiteAlpha <= 0.001f && viewer.BreakFlashCumAlpha <= 0.001f,
+                  $"playing={viewer.BreakFlashPlaying} 白={viewer.BreakFlashWhiteAlpha:F3} 白浊={viewer.BreakFlashCumAlpha:F3}");
             for (int i = 0; i < 5; i++) viewer.TouchAt(breastPt.Value.x, breastPt.Value.y);
             Check("t-break-cloth-clamp3", viewer.CurrentDiff == 3 && viewer.BreakClickCount == 0,
                   $"diff={viewer.CurrentDiff} count={viewer.BreakClickCount}（clamp 3）");

@@ -240,6 +240,33 @@ public static class CgCharaShot
                 : "D:/Unity/exp/out/chara_smoke/chara_shot_viewer.png";
             Debug.Log($"[chara-shot] viewer -> {viewerPng}");
             WritePng(texA, viewerPng);
+            // 页 2b：破衣闪屏（2026-12-01 实机反馈 #1）—— 手动起播 break flash 到峰值帧出图，
+            // 供数值核对「全屏白 + EF_ScreenCum_001 白浊叠加」是否真的上屏。
+            string breakPng = null;
+            try
+            {
+                viewer.PlayBreakFlash(3);
+                viewer.PumpTouchFrame(0.12f);          // 峰值附近（0.36×0.5s=0.18s 前）
+                Canvas.ForceUpdateCanvases();
+                var texB2 = Capture(stage, canvas, uiCam, w, h);
+                breakPng = "D:/Unity/exp/out/chara_smoke/chara_shot_breakflash.png";
+                WritePng(texB2, breakPng);
+                // 数值：中心区平均亮度应显著高于默认（白屏），且非纯白（白浊纹理有暗部）
+                var pxB2 = texB2.GetPixels32();
+                var st2 = NonBgStats(pxB2, w, 0, 300, 720, 1300, new Color32(0x1A, 0x15, 0x21, 0xFF), 4);
+                result["breakFlash"] = new
+                {
+                    playing = viewer.BreakFlashPlaying,
+                    white = viewer.BreakFlashWhiteAlpha,
+                    cum = viewer.BreakFlashCumAlpha,
+                    hasSprite = viewer.BreakFlashHasSprite,
+                    png = breakPng,
+                };
+                Debug.Log($"[chara-shot] breakflash -> {breakPng} white={viewer.BreakFlashWhiteAlpha:F2} cum={viewer.BreakFlashCumAlpha:F2}");
+                UnityEngine.Object.DestroyImmediate(texB2);
+                for (int i = 0; i < 40; i++) viewer.PumpTouchFrame(1f / 60f);   // 收掉
+            }
+            catch (Exception e) { Debug.LogWarning("[chara-shot] breakflash 失败: " + e.Message); }
             // 页 3：语音鉴赏页（2026-11-30）—— 打开 22 槽列表并出图
             string voicePng = null;
             try

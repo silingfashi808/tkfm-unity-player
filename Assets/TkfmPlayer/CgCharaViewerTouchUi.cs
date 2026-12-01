@@ -569,6 +569,7 @@ namespace TkfmPlayer
             TickInteract(dt);
             TickIdle(dt);
             TickVoicePlayback();
+            TickBreakFlash(dt);
         }
 
         // ================================================================ 状态机
@@ -578,6 +579,7 @@ namespace TkfmPlayer
             TickInteract(dt);
             TickIdle(dt);
             TickVoicePlayback();
+            TickBreakFlash(dt);
         }
 
         /// <summary>换角色 / 关页：清触摸与语音状态。</summary>
@@ -600,6 +602,12 @@ namespace TkfmPlayer
             lastVoiceRel = "";
             lastText = "";
             touchHitCount = 0;
+            /* 破衣闪屏：换角色/关页必须立刻收掉（否则旧角色的白屏会跟着到下一页；
+             * 冒烟 PumpTouchFrame 会把 t 推进到结束，但真实运行时切页要立即清）。*/
+            breakFlashT = -1f;
+            if (breakFlashGo != null) breakFlashGo.SetActive(false);
+            if (breakFlashWhite != null) breakFlashWhite.color = new Color(1f, 1f, 1f, 0f);
+            if (breakFlashCum != null) breakFlashCum.color = new Color(1f, 1f, 1f, 0f);
             CloseVoicePage();
             HideTouchBubble();
         }
@@ -845,9 +853,137 @@ namespace TkfmPlayer
                 var sys = boot != null ? boot.Audio : null;
                 // 游戏 SE 0x85（点开衣装的音效）——本地没导出 se133 时静默（ResolveSfx 落空会刷日志）
                 if (sys != null && data.ResolveSfx("se133") != null) sys.PlaySfx("se133");
+                /* 【2026-12-01 实机反馈 #1】破衣升档要有一张「屏幕变白模拟射精」的素材。
+                 * 游戏里破衣本身只播 SE+点击特效（mSpineClickEff），没有全屏白浊；
+                 * 但解包资源里存在专用素材 EF_ScreenCum_001（1024²，ef37021/Cum 粒子用），
+                 * 本播放器按用户口径把它用作破衣升档的全屏演出：白底 0→峰值→0 的闪光
+                 * + screen_cum 贴图叠加（见 PlayBreakFlash）。只在真的升档时播（同档重复点不重播）。*/
+                PlayBreakFlash(target);
             }
             breakClickCount -= add * BreakClothPerLevel;
         }
+
+        /* ================================================================ 破衣闪屏（实机反馈 #1）
+         * 素材：gallery/ui/screen_cum.png = EF_ScreenCum_001 整张纹理（ETC1 RGB + _alpha 合成，
+         * 1024×1024；取证见 export_gallery_ui.py TEXTURE_TARGETS 注释）。
+         * 玩法口径（播放器侧新增，原作破衣只有 SE+点击粒子）：
+         *   · 白底层：全屏白 Image，alpha 0 → 0.92（Lv1/2 0.78，Lv3 最高）→ 0，总时长 0.42s；
+         *   · 白浊层：screen_cum 贴图，中心放大 + 缓慢旋转，alpha 同步淡入淡出；
+         *   · 两层都 raycastTarget=false，不挡触摸；建在 ViewerRoot 最上层（sibling 最后）。
+         * Tick 在 TickTouch 里推进，与触摸时钟同源（冒烟可用 PumpTouchFrame 泵）。
+         * 破衣闪屏只在「档位真的变化」时触发：同档继续点不会反复白屏。 */
+        GameObject breakFlashGo;
+        Image breakFlashWhite, breakFlashCum;
+        RectTransform breakFlashCumRt;
+        float breakFlashT = -1f;          // <0 = 不在播
+        float breakFlashDur = 0.42f;
+        int breakFlashLevel = 1;
+        const float BreakFlashPeakA = 0.92f;
+
+        /// <summary>破衣升档演出：level = 升到的新档（1..3），档位越高闪得越强。</summary>
+        public void PlayBreakFlash(int level = 1)
+        {
+            if (IsHeadless || viewerRootGo == null) return;
+            EnsureBreakFlash();
+            if (breakFlashGo == null) return;
+            breakFlashLevel = Mathf.Clamp(level, 1, 3);
+            breakFlashT = 0f;
+            // 档位越高：峰値更高、时长略长（Lv3 最"爽"）；Lv1 也保证看得见
+            breakFlashDur = breakFlashLevel >= 3 ? 0.5f : 0.42f;
+            breakFlashGo.SetActive(true);
+            breakFlashGo.transform.SetParent(viewerRootGo.transform, false);
+            breakFlashGo.transform.SetAsLastSibling();   // 永远压在 UI 最上层（不被后续建的节点盖住）
+            ApplyBreakFlashFrame(0f);
+        }
+
+        void EnsureBreakFlash()
+        {
+            if (breakFlashGo != null || viewerRootGo == null) return;
+            breakFlashGo = new GameObject("BreakFlash", typeof(RectTransform), typeof(CanvasGroup));
+            breakFlashGo.transform.SetParent(viewerRootGo.transform, false);
+            Stretch((RectTransform)breakFlashGo.transform);
+            var cg = breakFlashGo.GetComponent<CanvasGroup>();
+            cg.blocksRaycasts = false;
+            cg.interactable = false;
+
+            // 白底层（全屏纯白，alpha 由脚本控制）
+            var whiteGo = new GameObject("White", typeof(RectTransform), typeof(Image));
+            whiteGo.transform.SetParent(breakFlashGo.transform, false);
+            Stretch((RectTransform)whiteGo.transform);
+            breakFlashWhite = whiteGo.GetComponent<Image>();
+            breakFlashWhite.color = new Color(1f, 1f, 1f, 0f);
+            breakFlashWhite.raycastTarget = false;
+
+            // 白浊层（EF_ScreenCum_001，按覆盖全屏的比例放大并缓慢旋转）
+            var cumGo = new GameObject("Cum", typeof(RectTransform), typeof(Image));
+            cumGo.transform.SetParent(breakFlashGo.transform, false);
+            breakFlashCumRt = (RectTransform)cumGo.transform;
+            breakFlashCumRt.anchorMin = breakFlashCumRt.anchorMax = new Vector2(0.5f, 0.5f);
+            breakFlashCumRt.pivot = new Vector2(0.5f, 0.5f);
+            // 纹理 1024×1024 → 画布 720×1600：取长边比例 ~1.57 倍保证铺满（旋转后仍满）
+            breakFlashCumRt.sizeDelta = new Vector2(1850f, 1850f);
+            breakFlashCumRt.anchoredPosition = Vector2.zero;
+            breakFlashCum = cumGo.GetComponent<Image>();
+            var sp = LoadedSprite("screen_cum");
+            if (sp != null) { breakFlashCum.sprite = sp; breakFlashCum.preserveAspect = true; }
+            breakFlashCum.color = new Color(1f, 1f, 1f, 0f);
+            breakFlashCum.raycastTarget = false;
+
+            breakFlashGo.SetActive(false);
+        }
+
+        void ApplyBreakFlashFrame(float t)
+        {
+            if (breakFlashGo == null) return;
+            float u = Mathf.Clamp01(t / Mathf.Max(1e-3f, breakFlashDur));
+            /* 白底：0→0.36 快速顶到峰值，0.36→1 缓退（原作闪白是"啪"一下再消失，
+             * 两边对称会显得软）。峰值随档位：Lv1 0.72 / Lv2 0.84 / Lv3 0.92。 */
+            float peak = breakFlashLevel >= 3 ? BreakFlashPeakA
+                       : breakFlashLevel == 2 ? 0.84f : 0.72f;
+            float a;
+            if (u < 0.36f) a = peak * (u / 0.36f);
+            else a = peak * (1f - Mathf.InverseLerp(0.36f, 1f, u));
+            if (breakFlashWhite != null)
+                breakFlashWhite.color = new Color(1f, 1f, 1f, Mathf.Clamp01(a));
+            if (breakFlashCum != null)
+            {
+                /* 白浊层比白底晚一点起、全程可见时长更长：0→0.25 淡入，0.55→1 淡出；
+                 * 峰值 0.85（贴图本身是"白浊飞溅"，直接叠在白色闪上正好是"喷溅"观感）。*/
+                float cu;
+                if (u < 0.25f) cu = Mathf.InverseLerp(0f, 0.25f, u);
+                else if (u < 0.55f) cu = 1f;
+                else cu = 1f - Mathf.InverseLerp(0.55f, 1f, u);
+                breakFlashCum.color = new Color(1f, 1f, 1f, Mathf.Clamp01(cu) * 0.85f);
+                // 轻微放大（1.0→1.12）制造"涌出"感；旋转 0→18°（贴图本身无方向性）
+                float s = Mathf.Lerp(1f, 1.12f, u);
+                breakFlashCumRt.localScale = new Vector3(s, s, 1f);
+                breakFlashCumRt.localRotation = Quaternion.Euler(0f, 0f, Mathf.Lerp(0f, 18f, u));
+            }
+        }
+
+        void TickBreakFlash(float dt)
+        {
+            if (breakFlashT < 0f || breakFlashGo == null) return;
+            breakFlashT += dt;
+            if (breakFlashT >= breakFlashDur)
+            {
+                breakFlashT = -1f;
+                breakFlashGo.SetActive(false);
+                if (breakFlashWhite != null) breakFlashWhite.color = new Color(1f, 1f, 1f, 0f);
+                if (breakFlashCum != null) breakFlashCum.color = new Color(1f, 1f, 1f, 0f);
+                return;
+            }
+            ApplyBreakFlashFrame(breakFlashT);
+        }
+
+        /// <summary>破衣闪屏是否在播（冒烟断言）。</summary>
+        public bool BreakFlashPlaying => breakFlashT >= 0f && breakFlashGo != null && breakFlashGo.activeSelf;
+        /// <summary>破衣闪屏白底层当前 alpha（冒烟断言）。</summary>
+        public float BreakFlashWhiteAlpha => breakFlashWhite != null ? breakFlashWhite.color.a : 0f;
+        /// <summary>破衣闪屏白浊层当前 alpha（冒烟断言）。</summary>
+        public float BreakFlashCumAlpha => breakFlashCum != null ? breakFlashCum.color.a : 0f;
+        /// <summary>白浊层 sprite 是否装载成功（= gallery/ui/screen_cum.png 存在）。</summary>
+        public bool BreakFlashHasSprite => breakFlashCum != null && breakFlashCum.sprite != null;
 
         // 待机（UI_ChaInfo.Update / PlayDefaultInteract）：counter<0 不计，超时抽 touchID=100
         /* 【2026-12-01 用户反馈 #3】语音页打开时**禁止待机自动播报**：

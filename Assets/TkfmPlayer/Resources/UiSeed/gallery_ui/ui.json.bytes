@@ -344,6 +344,15 @@
    "w": 98,
    "h": 80,
    "pathId": 8025895451294047682
+  },
+  "screen_cum": {
+   "file": "screen_cum.png",
+   "name": "EF_ScreenCum_001",
+   "atlas": "EF_ScreenCum_001_rgb",
+   "w": 1024,
+   "h": 1024,
+   "pathId": 112758700447253329,
+   "texture": true
   }
  },
  "borders": {
@@ -604,6 +613,12 @@
    40,
    49,
    17
+  ],
+  "screen_cum": [
+   0,
+   0,
+   0,
+   0
   ]
  },
  "elementColors": {
