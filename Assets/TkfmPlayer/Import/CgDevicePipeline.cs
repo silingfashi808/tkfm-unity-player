@@ -228,7 +228,7 @@ namespace TkfmPlayer
 
                 // ---- S5b spine 分类索引：cb 家族逐包读 prefab 直接子节点（双人 = model_ ≥ 2）
                 var spineIdx = new CgGalleryBuilder.SpineIndex();
-                yield return ScanCbSpines(bundlesDir, fams, spineIdx, report, log);
+                yield return ScanCbSpines(dataRoot, bundlesDir, fams, spineIdx, report, log);
 
                 // ---- S6 P2 + P4 gallery 组装（worker；native/portrait 按"确定会落盘"写入）
                 // 【真机 2026-11-16】worker 里**禁止调用 log**：导入流程的 log 链最终会写
@@ -237,13 +237,14 @@ namespace TkfmPlayer
                 CgGalleryBuilder.PageScriptMap op16 = null;
                 int chars = 0, slots = 0;
                 string galleryLog = null;
+                List<string> galleryWarns = null;
                 var buildDone = new ManualResetEvent(false);
                 Exception workerErr = null;
                 var th = new Thread(() =>
                 {
                     try
                     {
-                        (op16, chars, slots, galleryLog) = BuildGallery(dataRoot, scripts, mainTables.CharRows,
+                        (op16, chars, slots, galleryLog, galleryWarns) = BuildGallery(dataRoot, scripts, mainTables.CharRows,
                             textTables.NamesSc, textTables.NamesJp, mainTables.Femdom, textTables.FemdomStr,
                             textTables.TextSc, pageKeys, plan, spineIdx);
                     }
@@ -254,6 +255,7 @@ namespace TkfmPlayer
                 while (!buildDone.WaitOne(100)) yield return null;
                 if (workerErr != null) throw new Exception("gallery 组装失败: " + workerErr.Message, workerErr);
                 if (galleryLog != null) log(galleryLog);
+                if (galleryWarns != null) report.Warnings.AddRange(galleryWarns);
                 report.GalleryChars = chars;
                 report.GallerySlots = slots;
                 report.NativePreviews = plan.Native.Count;
@@ -890,61 +892,69 @@ namespace TkfmPlayer
          * 服务器二进制（2026-11-26 实测布局与 dump.cs 的 12B/22B 结构对不上，已放弃）；
          * skeleton 名（10034_0.skel）也不可用（12017/12020 的 skel 名就是组合号本身，
          * 且普通 bundle 会打包额外 skeleton，如 cb10100 内含 cb10947..10950）。
-         * 代价：每次导入对 cb 家族逐包 LoadAsset(prefab) 一次；cb 家族 = 本地 287 包，
-         * 与 S7 音频名表同级（savg 全量导入 28min 中的一小段）。
-         * 幂等锚 = state.SpineIndexCrc（cb 家族文件名+大小指纹），未变则读已有 spines 类索引。 */
+         * 代价：每次导入对 cb 家族逐包 LoadAsset(prefab) 一次；cb 家族 = 本地 287 包。
+         *
+         * 【2026-12-01 实机「更新后角色变少」修复】三重加固：
+         *  ① 打开策略：不再假设"前缀恰好 1 字节"。先在前 64 字节里找 UnityFS 定偏移，
+         *     再 LoadFromFile(path,0,offset)，失败回退 LoadFromMemory（同样按探测到的偏移裁）。
+         *  ② 打不开 → 让一帧后重试一次（RunPipeline 已在管线前释放常驻 bundle，见
+         *     CgStage.ReleaseSharedBundlesForImport；重试兜住"同内容仍被别处持有"的时序）。
+         *  ③ 仍失败 → 读 dataRoot/cb_spine_index.json 的上次成功索引，文件名一致就沿用旧条目
+         *     （prefabs/models），**绝不让 spines[] 缩水**；没有旧条目才记 warning。
+         *     索引每次扫描后落盘，所以"上次成功"是滚动可用的。
+         * 失败日志带文件大小 + 头 16 字节 + 修改时间，下次实机可直接定位是文件坏还是运行时冲突。 */
 
-        static IEnumerator ScanCbSpines(string bundlesDir, Dictionary<string, List<string>> fams,
+        const string SpineIndexFile = "cb_spine_index.json";
+
+        static IEnumerator ScanCbSpines(string dataRoot, string bundlesDir, Dictionary<string, List<string>> fams,
                                        CgGalleryBuilder.SpineIndex outIdx, CgPipelineReport report,
                                        Action<string> log)
         {
             var files = fams.TryGetValue("cb", out var l) ? l : new List<string>();
             if (files.Count == 0) { report.Warnings.Add("缺 cb 家族：分类页只有单人类"); yield break; }
             files.Sort(StringComparer.OrdinalIgnoreCase);
+            var prev = LoadSpineIndex(dataRoot);
 
             var reBundle = new System.Text.RegularExpressions.Regex(@"^cb(\d+)_assets_all_.*\.bundle$");
-            int scanned = 0, twins = 0;
+            int scanned = 0, twins = 0, failed = 0, carried = 0;
+            var failedNames = new List<string>();
             for (int i = 0; i < files.Count; i++)
             {
                 var fn = files[i];
                 var m = reBundle.Match(fn);
                 if (!m.Success) continue;
                 int cb = int.Parse(m.Groups[1].Value);
+                string path = Path.Combine(bundlesDir, fn);
 
-                AssetBundle ab = null;
-                try
+                AssetBundle ab = OpenBundleForScan(path);
+                if (ab == null)
                 {
-                    bool prefixed;
-                    using (var fs = File.OpenRead(Path.Combine(bundlesDir, fn)))
-                    {
-                        var head = new byte[8];
-                        int got = fs.Read(head, 0, 8);
-                        prefixed = got >= 8 && head[1] == 'U' &&
-                                   System.Text.Encoding.ASCII.GetString(head, 1, 7) == "UnityFS";
-                    }
-                    ab = prefixed
-                        ? AssetBundle.LoadFromFile(Path.Combine(bundlesDir, fn), 0, 1)
-                        : AssetBundle.LoadFromFile(Path.Combine(bundlesDir, fn));
-                }
-                catch (Exception e)
-                {
-                    report?.Warnings.Add($"cb 扫描 LoadFromFile 异常 {fn}: {e.Message}");
+                    // ② 重试：让一帧（导入流程里 bundle 刚被释放，Unity 释放句柄是异步的）
+                    yield return null;
+                    ab = OpenBundleForScan(path);
                 }
 
                 if (ab == null)
                 {
-                    // 回退整文件读入（含 1 字节前缀）
-                    try
+                    failed++;
+                    failedNames.Add(fn);
+                    // ③ 旧索引兜底
+                    if (prev != null && prev.TryGetValue(cb, out var e) && e.Bundle == fn)
                     {
-                        var raw = File.ReadAllBytes(Path.Combine(bundlesDir, fn));
-                        ab = AssetBundle.LoadFromMemory(CgUpdateUnpacker.Stripped(raw));
+                        outIdx.Bundle[cb] = fn;
+                        outIdx.Prefabs[cb] = e.Prefabs ?? new List<string>();
+                        outIdx.TwinsMembers[cb] = e.Models ?? new List<int>();
+                        carried++;
                     }
-                    catch (Exception e) { report?.Warnings.Add($"cb 扫描回退失败 {fn}: {e.Message}"); }
+                    else
+                    {
+                        report.Warnings.Add($"cb 扫描打不开 {fn}（{DescribeFile(path)}；无旧索引可兜底 → 该角色缺席分类页）");
+                    }
+                    continue;
                 }
 
                 try
                 {
-                    if (ab == null) { report?.Warnings.Add("cb 扫描打不开 " + fn); continue; }
                     outIdx.Bundle[cb] = fn;
                     var prefabs = new List<string>();
                     var members = new List<int>();
@@ -971,6 +981,18 @@ namespace TkfmPlayer
                     scanned++;
                     if (members.Count >= 2) twins++;
                 }
+                catch (Exception e)
+                {
+                    // 打开了但读 prefab 失败：同样走旧索引兜底，不算"缺席"
+                    report.Warnings.Add($"cb 扫描 prefab 失败 {fn}: {e.Message}");
+                    if (prev != null && prev.TryGetValue(cb, out var e2) && e2.Bundle == fn)
+                    {
+                        outIdx.Bundle[cb] = fn;
+                        outIdx.Prefabs[cb] = e2.Prefabs ?? new List<string>();
+                        outIdx.TwinsMembers[cb] = e2.Models ?? new List<int>();
+                        carried++;
+                    }
+                }
                 finally
                 {
                     if (ab != null) { try { ab.Unload(true); } catch { } }
@@ -981,12 +1003,165 @@ namespace TkfmPlayer
                     yield return null;
                 }
             }
-            log?.Invoke($"{TAG} cb spine 扫描完成：{scanned} 包（双人合并 {twins}）");
+
+            if (failed > 0)
+            {
+                report.Warnings.Add($"cb 扫描失败 {failed} 个（旧索引兜底 {carried} 个"
+                    + (failed > carried ? $"，仍缺 {failed - carried} 个" : "") + "）");
+                log?.Invoke($"{TAG} cb 扫描失败 {failed} 个：{string.Join(", ", failedNames.Take(8))}"
+                    + (failedNames.Count > 8 ? " …" : ""));
+            }
+            SaveSpineIndex(dataRoot, outIdx);
+            log?.Invoke($"{TAG} cb spine 扫描完成：{scanned} 包（双人合并 {twins}）· 旧索引兜底 {carried} · 失败 {failed}");
+        }
+
+        /// <summary>打开 cb bundle 供扫描：先按探测到的 UnityFS 偏移 LoadFromFile，再回退整包内存。</summary>
+        static AssetBundle OpenBundleForScan(string path)
+        {
+            try
+            {
+                int off = ProbeBundleOffset(path);
+                if (off < 0) return null;          // 前 64 字节里没有 UnityFS：不是 bundle（或已损坏）
+                AssetBundle ab = null;
+                try { ab = off > 0 ? AssetBundle.LoadFromFile(path, 0, (ulong)off) : AssetBundle.LoadFromFile(path); }
+                catch { /* 落到内存路径 */ }
+                if (ab != null) return ab;
+                var raw = File.ReadAllBytes(path);
+                if (off > 0)
+                {
+                    var body = new byte[raw.Length - off];
+                    Buffer.BlockCopy(raw, off, body, 0, body.Length);
+                    raw = body;
+                }
+                return AssetBundle.LoadFromMemory(raw);
+            }
+            catch { return null; }
+        }
+
+        /// <summary>前 64 字节里 "UnityFS" 的位置（0 = 无前缀，1..16 = 前缀长度）；-1 = 不是 UnityFS 包。</summary>
+        static int ProbeBundleOffset(string path)
+        {
+            try
+            {
+                using (var fs = File.OpenRead(path))
+                {
+                    var head = new byte[64];
+                    int got = fs.Read(head, 0, head.Length);
+                    for (int i = 0; i + 7 <= got; i++)
+                    {
+                        if (head[i] != 'U' || head[i + 1] != 'n' || head[i + 2] != 'i') continue;
+                        if (System.Text.Encoding.ASCII.GetString(head, i, 7) == "UnityFS") return i;
+                    }
+                }
+            }
+            catch { }
+            return -1;
+        }
+
+        static string DescribeFile(string path)
+        {
+            try
+            {
+                var fi = new FileInfo(path);
+                using (var fs = File.OpenRead(path))
+                {
+                    var head = new byte[16];
+                    int got = fs.Read(head, 0, head.Length);
+                    var sb = new StringBuilder();
+                    for (int i = 0; i < got; i++) sb.Append(head[i].ToString("x2"));
+                    return $"{fi.Length} B, head={sb}, mtime={fi.LastWriteTime:yyyy-MM-dd HH:mm}";
+                }
+            }
+            catch (Exception e) { return "读取失败: " + e.Message; }
+        }
+
+        // ---- 上次成功索引（打不开的包据此兜底，保证分类页条目数单调不减）
+        sealed class SpineIndexEntry
+        {
+            public string Bundle;
+            public List<string> Prefabs;
+            public List<int> Models;
+        }
+
+        static Dictionary<int, SpineIndexEntry> LoadSpineIndex(string dataRoot)
+        {
+            var map = new Dictionary<int, SpineIndexEntry>();
+            try
+            {
+                string p = Path.Combine(dataRoot, SpineIndexFile);
+                if (File.Exists(p))
+                {
+                    var jo = JObject.Parse(File.ReadAllText(p));
+                    if (jo["bundles"] is JObject items)
+                        foreach (var prop in items.Properties())
+                        {
+                            if (!int.TryParse(prop.Name, out int cb)) continue;
+                            var v = prop.Value as JObject;
+                            if (v == null) continue;
+                            map[cb] = new SpineIndexEntry
+                            {
+                                Bundle = (string)v["bundle"],
+                                Prefabs = (v["prefabs"] as JArray)?.Select(x => (string)x).Where(x => x != null).ToList(),
+                                Models = (v["models"] as JArray)?.Select(x => (int)x).ToList(),
+                            };
+                        }
+                }
+            }
+            catch { /* 坏索引 = 走 gallery.json 兜底 */ }
+
+            // 【2026-12-01】索引文件缺失（本次修复前建的旧数据根）时，用现有 gallery.json 的
+            // spines[] 当兜底源 —— 它同样带 cb/bundle/prefabs/twinsMembers。这样即便某些包
+            // 仍然打不开，也不会在重建时把上次已经成功的 291/207 再往下砍。
+            if (map.Count == 0)
+            {
+                try
+                {
+                    string gp = Path.Combine(dataRoot, "gallery.json");
+                    if (File.Exists(gp))
+                    {
+                        var g = JObject.Parse(File.ReadAllText(gp));
+                        if (g["spines"] is JArray arr)
+                            foreach (var it in arr)
+                            {
+                                int cb = (int?)it["cb"] ?? 0;
+                                if (cb <= 0) continue;
+                                map[cb] = new SpineIndexEntry
+                                {
+                                    Bundle = (string)it["bundle"],
+                                    Prefabs = (it["prefabs"] as JArray)?.Select(x => (string)x).Where(x => x != null).ToList(),
+                                    Models = (it["twinsMembers"] as JArray)?.Select(x => (int)x).ToList(),
+                                };
+                            }
+                    }
+                }
+                catch { }
+            }
+            return map;
+        }
+
+        static void SaveSpineIndex(string dataRoot, CgGalleryBuilder.SpineIndex idx)
+        {
+            try
+            {
+                var bundles = new JObject();
+                foreach (var kv in idx.Bundle)
+                {
+                    bundles[kv.Key.ToString()] = new JObject
+                    {
+                        ["bundle"] = kv.Value,
+                        ["prefabs"] = new JArray((idx.Prefabs.TryGetValue(kv.Key, out var pf) ? pf : new List<string>()).ToArray<object>()),
+                        ["models"] = new JArray((idx.TwinsMembers.TryGetValue(kv.Key, out var mm) ? mm : new List<int>()).Select(x => (object)x).ToArray()),
+                    };
+                }
+                var jo = new JObject { ["version"] = 1, ["bundles"] = bundles };
+                File.WriteAllText(Path.Combine(dataRoot, SpineIndexFile), jo.ToString(Formatting.Indented), new UTF8Encoding(false));
+            }
+            catch { /* 写索引失败不影响本次运行；只是下次少了兜底 */ }
         }
 
         // ============================================================ S6 P2/P4 gallery（worker 内运行）
 
-        static (CgGalleryBuilder.PageScriptMap op16, int chars, int slots, string logLine) BuildGallery(
+        static (CgGalleryBuilder.PageScriptMap op16, int chars, int slots, string logLine, List<string> warns) BuildGallery(
             string dataRoot, List<SavgScript> scripts,
             Dictionary<int, CgCharRow> charRows, Dictionary<int, string[]> namesSc, Dictionary<int, string[]> namesJp,
             CgPacketTables.FemdomTable femdom, Dictionary<int, string> femdomStr,
@@ -997,6 +1172,20 @@ namespace TkfmPlayer
             var op16 = CgGalleryBuilder.ScanOp16(scripts);
             // 已存在磁盘的立绘（分类页缩略图别名兜底按"真有的图"算，与 PC build_spines 同口径）
             var diskPortraits = PortraitIdsOnDisk(dataRoot);
+            // 旧 gallery.json 的条目数（缩水护栏用；在覆盖前读）
+            int oldChars = 0, oldSpines = 0;
+            try
+            {
+                string oldPath = Path.Combine(dataRoot, "gallery.json");
+                if (File.Exists(oldPath))
+                {
+                    var old = JObject.Parse(File.ReadAllText(oldPath));
+                    oldChars = (int?)old["stats"]?["chars"] ?? (old["chars"] as JArray)?.Count ?? 0;
+                    oldSpines = (int?)old["stats"]?["spines"] ?? (old["spines"] as JArray)?.Count ?? 0;
+                }
+            }
+            catch { /* 旧文件坏了 = 不算基线 */ }
+
             var (json, chars, slots) = CgGalleryBuilder.Build(
                 charRows, namesSc, namesJp, femdom, femdomStr, textSc ?? new Dictionary<string, string>(),
                 scripts, op16, pageKeys, plan.PortraitIds,
@@ -1004,8 +1193,24 @@ namespace TkfmPlayer
                 spineIdx, diskPortraits);
             File.WriteAllText(Path.Combine(dataRoot, "gallery.json"), json, new UTF8Encoding(false));
             int spineCount = spineIdx?.Bundle.Count ?? 0;
+
+            // 【2026-12-01 缩水护栏】重建出来的条目只应该"增"（新角色/新剧本）。少了一定是上游
+            // 丢了东西（bundle 打不开、表解析失败、更新包比本地旧…）—— 写进报告，别再静默覆盖。
+            var warns = new List<string>();
+            string shrink = "";
+            if (oldSpines > 0 && spineCount < oldSpines)
+            {
+                shrink += $" · ⚠ spine {oldSpines}→{spineCount}（−{oldSpines - spineCount}）";
+                warns.Add($"gallery spine 缩水：{oldSpines}→{spineCount}（检查 cb 扫描失败/更新包版本）");
+            }
+            if (oldChars > 0 && chars < oldChars)
+            {
+                shrink += $" · ⚠ chars {oldChars}→{chars}（−{oldChars - chars}）";
+                warns.Add($"gallery 角色缩水：{oldChars}→{chars}（检查 Character_C/maindata 版本）");
+            }
             return (op16, chars, slots,
-                $"{TAG} gallery.json {chars} 角色 / {slots} CG / {spineCount} spine 分类（native 计划 {plan.Native.Count}）");
+                $"{TAG} gallery.json {chars} 角色 / {slots} CG / {spineCount} spine 分类（native 计划 {plan.Native.Count}）{shrink}",
+                warns);
         }
 
         /// <summary>gallery/chars/ 下已落盘的立绘 id（worker 线程只做 File IO，安全）。</summary>

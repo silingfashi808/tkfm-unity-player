@@ -651,6 +651,26 @@ namespace TkfmPlayer
             return loaded;
         }
 
+        /* 【2026-12-01 导入/更新前置释放】上面那条「同一内容只能载一次，第二次返回 null」的引擎事实
+         * 不只影响多剧本批跑 —— 它也是实机「更新后角色变少」的根因：角色鉴赏把看过的那批 cb bundle
+         * 常驻在 SharedBundles（进程缓存，从不 Unload），更新管线再用 LoadFromFile/LoadFromMemory
+         * 打开同一文件时 Unity 直接返回 null（22 个 cb 包 + 8 个语音包全部"打不开"），
+         * ScanCbSpines 随后把它们从 gallery.json 的 spines[] 里丢掉 → 单人 214→207、双人 5→3。
+         * 导入/更新前调用本方法把缓存整体释放（数据根马上要重写，缓存本来就该作废）。
+         * Unload(false)：已实例化的对象（首页 UI/上一页的贴图）保留资产，只释放 bundle 句柄，
+         * 句柄释放后 Unity 的「同内容已加载」登记才消失，管线才能重新打开这些文件。 */
+        public static int ReleaseSharedBundlesForImport()
+        {
+            int n = 0;
+            foreach (var kv in SharedBundles)
+            {
+                if (kv.Value == null) continue;
+                try { kv.Value.Unload(false); n++; } catch { /* 已卸载的句柄：忽略 */ }
+            }
+            SharedBundles.Clear();
+            return n;
+        }
+
         public AssetBundle LoadBundle(string bundleFile)
         {
             if (bundles.TryGetValue(bundleFile, out var ab) && ab) return ab;

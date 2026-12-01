@@ -108,16 +108,19 @@ public static class CgUpdateImportSmoke
             Check("upd.ok", r1.Ok, r1.Error);
             Check("upd.added=1", r1.Added == 1, r1.Added);
             Check("upd.deleted=1", r1.Deleted == 1, r1.Deleted);
-            Check("upd.extras=4", r1.ExtrasLanded == 4, string.Join(",", r1.Extras));
+            Check("upd.extras=3", r1.ExtrasLanded == 3, string.Join(",", r1.Extras));
             Check("upd.extras-scripts",
                   File.ReadAllBytes(Path.Combine(data, "scripts", "savg88888.json")).SequenceEqual(scriptBytes),
                   "scripts/savg88888.json");
             Check("upd.extras-text",
                   File.ReadAllBytes(Path.Combine(data, "text", "tc.json")).SequenceEqual(textBytes),
                   "text/tc.json");
-            Check("upd.extras-gallery",
-                  File.ReadAllBytes(Path.Combine(data, "gallery.json")).SequenceEqual(galleryBytes),
-                  "gallery.json");
+            /* 【2026-12-01】gallery.json = 派生元数据：设备管线 P2/P4 每次都会重算，
+             * 更新包里那份是打包时的旧快照 —— 落地即用旧盖新（实机「更新后角色变少」的放大器），
+             * 现在一律跳过、只记日志。avgdata.json 同理。 */
+            Check("upd.extras-gallery-skipped",
+                  !File.Exists(Path.Combine(data, "gallery.json")),
+                  "gallery.json 不落包内快照（由管线重建）");
             Check("upd.extras-audio",
                   File.ReadAllBytes(Path.Combine(data, "audio", "se1.mp3")).SequenceEqual(audioBytes),
                   "audio/se1.mp3");

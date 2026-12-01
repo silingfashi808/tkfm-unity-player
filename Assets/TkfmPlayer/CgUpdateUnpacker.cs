@@ -77,6 +77,16 @@ namespace TkfmPlayer
             new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             { "manifest.json", "gallery.json", "avgdata.json", "bundle_index.json", "filelistdata.txt" };
 
+        /* 【2026-12-01】这两个根级 JSON 是**派生元数据**：设备管线每次运行都会按当前 bundles 重算
+         * （gallery.json = P2/P4，avgdata.json = P1）。更新包里若带了它们，多半是打包那一刻的
+         * 旧快照 —— 用旧文件盖掉本地较新的，正是实机「更新后角色变少」的放大器：L1 先把新
+         * gallery 盖成旧的，管线重建时若有包打不开，就再也回不到旧数据。
+         * 一律不落地，交给管线生成。bundle_index.json 保留落地（设备端没有它的重建器，
+         * 覆盖它至少不会比本地更旧的情况更糟）；script/text/audio/gallery 图片是内容，不在此列。 */
+        static readonly HashSet<string> DerivedRootMetadata =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            { "gallery.json", "avgdata.json" };
+
         public static string NormalizeEntry(string name) => (name ?? "").Replace('\\', '/').TrimStart('/');
 
         /// <summary>
@@ -339,6 +349,11 @@ namespace TkfmPlayer
                 if (junk || !known || rel == FILE_LIST)   // filelistdata.txt 走基线写回，不双写
                 {
                     log?.Invoke("[update] skip extra " + rel);
+                    continue;
+                }
+                if (DerivedRootMetadata.Contains(rel))     // 派生元数据交给管线重建，拒绝旧快照覆盖
+                {
+                    log?.Invoke("[update] skip derived " + rel + "（由解析管线重建，防止旧快照盖新数据）");
                     continue;
                 }
 
