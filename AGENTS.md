@@ -99,7 +99,21 @@ Python：`D:\py-uv`（所有第三方库，勿再建 venv）；ffmpeg：`C:\User
 | 导入/更新页美化 | `AndroidImportUi`（整份重做） | 设计宽 1242 + UIBak_045 白卡 + UIbtn_006/005 + 重字标题 + 深浅配色；`SetBusy` 工作期藏按钮；新增 `CgImportUiProbe` 出图 |
 | 更新后角色变少 | `CgStage.ReleaseSharedBundlesForImport` / `ScanCbSpines` / `BuildGallery` / `LandExtraFiles` | 根因 = 同进程已加载 bundle 再载返回 null（22 cb + 8 音频包打不开）→ 管线前释放；偏移探测+重试+旧索引兜底（`cb_spine_index.json`）+ 缩水护栏；派生元数据不落更新包快照 |
 
-> 统一重跑（2026-12-01）：`CgCharaViewerSmoke` **198/198**、`CgUpdateImportSmoke` **56/56**、`CgDevicePipelineSmoke` 失败 0、`CgCharaShot` ALL PASS、编译 0 error。
+> 统一重跑（2026-12-01）：`CgCharaViewerSmoke` **220 项 ALL PASS**、`CgUpdateImportSmoke` **56/56**、`CgDevicePipelineSmoke` 失败 0、`CgCharaShot` ALL PASS、`CgGallerySmoke` ALL PASS、编译 0 error。
+
+### 2026-12-01 第二轮七项实机反馈（详见 `D:/手游文件夹/tkfm/work/out/七项实机反馈修复_2026-12-01.md`）
+
+| 任务 | 落点 | 口径 |
+|---|---|---|
+| N 卡划入「单人」 | `build_gallery.build_spines` / `CgGalleryBuilder.BuildSpineItems` | solo 门槛 `isOpen==1 && rare>=1` → **只看 isOpen**（239/63/5/3）；连带 `CgCharaViewerUi.SelectChar` 找不到 `chars[]` 时回退 `ShowChar(id,-1)` |
+| 眼睛钮隐藏 UI | `CgCharaViewerUi.SetImmersive` + `BuildViewTopButtons` | 游戏 `TopRight/View` = UIbtn_022（`btn_eye`）；藏 `ViewerRoot` 下除 TouchArea/BtnEye/Talk 外全部，退出逐条恢复；不跨页（Close/BackToGrid 先复位） |
+| 语音页待机静音 + 选中视觉 | `CgCharaViewerTouchUi.TickIdle`/`OpenVoicePage`/`ApplyVoiceSlotHighlight` | 语音页开 = 待机计时冻结 + 掐触摸语音；选中行提亮渐变 + 左侧 `#FFE9A8` 竖条 + 图标放大 1.18，按语音时长回落 |
+| 触摸动作三分支（"不是都有动作/只有一个"） | `PlayNextLine`/`AniNameOf`/`IdleNameOf` | `NextInteract` 判等 `AVG_Idle` 整块跳过（`EAvgAniKind` 4 = 2956/3671 行）；`ani 1..3` → **固定常量 `Hit`**（CHAR_HIT_NAME）；`ani>9` → `Act_NN` 且该骨真有才播 |
+| 双人适配 | `CgActors.twinSkel/EmoteOn/SkelForActor` + `build_touch`/`StageTouchJson` 的 actor/talker | `GTwinsSpineCharObj.PlayAni/ChangeEmo` 的 `charidLeft==npcID ? 副骨 : 主骨`（csel 0xF0/0x30）；npcID→骨表按 **`SkeletonAnimation.gameObject.name`** = `model_<成员ID>`（不是 parent）；双人气泡按 `talkerID` 加说话者行 |
+| 鉴赏 → CG 跳转 | `CgCharaViewerUi.PressCgJump`/`CgGallery.OpenAtCharacter` | 图标 UIbtn_041（`btn_cg`），单人 + 图鉴有该角色才显示；跳转 = `Close()` → `OpenAtCharacter(id)`（**不能** `Open()` 后再 `Select()`：Play 模式 Open 是分帧协程，选中会被 Refresh 的"回第一张"覆盖）；跳转前 `ResetFilters`，否则残留筛选把目标角色滤掉；edit-mode 用 `CgLookup` 注入口径 |
+| 气泡用对素材（九宫格倍率反了） | `CgCharaViewerTouchUi.UiSliceMul` + `CgCharaGridUi.SliceMul` | **上屏边框 = border ÷ pixelsPerUnitMultiplier**（同 CgHomeUi.PillMultiplier）→ 应为 `1242/720=1.725`；旧值 57.97 让边框只剩 3.8px、气泡被当白带拉伸。高度下限回 119（= T+B 上屏值），单行≈等比缩放 |
+
+> 重跑：`CgCharaViewerSmoke` **222**、`CgGallerySmoke` **67**、`CgUpdateImportSmoke` **56**、`CgDevicePipelineSmoke` 失败 0、`CgCharaShot` ALL PASS。
 > APK（2026-12-01 09:49）：`D:/Unity/exp/out/apk/TkfmPlayer.apk` 97MB，只留 Development、`debuggable=true`、0 error；导入页外置前后三张出图逐像素一致；构建稳态 58.4s（详见下节三档实测）。
 
 ## 二、常用命令
