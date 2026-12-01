@@ -325,7 +325,9 @@ namespace TkfmPlayer
                 // 2b) playerdata 文件夹：系统选择器选目录 → Java 侧 ContentResolver 复制到内部私有目录。
                 AndroidDataImporter.StartSystemPicker();
                 if (!string.IsNullOrEmpty(AndroidDataImporter.Error)) yield break;
+                AndroidImportUi.SetBusy(true);      // 复制目录期间按钮无效（2026-12-01）
                 yield return AndroidDataImporter.WaitForResult(Log, AndroidImportUi.SetStatus);
+                AndroidImportUi.SetBusy(false);
 
                 if (AndroidDataImporter.LastState == "done") { AndroidImportUi.Hide(); yield break; }
                 if (AndroidDataImporter.LastState == "error") yield break;

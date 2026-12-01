@@ -94,6 +94,7 @@ namespace TkfmPlayer
             string zipPath = null;
             if (isAndroid)
             {
+                AndroidImportUi.SetBusy(true);       // 复制 zip 期间按钮无效，先藏起来
                 AndroidDataImporter.StartZipPicker();
                 if (!string.IsNullOrEmpty(AndroidDataImporter.Error))
                 {
@@ -101,6 +102,7 @@ namespace TkfmPlayer
                     yield break;
                 }
                 yield return AndroidDataImporter.WaitForResult(log, AndroidImportUi.SetStatus);
+                AndroidImportUi.SetBusy(false);
                 if (AndroidDataImporter.LastState == "error")
                 {
                     // 复制/校验失败（非 zip、读不了、空间不足…）必须给结果页，不能静默关层
@@ -246,6 +248,14 @@ namespace TkfmPlayer
         /// <summary>设备端解析管线 + 进度 UI。log 全量，状态栏只显示 [pipeline] 短行。</summary>
         static IEnumerator RunPipeline(string dataRoot, Action<string> log, Action<CgPipelineReport> gotReport = null)
         {
+            // 【2026-12-01】先释放进程内 bundle 缓存再跑管线。
+            // 根因（实机「更新后单人 214→207 / 双人 5→3」）：角色鉴赏/语音预载把看过的 cb 与
+            // 语音 bundle 常驻在内存（CgStage.SharedBundles / CgAudioSys.bundleClipCache），
+            // 而 Unity 对**同一内容**的 bundle 只允许加载一次 —— 管线用 LoadFromFile/FromMemory
+            // 再打开这些文件会直接拿到 null（S5b 报 22 个「cb 扫描打不开」、S7 报 8 个音频包），
+            // 于是它们从重建的 gallery.json spines[] 里消失。必须先卸载句柄再扫描。
+            ReleaseResidentBundles(log);
+            AndroidImportUi.SetBusy(true);
             AndroidImportUi.SetStatus("正在生成播放数据…");
             var report = new CgPipelineReport();
             yield return CgDevicePipeline.Run(dataRoot, new CgPipelineOptions
@@ -257,7 +267,25 @@ namespace TkfmPlayer
                 },
             }, report);
             log(TAG + " pipeline " + report.SummaryLine().Replace('\n', ' '));
+            AndroidImportUi.SetBusy(false);
             gotReport?.Invoke(report);
+        }
+
+        /// <summary>管线前置：释放 SharedBundles 与音频 bundle 缓存（见 RunPipeline 注释）。
+        /// 编辑态/无头（无 Bootstrap）时只是空操作。</summary>
+        static void ReleaseResidentBundles(Action<string> log)
+        {
+            try
+            {
+                int n = CgStage.ReleaseSharedBundlesForImport();
+                var audio = CgPlayerBootstrap.Instance != null ? CgPlayerBootstrap.Instance.Audio : null;
+                audio?.ClearAudioCache("import");
+                log(TAG + $" 释放常驻 bundle {n} 个 + 音频包缓存（管线需重新打开同一批文件）");
+            }
+            catch (Exception e)
+            {
+                log(TAG + " 释放常驻 bundle 失败（继续，失败项会在报告里记为打不开）: " + e.Message);
+            }
         }
 
         static string PipelineStatus(string s)
@@ -434,6 +462,7 @@ namespace TkfmPlayer
         {
             workerError = null;
             lastLog = "";
+            AndroidImportUi.SetBusy(true);      // 工作阶段藏按钮（点了也不会有反应）
             var t = new Thread(() =>
             {
                 try { work(); }
@@ -446,6 +475,7 @@ namespace TkfmPlayer
                 yield return new WaitForSecondsRealtime(0.3f);
             }
             AndroidImportUi.SetStatus(status());   // 收尾状态刷一次
+            AndroidImportUi.SetBusy(false);        // 结果/失败页由 FinishPage 重建文案与按钮
         }
 
         static string ProgressLine(string label)
