@@ -640,7 +640,10 @@ namespace TkfmPlayer
             if (interactActive && nowLines != null && nowLines.Count > 1) return false;
             // 连点（破衣）只在命中 brk=1 时计数 —— 原作按"命中行"判断，这里按分区预判：
             // touchID=1 的池全是 brk=1（494/494），其余池 brk=0，等价。
-            if (zone == 1 && currentDiff > 0)
+            // 【2026-12-02 #5】没有触摸数据的角色一条 brk 行都没有 → 不计数（否则敌人/换装
+            // 立绘连点 5 次会被 ApplyBreakClothIfDue 换掉皮肤，游戏里没有这个行为）。
+            bool hasTouch = TouchCharOf(SelectedId) != null;
+            if (hasTouch && zone == 1 && currentDiff > 0)
             {
                 // 窗口起点初始化：touchClock 可能已很大（edit-mode 冒烟泵过上千帧），
                 // 不能拿 0 当起点，否则每次点击都判超时把计数清零。
@@ -654,7 +657,7 @@ namespace TkfmPlayer
                 touchHitCount = breakClickCount;
             }
             PlayInteract(zone);
-            ApplyBreakClothIfDue();
+            if (hasTouch) ApplyBreakClothIfDue();
             return true;
         }
 
@@ -662,13 +665,79 @@ namespace TkfmPlayer
         void PlayInteract(int touchID)
         {
             var tc = TouchCharOf(SelectedId);
-            if (tc == null || !tc.pools.TryGetValue(touchID, out var pool) || pool.Count == 0)
+            if (tc == null)
             {
+                /* 【2026-12-02 用户实机反馈 #5】整条 touch.json 里没有这个角色（= 「敌人/换装」
+                 * 分类 52/63 条、 「未归类」3/3 条：Interactive 表里没有它们的行）。
+                 * 数据驱动版在这里直接 return → 点击完全静默；而 11-22 那版对所有角色兜底播
+                 * AVG_Hit，所以这批角色"点一下有受击"。这里把受击入口恢复回来。 */
+                PlayBaseHit();
+                return;
+            }
+            if (!tc.pools.TryGetValue(touchID, out var pool) || pool.Count == 0)
+            {
+                // 有触摸数据、但这个分区没池：原作 PlayInteract 返回 false（不做任何事），照抄。
                 Debug.Log($"[TKFM] [touch] {SelectedId} 无 touchID={touchID} 数据（静默）");
                 return;
             }
             var g = pool[UnityEngine.Random.Range(0, pool.Count)];
             StartGroup(g, touchID);
+        }
+
+        /* 【2026-12-02 #5】无触摸数据角色的「点击 → 受击」。
+         * 真值组合 = UI_Femdom.PlaySpineHit @0x22CF69C（游戏里唯一一处把"受击反应"串起来的实现）：
+         *   ① UI_SpineChar.PlayHit(false) → GSpineCharObj.PlayHit @0x286127C：
+         *        SetAnimation(0, 0x4f4f000#0xee0 = CHAR_HIT_NAME = "AVG_Hit", loop:false)
+         *        —— 与 PlayAni 的 ≤9 分支读的是**同一个字面量槽**，故 ani≤9 的触摸动作也是它；
+         *   ② SetTimeScale(half ? 0.5 : 1.0) —— 鉴赏页恒 1.0；
+         *   ③ ChangeEmo(7) —— 受击脸；
+         *   ④ PlayIdle(isAdd:true) —— 播完排队回 AVG_Idle。
+         * 骨架缺 AVG_Hit 时退回 "Hit"（UI_SpineChar.SPINE_HIT 常量）；两个都没有就只换受击脸、
+         * 不动骨架 —— 那类骨架本来就没有受击动作（纯道具立绘/个别换装变体），不是漏实现。 */
+        void PlayBaseHit()
+        {
+            interactActive = false;
+            nowLines = null;
+            nowLineIdx = 0;
+            nowTouchID = -1;
+            lineTimer = -1f;
+            lineWaitingVoice = false;
+
+            var skel = actors != null ? actors.SkelForActor(10, SelectedId) : null;
+            var data = skel?.skeleton?.Data;
+            string name = HitNameOf(data);
+            if (skel?.state == null || name == null)
+            {
+                lastReactAnimation = "";
+                lastAnimMix = -1f;
+                lastIdleQueued = false;
+                lastReactZone = -1;
+                if (actors != null) actors.EmoteOn(10, SelectedId, 7);   // 没有动作也换受击脸
+                return;
+            }
+            var e = skel.state.SetAnimation(0, name, false);
+            if (e != null) e.TimeScale = 1f;
+            lastReactAnimation = name;
+            lastAnimMix = e != null ? e.MixDuration : -1f;
+            string idle = IdleNameOf(0, skel);      // 真值 PlayIdle(0) → AVG_Idle
+            lastIdleQueued = false;
+            if (idle != null)
+            {
+                var ie = skel.state.AddAnimation(0, idle, true, 0);
+                if (ie != null) lastIdleMix = ie.MixDuration;
+                lastIdleQueued = true;
+            }
+            if (actors != null) actors.EmoteOn(10, SelectedId, 7);
+            lastReactZone = -1;
+        }
+
+        /// <summary>受击动画名：CHAR_HIT_NAME（"AVG_Hit"）优先，旧名 "Hit" 兜底。</summary>
+        static string HitNameOf(SkeletonData data)
+        {
+            if (data == null) return null;
+            if (data.FindAnimation("AVG_Hit") != null) return "AVG_Hit";
+            if (data.FindAnimation("Hit") != null) return "Hit";
+            return null;
         }
 
         void StartGroup(TouchGroup g, int touchID)
@@ -703,12 +772,12 @@ namespace TkfmPlayer
              *      数据分布：ani=4 有 2956 行（80.5%），ani=3 有 572 行，ani>9 有 141 行。
              *      ⇒ 八成触摸"只有表情变化"，与用户实机观感一致。
              *   ② GSpineCharObj.PlayAni @0x2861350 的 `aniID<=9` 分支读**固定常量**
-             *      0x4f4f000#0xee0（= CHAR_HIT_NAME，即 "Hit"）：1/2/3 三个值都落这一支，
+             *      0x4f4f000#0xee0（= CHAR_HIT_NAME = "AVG_Hit"，不是 "Hit"）：1/2/3 三个值都落这一支，
              *      所以"有动作的那些触摸，动作永远是同一个"——用户说的"只有一个动作"。
              *   ③ aniID>9 → `Act_{0:D2}`（141 行 / 16 个角色），只存在于**特定换装骨架**
              *      （逐 cb 扫 skel 证实：cb10198 的 Act_11 三个变体都有，但 HitC/HitD/
              *      IdleE/IdleH 各变体不同；cb10213 只有 Act_121I 且没有基础 Idle）。
-             * 落地 = 完全照抄：ani==4 不动骨架；ani∈1..3 播 "Hit"（骨架无则跳过）；
+             * 落地 = 完全照抄：ani==4 不动骨架；ani∈1..3 播 AVG_Hit（骨架无则退化到 "Hit"）；
              * ani>9 且该骨有 Act_NN 才播。idle 侧同理：≤9 恒 "AVG_Idle"、>9 才 Act_NN。 */
             var skel = actors.SkelForActor(10, actorNpc);
             bool aniIsAvgIdle = line.ani == 4;                 // EAvgAniKind.AVG_Idle → 跳过
@@ -760,21 +829,16 @@ namespace TkfmPlayer
             else if (!lineWaitingVoice) lineTimer = 1.2f;
         }
 
-        /* aniID → 动画名（2026-12-01 重写：只有 >9 才有动作）。
-         * 真值 GSpineCharObj.PlayAni @0x2861350：aniID > 9 → String.Format("Act_{0:D2}")；
-         * ≤9 → **一个固定常量名字**（与 aniID 无关，3/4 落到同一个）→ 见 PlayNextLine 注释，
-         * 本播放器按用户实机口径把 ≤9 视为"无动作"，只走表情/语音/台词。
-         * 16 个角色有 Act_11..Act_20（141 行），且只存在于**特定换装骨架**里 —— 所以这里
-         * 还要用当前骨架的 AnimationData 当门：该变体没有这条动画就不播（= 不是所有角色/换装
-         * 都有彩蛋动作）。*/
-        /* aniID → 动画名（2026-12-01 按 NextInteract + PlayAni 逐指令定稿）：
+        /* aniID → 动画名（2026-12-01 按 NextInteract + PlayAni 逐指令定稿；2026-12-02 修正字面量）：
          *   · aniID == 4（EAvgAniKind.AVG_Idle）→ null：NextInteract 的判等分支直接跳过整块，
          *     既不播动作也不排 idle（数据里 2956/3671 行都是 4，这是"大部分触摸只有表情"的根因）。
-         *   · aniID ∈ 1..3（Hit / Idle / AVG_Hit）→ 固定常量 "Hit"（PlayAni 的 ≤9 分支读
-         *     0x4f4f000#0xee0 = CHAR_HIT_NAME；1/2/3 全落这一支，所以"只有一个动作"）。
+         *   · aniID ∈ 1..3（Hit / Idle / AVG_Hit）→ **CHAR_HIT_NAME = "AVG_Hit"**。
+         *     PlayAni 的 ≤9 分支 `ldr x8,[0x4f4f000+0xee0]` 与 GSpineCharObj.PlayHit @0x286127C
+         *     读的是**同一个字面量槽**，而该槽就是 dump.cs 的 CHAR_HIT_NAME（"AVG_Hit"，不是 "Hit"）
+         *     ⇒ 1/2/3 全落这一支，所以"有动作的那些，动作永远是同一个"。
          *     "Idle"（=2）理论上也该是待机，但真值这分支没有区分，照抄不改。
          *   · aniID > 9 → `Act_{0:D2}`，只在该骨真有这条动画时才播（部分换装的彩蛋动作）。
-         * 骨架没有对应动画名 → null（SetAnimation 会静默失败，干脆不动骨架）。*/
+         * 骨架没有对应动画名 → null（不硬播不存在的动画）。*/
         string AniNameOf(int id, SkeletonAnimation skel)
         {
             if (id <= 0 || id == 4) return null;
@@ -785,16 +849,17 @@ namespace TkfmPlayer
                 string act = string.Format("Act_{0:D2}", id);
                 return data.FindAnimation(act) != null ? act : null;
             }
-            return data.FindAnimation("Hit") != null ? "Hit" : null;
+            return HitNameOf(data);
         }
 
         /* idleID → 排队待机动画名。真值 PlayIdle @0x28610A8：>9 → Act_NN；≤9 → 基础待机
          *（AVG_Idle）。这里 ≤9 只认 AVG_Idle（回退 Idle 会把表情附件摘掉，见 CgActors 注释）。
+         * id<=0 也走 ≤9 这一支：真值 UI_SpineChar.PlayAni 播完动作后紧跟 PlayIdle(0, add:true)，
+         * 即"任何动作之后都要排一条 AVG_Idle"，否则骨架停在动作末帧（受击只有一帧的观感）。
          * skel 用**路由后的那副骨**：双人两条 model_ 各有自己的 SkeletonData，
          * 彩蛋动作只存在于其中一套时不能拿主骨的动画表判断。*/
         string IdleNameOf(int id, SkeletonAnimation skel)
         {
-            if (id <= 0) return null;
             var data = skel?.skeleton?.Data;
             if (data == null) return null;
             if (id > 9)

@@ -675,7 +675,7 @@ public static class CgCharaViewerSmoke
              * 无效 → 实机观感"大部分触摸只有表情变化"。旧断言钉的是 AVG_Hit（≤9 兜底受击），
              * 正是用户报的"每次点都有动作、而且只有一个动作"，已废。 */
             // 【2026-12-01 逐指令定稿】ani==4（EAvgAniKind.AVG_Idle）→ NextInteract 判等后整块跳过；
-            // ani∈1..3 → PlayAni 的 ≤9 固定常量 "Hit"（所以"有动作也只有一个"）；ani>9 → Act_NN 彩蛋。
+            // ani∈1..3 → PlayAni 的 ≤9 固定常量 AVG_Hit（所以"有动作也只有一个"）；ani>9 → Act_NN 彩蛋。
             Check("t-touch-emo-only", viewer.LastReactAnimation == "" && curAnim0 == "AVG_Idle",
                   $"react='{viewer.LastReactAnimation}' anim={curAnim0}（ani=4 → 跳过动作块，只表情）");
             Check("t-touch-emo-routed", viewer.LastEmoNpc == 10001, viewer.LastEmoNpc.ToString());
@@ -708,14 +708,14 @@ public static class CgCharaViewerSmoke
             Check("t-talk-bubble-capture", viewer.CapturePng(talkShot) && File.Exists(talkShot),
                   talkShot);
 
-            /* 【2026-12-01 逐指令定稿】ani=4（AVG_Idle）跳过；1..3 播固定 "Hit"（=CHAR_HIT_NAME）。
-             * 10001 的胸池（touchID=1）全部 ani=3 → 必须播 Hit 并排队 AVG_Idle 回待机。 */
+            /* 【2026-12-01 逐指令定稿】ani=4（AVG_Idle）跳过；1..3 播固定 AVG_Hit（=CHAR_HIT_NAME）。
+             * 10001 的胸池（touchID=1）全部 ani=3 → 必须播 AVG_Hit 并排队 AVG_Idle 回待机。 */
             Check("t-touch-hit-branch", viewer.TouchGroupAni(1, 0) == 3,
                   $"pool1.grp0.ani={viewer.TouchGroupAni(1, 0)}（期望 3 = AVG_Hit）");
             if (viewer.TouchGroupForTest(1, 0))
             {
-                Check("t-touch-hit-plays", viewer.LastReactAnimation == "Hit",
-                      $"act='{viewer.LastReactAnimation}'（PlayAni ≤9 分支 = 固定常量 CHAR_HIT_NAME）");
+                Check("t-touch-hit-plays", viewer.LastReactAnimation == "AVG_Hit",
+                      $"act='{viewer.LastReactAnimation}'（PlayAni ≤9 分支 = CHAR_HIT_NAME，字面量槽 0x4f4f000#0xee0）");
                 Check("t-touch-hit-idle", viewer.LastIdleQueued && viewer.LastIdleMix > 0.01f,
                       $"queued={viewer.LastIdleQueued} mix={viewer.LastIdleMix:F3}");
                 /* 【2026-12-01 实机反馈 #2】表情 × 动作互斥：
@@ -732,7 +732,7 @@ public static class CgCharaViewerSmoke
                       $"空表情帧={missFrames}/12 守卫槽={viewer.EmoGuardSlotsOf(10001)}（emo7+Hit，0.07s 前不得摘附件）");
                 // 换一条 Hit 不会装回的表情（emo2）：整段 1s 都不得空
                 viewer.EmoteForTest(10001, 2);
-                viewer.SpineSAnim.state.SetAnimation(0, "Hit", false);
+                viewer.SpineSAnim.state.SetAnimation(0, "AVG_Hit", false);
                 int miss2 = 0;
                 for (int f = 0; f < 30; f++)
                 {
@@ -995,6 +995,51 @@ public static class CgCharaViewerSmoke
                 Check("v2-twins-route-right", viewer.LastEmoNpc == 10035
                       && viewer.TwinEmoOf(10035) > 0,
                       $"npc={viewer.LastEmoNpc} emoR={viewer.TwinEmoOf(10035)} frames={guard}");
+            }
+            /* ---- 13c) 2026-12-02 用户实机反馈 #5：无触摸数据角色的「点击 → 受击」入口
+             * touch.json 只覆盖 265 个角色：「敌人/换装」63 条里 52 条、「未归类」3/3 条没有行。
+             * 数据驱动版 PlayInteract 取不到池就直接 return → 实机"点了没反应"；11-22 那版对所有
+             * 角色兜底播 AVG_Hit，所以这批角色原本点一下会受击。恢复真值组合
+             * UI_Femdom.PlaySpineHit @0x22CF69C：PlayHit(false)=SetAnimation("AVG_Hit")
+             * → SetTimeScale(1) → ChangeEmo(7) → PlayIdle(add)。 */
+            viewer.SelectChar(10925);            // 法斯士兵怨灵：无 touch.json 行、骨架有 AVG_Hit
+            Check("v3-nohit-no-touch-data",
+                  viewer.SpineLoaded && viewer.SelectedId == 10925
+                  && viewer.TouchPoolCount(0) == 0 && viewer.TouchPoolCount(100) == 0,
+                  $"id={viewer.SelectedId} pool0={viewer.TouchPoolCount(0)} pool100={viewer.TouchPoolCount(100)}");
+            Check("v3-nohit-has-avghit", viewer.SpineHasAnimation("AVG_Hit"), "10925 骨架含 AVG_Hit");
+            {
+                var eB = UnionBoundsOf(viewer.SpineRoot);
+                string textBefore = viewer.LastTouchText;
+                bool clicked = eB.HasValue && viewer.TouchAt(eB.Value.center.x, eB.Value.center.y);
+                Check("v3-hit-fallback-plays", clicked && viewer.LastReactAnimation == "AVG_Hit",
+                      $"clicked={clicked} act='{viewer.LastReactAnimation}'");
+                Check("v3-hit-fallback-idle", viewer.LastIdleQueued,
+                      $"queued={viewer.LastIdleQueued} mix={viewer.LastIdleMix:F3}");
+                Check("v3-hit-fallback-emo", viewer.EmoOf(10925) == 7, $"emo={viewer.EmoOf(10925)}");
+                Check("v3-hit-fallback-no-bubble",
+                      !viewer.InteractActive && viewer.LastTouchText == textBefore,
+                      $"interact={viewer.InteractActive} text='{viewer.LastTouchText}'");
+                int guard3 = 0;
+                while (guard3 < 240
+                       && (viewer.SpineSAnim?.state?.GetCurrent(0)?.Animation?.Name ?? "") == "AVG_Hit")
+                { viewer.PumpTouchFrame(1f / 60f); guard3++; }
+                string afterHit = viewer.SpineSAnim?.state?.GetCurrent(0)?.Animation?.Name ?? "";
+                Check("v3-hit-fallback-return-idle", afterHit == "AVG_Idle",
+                      $"anim={afterHit} frames={guard3}（受击播完必须回待机，不能停在末帧）");
+            }
+            /* 无触摸数据 → 不参与破衣：一条 brk 行都没有的角色连点胸区 6 次也不许换皮肤
+             * （游戏里 brk 只来自 Interactive 行；敌人立绘若被 ApplyBreakClothIfDue 升档，
+             * 观感上是"点两下衣服没了"）。 */
+            viewer.SelectChar(10925);
+            {
+                int diffE = viewer.CurrentDiffForTest;
+                var chest = viewer.TouchZoneCenterForTest(1);
+                if (chest.HasValue)
+                    for (int i = 0; i < 6; i++) viewer.TouchAt(chest.Value.x, chest.Value.y);
+                Check("v3-nohit-no-break-cloth",
+                      diffE <= 0 || (chest.HasValue && viewer.CurrentDiffForTest == diffE),
+                      $"diff {diffE}→{viewer.CurrentDiffForTest} chest={chest.HasValue}");
             }
             viewer.SetIdleEnabledForTest(true);
             viewer.SelectChar(10001);            // 复位到 §14 期望的角色
