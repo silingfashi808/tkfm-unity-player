@@ -646,7 +646,8 @@ namespace TkfmPlayer
             breakFlashT = -1f;
             if (breakFlashGo != null) breakFlashGo.SetActive(false);
             if (breakFlashWhite != null) breakFlashWhite.color = new Color(1f, 1f, 1f, 0f);
-            if (breakFlashCum != null) breakFlashCum.color = new Color(1f, 1f, 1f, 0f);
+            if (breakFlashSmoke != null) breakFlashSmoke.color = new Color(1f, 1f, 1f, 0f);
+            if (breakFlashWater != null) breakFlashWater.color = new Color(1f, 1f, 1f, 0f);
             CloseVoicePage();
             HideTouchBubble();
         }
@@ -1032,28 +1033,30 @@ namespace TkfmPlayer
                 var sys = boot != null ? boot.Audio : null;
                 // 游戏 SE 0x85（点开衣装的音效）——本地没导出 se133 时静默（ResolveSfx 落空会刷日志）
                 if (sys != null && data.ResolveSfx("se133") != null) sys.PlaySfx("se133");
-                /* 【2026-12-01 实机反馈 #1】破衣升档要有一张「屏幕变白模拟射精」的素材。
-                 * 游戏里破衣本身只播 SE+点击特效（mSpineClickEff），没有全屏白浊；
-                 * 但解包资源里存在专用素材 EF_ScreenCum_001（1024²，ef37021/Cum 粒子用），
-                 * 本播放器按用户口径把它用作破衣升档的全屏演出：白底 0→峰值→0 的闪光
-                 * + screen_cum 贴图叠加（见 PlayBreakFlash）。只在真的升档时播（同档重复点不重播）。*/
+                /* 【2026-12-01 实机反馈 #1】破衣升档要有「屏幕变白 + 水珠附着」的全屏演出。
+                 * 游戏里这套效果是粒子叠出来的：ef61103 = Smoke(EF_ScreenSmoke_001)
+                 * + Water(EF_ScreenWater_001)（particles bundle），本播放器按同一套素材
+                 * 复刻三层（白闪 + 白雾 + 水珠，见 PlayBreakFlash 与 EnsureBreakFlash）。
+                 * 只在真的升档时播（同档重复点不重播）。*/
                 PlayBreakFlash(target);
             }
             breakClickCount -= add * BreakClothPerLevel;
         }
 
         /* ================================================================ 破衣闪屏（实机反馈 #1）
-         * 素材：gallery/ui/screen_cum.png = EF_ScreenCum_001 整张纹理（ETC1 RGB + _alpha 合成，
-         * 1024×1024；取证见 export_gallery_ui.py TEXTURE_TARGETS 注释）。
-         * 玩法口径（播放器侧新增，原作破衣只有 SE+点击粒子）：
+         * 素材（对应游戏 ef61103 的两层粒子，见 export_gallery_ui.py TEXTURE_TARGETS）：
+         *   screen_smoke.png = EF_ScreenSmoke_001 整张纹理（白雾，1024²）；
+         *   screen_water.png = EF_ScreenWater_001 整张纹理（稀疏水珠，1024²）。
+         * 玩法口径（播放器侧新增）：
          *   · 白底层：全屏白 Image，alpha 0 → 0.92（Lv1/2 0.78，Lv3 最高）→ 0，总时长 0.42s；
-         *   · 白浊层：screen_cum 贴图，中心放大 + 缓慢旋转，alpha 同步淡入淡出；
-         *   · 两层都 raycastTarget=false，不挡触摸；建在 ViewerRoot 最上层（sibling 最后）。
+         *   · 白雾层：整屏铺满，起得比闪白慢、退得最晚 —— "屏幕发白"的本体；
+         *   · 水珠层：不转不缩，淡入后挂在屏幕上，最后一起退；
+         *   · 三层都 raycastTarget=false，不挡触摸；建在 ViewerRoot 最上层（sibling 最后）。
          * Tick 在 TickTouch 里推进，与触摸时钟同源（冒烟可用 PumpTouchFrame 泵）。
          * 破衣闪屏只在「档位真的变化」时触发：同档继续点不会反复白屏。 */
         GameObject breakFlashGo;
-        Image breakFlashWhite, breakFlashCum;
-        RectTransform breakFlashCumRt;
+        Image breakFlashWhite, breakFlashSmoke, breakFlashWater;
+        RectTransform breakFlashSmokeRt, breakFlashWaterRt;
         float breakFlashT = -1f;          // <0 = 不在播
         float breakFlashDur = 0.42f;
         int breakFlashLevel = 1;
@@ -1093,31 +1096,39 @@ namespace TkfmPlayer
             breakFlashWhite.color = new Color(1f, 1f, 1f, 0f);
             breakFlashWhite.raycastTarget = false;
 
-            /* 水珠层（【2026-12-02 实机反馈 #1】）：
-             * 素材 = EF_ScreenWater_001（1024²，ETC1 RGB + _alpha 合成，uis.bundle）→
-             * gallery/ui/screen_water.png。它就是游戏里"屏幕被水打湿/挂水珠"的那张屏幕特效：
-             * RGB 近纯白、边缘压暗，alpha 只有 ~0.6% 的水珠（1024² 上 ~6.8k px，34 个连通块）。
-             * 叠在下面的全屏白底上 = 「屏幕变白 + 水珠附着」；旧版用的是 EF_ScreenCum_001
-             * （白浊飞溅），缺这条素材时回退它（老数据根只有 screen_cum.png 也不至于白屏）。 */
-            var dropGo = new GameObject("WaterDrops", typeof(RectTransform), typeof(Image));
-            dropGo.transform.SetParent(breakFlashGo.transform, false);
-            breakFlashCumRt = (RectTransform)dropGo.transform;
-            breakFlashCumRt.anchorMin = breakFlashCumRt.anchorMax = new Vector2(0.5f, 0.5f);
-            breakFlashCumRt.pivot = new Vector2(0.5f, 0.5f);
-            // 1024² 贴图铺满 720×1600 画布：长边比例 ~1.57 倍（1848），四角仍覆盖
-            breakFlashCumRt.sizeDelta = new Vector2(1850f, 1850f);
-            breakFlashCumRt.anchoredPosition = Vector2.zero;
-            breakFlashCum = dropGo.GetComponent<Image>();
-            var sp = LoadedSprite("screen_water");
-            BreakFlashLiquidSpriteKey = sp != null ? "screen_water" : "";
-            if (sp == null)
-            {
-                sp = LoadedSprite("screen_cum");
-                BreakFlashLiquidSpriteKey = sp != null ? "screen_cum" : "";
-            }
-            if (sp != null) { breakFlashCum.sprite = sp; breakFlashCum.preserveAspect = true; }
-            breakFlashCum.color = new Color(1f, 1f, 1f, 0f);
-            breakFlashCum.raycastTarget = false;
+            /* 【2026-12-02 实机反馈 #1 重做】游戏里这层不是一张图，是粒子特效叠出来的：
+             *   particles bundle 的 ef61103 = 子节点 Smoke(EF_ScreenSmoke_001)
+             *                                 + Water(EF_ScreenWater_001)
+             * （同类 ef62058 还多 Twinkle/EF_Water_002，ef37021 是 Cum 版，均不是"屏幕变白挂水珠"
+             *  这套口径。）所以这里照 ef61103 复刻两层：
+             *   · Smoke = gallery/ui/screen_smoke.png（1024²，白雾，整屏铺满）→ 屏幕发白的本体；
+             *   · Water = gallery/ui/screen_water.png（1024²，稀疏水珠 alpha）→ 附着在屏幕上。
+             * 下面那层纯白 Image 仍保留 = 闪白，三层合成就是"屏幕变白 + 水珠"。 */
+            var smokeGo = new GameObject("Smoke", typeof(RectTransform), typeof(Image));
+            smokeGo.transform.SetParent(breakFlashGo.transform, false);
+            breakFlashSmokeRt = (RectTransform)smokeGo.transform;
+            breakFlashSmokeRt.anchorMin = breakFlashSmokeRt.anchorMax = new Vector2(0.5f, 0.5f);
+            breakFlashSmokeRt.pivot = new Vector2(0.5f, 0.5f);
+            breakFlashSmokeRt.sizeDelta = new Vector2(1850f, 1850f);   // 1024² → 720×1600 画布留余量
+            breakFlashSmokeRt.anchoredPosition = Vector2.zero;
+            breakFlashSmoke = smokeGo.GetComponent<Image>();
+            var smokeSp = LoadedSprite("screen_smoke");
+            if (smokeSp != null) { breakFlashSmoke.sprite = smokeSp; breakFlashSmoke.preserveAspect = true; }
+            breakFlashSmoke.color = new Color(1f, 1f, 1f, 0f);
+            breakFlashSmoke.raycastTarget = false;
+
+            var waterGo = new GameObject("Water", typeof(RectTransform), typeof(Image));
+            waterGo.transform.SetParent(breakFlashGo.transform, false);
+            breakFlashWaterRt = (RectTransform)waterGo.transform;
+            breakFlashWaterRt.anchorMin = breakFlashWaterRt.anchorMax = new Vector2(0.5f, 0.5f);
+            breakFlashWaterRt.pivot = new Vector2(0.5f, 0.5f);
+            breakFlashWaterRt.sizeDelta = new Vector2(1850f, 1850f);
+            breakFlashWaterRt.anchoredPosition = Vector2.zero;
+            breakFlashWater = waterGo.GetComponent<Image>();
+            var waterSp = LoadedSprite("screen_water");
+            if (waterSp != null) { breakFlashWater.sprite = waterSp; breakFlashWater.preserveAspect = true; }
+            breakFlashWater.color = new Color(1f, 1f, 1f, 0f);
+            breakFlashWater.raycastTarget = false;
 
             breakFlashGo.SetActive(false);
         }
@@ -1135,19 +1146,30 @@ namespace TkfmPlayer
             else a = peak * (1f - Mathf.InverseLerp(0.36f, 1f, u));
             if (breakFlashWhite != null)
                 breakFlashWhite.color = new Color(1f, 1f, 1f, Mathf.Clamp01(a));
-            if (breakFlashCum != null)
+            if (breakFlashSmoke != null)
             {
-                /* 水珠层：比白底晚一点起、留在屏上更久（0→0.2 淡入，0.6→1 淡出）。
-                 * 「附着在屏幕上」= 不旋转、几乎不缩放（旧版给 Cum 飞溅层做了 1.12 倍放大
-                 * + 18° 旋转，水珠跟着转会像雨在斜着下，不像挂在屏幕上）。 */
-                float cu;
-                if (u < 0.2f) cu = Mathf.InverseLerp(0f, 0.2f, u);
-                else if (u < 0.6f) cu = 1f;
-                else cu = 1f - Mathf.InverseLerp(0.6f, 1f, u);
-                breakFlashCum.color = new Color(1f, 1f, 1f, Mathf.Clamp01(cu));
-                float s = Mathf.Lerp(1f, 1.03f, u);       // 极轻微推近，只是避免"死图"
-                breakFlashCumRt.localScale = new Vector3(s, s, 1f);
-                breakFlashCumRt.localRotation = Quaternion.identity;
+                /* 白雾层（ef61103 的 Smoke）：起得比闪白慢一拍、退得最晚 —— 它是"屏幕发白"
+                 * 的本体，闪白只是那一"啪"。0→0.18 淡入到 0.95，0.18→0.62 保持，之后退出。 */
+                float su;
+                if (u < 0.18f) su = Mathf.InverseLerp(0f, 0.18f, u);
+                else if (u < 0.62f) su = 1f;
+                else su = 1f - Mathf.InverseLerp(0.62f, 1f, u);
+                breakFlashSmoke.color = new Color(1f, 1f, 1f, Mathf.Clamp01(su) * 0.95f);
+                float ss = Mathf.Lerp(1f, 1.06f, u);      // 极轻微外扩，避免"死图"
+                breakFlashSmokeRt.localScale = new Vector3(ss, ss, 1f);
+            }
+            if (breakFlashWater != null)
+            {
+                /* 水珠层（ef61103 的 Water）：挂上去就不动 —— 不旋转、缩放基本不变，
+                 * 只做透明度淡入淡出（0→0.22 进，0.22→0.7 停，0.7→1 退）。 */
+                float wu;
+                if (u < 0.22f) wu = Mathf.InverseLerp(0f, 0.22f, u);
+                else if (u < 0.7f) wu = 1f;
+                else wu = 1f - Mathf.InverseLerp(0.7f, 1f, u);
+                breakFlashWater.color = new Color(1f, 1f, 1f, Mathf.Clamp01(wu));
+                float ws = Mathf.Lerp(1f, 1.02f, u);
+                breakFlashWaterRt.localScale = new Vector3(ws, ws, 1f);
+                breakFlashWaterRt.localRotation = Quaternion.identity;
             }
         }
 
@@ -1160,7 +1182,8 @@ namespace TkfmPlayer
                 breakFlashT = -1f;
                 breakFlashGo.SetActive(false);
                 if (breakFlashWhite != null) breakFlashWhite.color = new Color(1f, 1f, 1f, 0f);
-                if (breakFlashCum != null) breakFlashCum.color = new Color(1f, 1f, 1f, 0f);
+                if (breakFlashSmoke != null) breakFlashSmoke.color = new Color(1f, 1f, 1f, 0f);
+                if (breakFlashWater != null) breakFlashWater.color = new Color(1f, 1f, 1f, 0f);
                 return;
             }
             ApplyBreakFlashFrame(breakFlashT);
@@ -1170,12 +1193,17 @@ namespace TkfmPlayer
         public bool BreakFlashPlaying => breakFlashT >= 0f && breakFlashGo != null && breakFlashGo.activeSelf;
         /// <summary>破衣闪屏白底层当前 alpha（冒烟断言）。</summary>
         public float BreakFlashWhiteAlpha => breakFlashWhite != null ? breakFlashWhite.color.a : 0f;
-        /// <summary>破衣闪屏白浊层当前 alpha（冒烟断言）。</summary>
-        public float BreakFlashCumAlpha => breakFlashCum != null ? breakFlashCum.color.a : 0f;
-        /// <summary>破衣闪屏水珠层 sprite 是否装载成功（screen_water，回退 screen_cum）。</summary>
-        public bool BreakFlashHasSprite => breakFlashCum != null && breakFlashCum.sprite != null;
-        /// <summary>破衣水珠层用的素材 key（"screen_water" = EF_ScreenWater_001；"screen_cum" = 旧回退）。</summary>
-        public string BreakFlashLiquidSpriteKey { get; private set; } = "";
+        /// <summary>破衣闪屏「雾+水」两层里较大的 alpha（冒烟沿用旧名，断言峰值/收尾）。</summary>
+        public float BreakFlashCumAlpha => Mathf.Max(
+            breakFlashSmoke != null ? breakFlashSmoke.color.a : 0f,
+            breakFlashWater != null ? breakFlashWater.color.a : 0f);
+        /// <summary>两层素材（screen_smoke / screen_water）是否都装载成功。</summary>
+        public bool BreakFlashHasSprite => breakFlashSmoke != null && breakFlashSmoke.sprite != null
+                                        && breakFlashWater != null && breakFlashWater.sprite != null;
+        /// <summary>雾层的 alpha（探针可用）。</summary>
+        public float BreakFlashSmokeAlpha => breakFlashSmoke != null ? breakFlashSmoke.color.a : 0f;
+        /// <summary>水珠层的 alpha（探针可用）。</summary>
+        public float BreakFlashWaterAlpha => breakFlashWater != null ? breakFlashWater.color.a : 0f;
 
         // 待机（UI_ChaInfo.Update / PlayDefaultInteract）：counter<0 不计，超时抽 touchID=100
         /* 【2026-12-01 用户反馈 #3】语音页打开时**禁止待机自动播报**：

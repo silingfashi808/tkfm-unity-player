@@ -896,6 +896,12 @@ namespace TkfmPlayer
             if (a?.SAnim?.skeleton == null) return;    // 与旧实现同一短路（nowEmoID 不动）
             HideNonDefaultEmoInto(a.SAnim, a.emoSlot, a.blushSlot, a.emoExtra);
             a.nowEmoID = 0;
+            /* 【2026-12-02 实机反馈 #2 续】装载期就把「默认表情组（emo 0）」挂上守卫：
+             * 部分骨架（10057 煌星 妲丝艾菲娜）的 AVG_Idle 带 Emo_ 槽的 AttachmentTimeline，
+             * 关键帧前半段是 null → 进页面后到动画后段之前，脸上根本没有表情。
+             * 真值 GSpineMgr.CreateSpineChar 在 PlayIdle 之后才建表情字典、随后每帧按字典
+             * 装附件，所以那一帧之前的空白在游戏里不存在。这里等价：先记下可见槽 → 每帧装回。 */
+            RebuildEmoGuard(a.SAnim);
         }
 
         /* 2026-11-28 参数化核心：目标骨架 + 目标槽位表（主骨 emoSlot/blushSlot/emoExtra，
@@ -1003,40 +1009,55 @@ namespace TkfmPlayer
             /* 【2026-12-01 实机反馈 #2】记下本组「可见槽」→ 交给 UpdateComplete 守卫。
              * 动作动画的 AttachmentTimeline 会在 Apply 时把附件摘成 null（见字段注释），
              * 守卫在每次 Apply 之后立刻装回，渲染前不存在空白帧。
-             * 【2026-12-02 实机反馈 #2 续】守卫存的不再只是槽号，而是**槽号 → 附件名**：
-             * 10057（煌星 妲丝艾菲娜）的 Emo_02..Emo_08 在 skeleton 里 SlotData.AttachmentName
-             * 全是 null（附件只在 skin 里），旧守卫用 slot.Data.AttachmentName 反查 → null →
-             * 每帧把附件又写回 null，表现为"一摸表情就没了"。见 DesiredAttachmentName。 */
+             * 【2026-12-02 实机反馈 #2 续】守卫内容改成「按 A>0 现扫」+ 名字三选一解析
+             * （setup 名 → 槽名 → 当前附件名，且必须能在当前皮肤/默认皮肤里查到）：
+             * 10057 的 Emo_02..08 在 skeleton 里 SlotData.AttachmentName 全是 null（附件只在
+             * skin 里、名字与槽名一致），旧守卫用 slot.Data.AttachmentName 反查 → null →
+             * 每帧把附件又写回 null，表现为"一摸表情就没了"。见 ResolveEmoAttachmentName。 */
+            RebuildEmoGuard(sa);
+        }
+
+        /// <summary>按「当前可见（A>0）的 Emo_/Blush_ 槽」重建守卫表。装载 / 换肤 / 换表情后都要重跑。</summary>
+        public void RefreshEmoGuard(int actorIdx)
+        {
+            var a = InRange(actorIdx);
+            if (a?.SAnim != null) RebuildEmoGuard(a.SAnim);
+        }
+
+        void RebuildEmoGuard(SkeletonAnimation sa)
+        {
+            if (sa?.skeleton == null) return;
+            var sk = sa.skeleton;
+            var slots = sk.Slots;
             var guard = new Dictionary<int, string>();
-            guard[nb] = DesiredAttachmentName(sa.skeleton, nb);
-            if (blushSlot.TryGetValue(emoID, out int gbl) && !closeBlush)
-                guard[gbl] = DesiredAttachmentName(sa.skeleton, gbl);
-            if (emoExtra.TryGetValue(emoID, out var gex))
-                foreach (var k in gex) guard[k] = DesiredAttachmentName(sa.skeleton, k);
+            for (int i = 0; i < slots.Count; i++)
+            {
+                var s = slots.Items[i];
+                if (s.A <= 0.01f) continue;                    // 只守可见槽
+                string n = s.Data.Name ?? "";
+                if (!n.StartsWith("Emo_", StringComparison.Ordinal)
+                    && !n.StartsWith("Blush_", StringComparison.Ordinal)) continue;
+                string name = ResolveEmoAttachmentName(sk, i);
+                if (!string.IsNullOrEmpty(name)) guard[i] = name;
+            }
             emoGuard[sa] = guard;
             EnsureEmoGuardHook(sa);
         }
 
-        /* 槽的「期望附件名」：优先当前附件名（皮肤已应用后的真值）→ SlotData 的 setup 名 →
-         * 当前皮肤/默认皮肤里该槽的附件名。10057 的 Emo 附件属于第三种（setup 为 null）。 */
-        string DesiredAttachmentName(Skeleton sk, int slotIndex)
+        /* 表情槽的「可解析附件名」：setup 名 → 槽名 → 当前附件名，且必须真能查到附件。
+         * 三选一都查不到就返回 null（调用方据此跳过，绝不写 null —— 写 null 正是
+         * 10057 表情消失、以及换肤时成片部件消失的元凶）。 */
+        string ResolveEmoAttachmentName(Skeleton sk, int slotIndex)
         {
             if (sk?.Slots == null || slotIndex < 0 || slotIndex >= sk.Slots.Count) return null;
             var slot = sk.Slots.Items[slotIndex];
-            if (slot?.Attachment != null && !string.IsNullOrEmpty(slot.Attachment.Name))
-                return slot.Attachment.Name;
-            string setup = slot?.Data?.AttachmentName;
-            if (!string.IsNullOrEmpty(setup)) return setup;
-            string fromSkin = FindSkinAttachmentName(sk.Skin, slotIndex);
-            return fromSkin ?? FindSkinAttachmentName(sk.Data?.DefaultSkin, slotIndex);
-        }
-
-        static string FindSkinAttachmentName(Skin skin, int slotIndex)
-        {
-            if (skin == null) return null;
-            foreach (var e in skin.GetAttachments())
-                if (e.SlotIndex == slotIndex && e.Attachment != null && !string.IsNullOrEmpty(e.Name))
-                    return e.Name;
+            string setup = slot.Data?.AttachmentName;
+            if (!string.IsNullOrEmpty(setup) && sk.GetAttachment(slotIndex, setup) != null) return setup;
+            string slotName = slot.Data?.Name;
+            if (!string.IsNullOrEmpty(slotName) && sk.GetAttachment(slotIndex, slotName) != null) return slotName;
+            var cur = slot.Attachment;
+            if (cur != null && !string.IsNullOrEmpty(cur.Name) && sk.GetAttachment(slotIndex, cur.Name) != null)
+                return cur.Name;
             return null;
         }
 
@@ -1053,7 +1074,8 @@ namespace TkfmPlayer
             if (sa != null) RestoreEmoGuard(sa);
         }
 
-        /// <summary>把当前表情组可见槽的附件装回（动作动画 Apply 之后调用）。</summary>
+        /// <summary>把当前表情组可见槽的附件装回（动作动画 Apply 之后调用）。
+        /// 名字解析不到 / 换肤后新皮肤里没有这个名字 → **跳过，不写 null**。</summary>
         void RestoreEmoGuard(SkeletonAnimation sa)
         {
             if (!emoGuard.TryGetValue(sa, out var guard) || guard == null) return;
@@ -1065,8 +1087,15 @@ namespace TkfmPlayer
                 int idx = kv.Key;
                 if (idx < 0 || idx >= slots.Count) continue;
                 string attName = kv.Value;
-                var want = string.IsNullOrEmpty(attName) ? null : sk.GetAttachment(idx, attName);
-                if (!ReferenceEquals(slots.Items[idx].Attachment, want)) slots.Items[idx].Attachment = want;
+                if (string.IsNullOrEmpty(attName)) continue;
+                /* 只在动画把附件摘成 null 时补回去（不要抢动画自己的选择）：
+                 * 有的骨架（10057）AVG_Idle 会把 Emo_00 槽换成别的附件，
+                 * 强行写回固定名字反而会盖掉动画表情。 */
+                var slot = slots.Items[idx];
+                if (slot.Attachment != null) continue;
+                var want = sk.GetAttachment(idx, attName);
+                if (want == null) continue;           // 换肤后该名字不在了：留给 RebuildEmoGuard 重算
+                slot.Attachment = want;
             }
         }
 
@@ -1277,6 +1306,9 @@ namespace TkfmPlayer
                 sk.SetSkin(skin);
                 for (int i = 0; i < sk.Slots.Count; i++) SetupAttachment(a, i);
                 a.SAnim.state.Apply(sk);
+                /* 换肤后表情槽的附件名可能变了（如 10057 的 Emo_00 只在 Lv1..3 里）——
+                 * 重算守卫，保证当前表情在新皮肤下依然每帧装得回来。 */
+                RebuildEmoGuard(a.SAnim);
                 // 【B2】换肤（Lv3 会装 Mosaic 网格）生效后统一重跑 censor 清理。
                 // 仅主骨需要：op19 不换副骨皮肤（副骨只待机），且此处无 GameObject 激活
                 //（OnEnable 灌回只会发生在显示期入口，那里走 ReapplyCensorStripAll）。
@@ -1291,13 +1323,24 @@ namespace TkfmPlayer
         void SetupAttachment(CgActor a, int slotIndex) => SetupAttachmentOn(a.SAnim, slotIndex);
 
         /// <summary>按目标骨架装回 setup 附件（ChangeEmo / EmoteOn 共用；副骨也能装）。
-        /// 【2026-12-02】附件名走 DesiredAttachmentName：10057 这类骨架的 Emo 槽
-        /// SlotData.AttachmentName 为 null（附件只在 skin 里），旧的直读会装成 null。</summary>
+        /// 【2026-12-02 回退】附件名必须用 **setup 名**（与皮肤无关）：
+        /// 上一版优先取「槽当前附件名」，SetCharSkin 换肤后那个名字还是旧皮肤的（如
+        /// BodyU_Lv1_1），在新皮肤里查不到 → 写成 null → 破衣/换装时成片部件消失；
+        /// 再触发一次时槽已是 null，回落到 setup 名才正常 —— 就是那个"复合 bug"。
+        /// 10057 那种 setup 名为 null 的表情槽单独兜底：按槽名去皮肤里找（Emo_05 等）。</summary>
         void SetupAttachmentOn(SkeletonAnimation sa, int slotIndex)
         {
             var sk = sa.skeleton;
             var slot = sk.Slots.Items[slotIndex];
-            var att = DesiredAttachmentName(sk, slotIndex);
+            var att = slot.Data.AttachmentName;
+            if (string.IsNullOrEmpty(att))
+            {
+                string n = slot.Data.Name ?? "";
+                if ((n.StartsWith("Emo_", StringComparison.Ordinal)
+                     || n.StartsWith("Blush_", StringComparison.Ordinal))
+                    && sk.GetAttachment(slotIndex, n) != null)
+                    att = n;
+            }
             slot.Attachment = string.IsNullOrEmpty(att) ? null : sk.GetAttachment(slotIndex, att);
         }
 

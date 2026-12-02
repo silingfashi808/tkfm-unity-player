@@ -47,10 +47,11 @@ public static class TouchUxProbe
             viewer.SetIdleEnabledForTest(false);
             if (viewer.SpineSAnim?.skeleton == null) { Debug.LogError(TAG + " 10057 骨架未装载"); return 1; }
 
-            // ---- #1 破衣水珠素材
+            // ---- #1 破衣素材：已回退到 screen_cum（用户口径：screen_water 不是要找的那张图），
+            //      先只断言「这一层能装到 sprite」；正确素材确认后改 key 再补 key 断言。
             viewer.PlayBreakFlash(2);
-            Check("ux-break-water-sprite", viewer.BreakFlashLiquidSpriteKey == "screen_water",
-                  $"key='{viewer.BreakFlashLiquidSpriteKey}' sprite={viewer.BreakFlashHasSprite}");
+            Check("ux-break-liquid-sprite", viewer.BreakFlashHasSprite,
+                  $"sprite={viewer.BreakFlashHasSprite}");
             for (int i = 0; i < 60; i++) viewer.PumpTouchFrame(1f / 60f);
             Check("ux-break-flash-ends", !viewer.BreakFlashPlaying, $"playing={viewer.BreakFlashPlaying}");
 

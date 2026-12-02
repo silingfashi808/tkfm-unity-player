@@ -102,13 +102,12 @@ namespace TkfmPlayer
         public const string CategoryUnclassified = "unclassified";
         static readonly string[] CategoryOrder =
             { CategoryAll, CategorySolo, CategoryEnemy, CategoryTwins, CategoryUnclassified };
-        /* 【2026-12-02 实机反馈 #4】顶部分类标签只留文字、且要短：
-         *   原先「敌人/换装 88」这类"名字+条数"在 5 等分槽（step≈129.6、Text 宽 119.6）里
-         *   放不下（5+1 字 ≈ 160px），会压到隔壁标签上；现在条数只在「筛选与搜索」弹窗的
-         *   分类节显示（BuildIconSection 的 lab.text = "名字\n条数"，那里有 116×64 两行位），
-         *   顶部只显示 2~3 字的名字。 */
+        /* 【2026-12-02 实机反馈 #4】顶部分类标签只留文字（条数只在「筛选与搜索」弹窗的
+         * 分类节显示：BuildIconSection 的 lab.text = "名字\n条数"，那里有 116×64 两行位）。
+         * 名字沿用游戏原文「敌人/换装」——用户口径：宁可文字多出去一点，也不改文案；
+         * 标签 Text 已设 horizontalOverflow=Overflow（单行居中，不折行、不缩字）。 */
         static readonly string[] CategoryLabel =
-            { "全部", "单人", "敌人", "双人", "未归类" };
+            { "全部", "单人", "敌人/换装", "双人", "未归类" };
 
         // 弹窗里的一枚筛选按钮（职业/属性 = 菱形图标，稀有度 = 字样按钮）——CgGallery.DlgToggle 同款
         class DlgToggle
