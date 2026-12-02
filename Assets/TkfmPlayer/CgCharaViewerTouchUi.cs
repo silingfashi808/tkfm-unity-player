@@ -1026,14 +1026,25 @@ namespace TkfmPlayer
         GameObject touchBubble;
         Text touchBubbleText;
         CanvasGroup touchBubbleGroup;
+        // 原版对白字体 NotoSansCJKtc-Medium（Resources/Fonts，与 UI_Avg/图鉴卡同一支）。
+        // 气泡此前用系统 UI 字体（雅黑/MiSans），字面与行高都和游戏截图对不上。
+        Font talkFont;
 
         // 设计稿换算 + 气泡版式常量（全部由上面真值直接乘出来，改版式只改这里）
         const float UiSX = 720f / 1242f;                       // 0.5797
         const float UiSY = 1600f / 2688f;                      // 0.5952
         const float TalkWidth = 800f * UiSX;                   // 463.8
         const float TalkTopY = -340f * UiSY;                   // -202.4（顶边距画布中心）
-        const int TalkPadL = 34, TalkPadR = 17, TalkPadT = 24, TalkPadB = 54;  // 58/30/40/90 × 换算
-        const int TalkFontSize = 21;                           // 36 × UiSY
+        /* 【2026-12-02 实机反馈 #4 定稿：字号/行距/内边距按游戏截图反推】
+         * 真值 Text = 字号 36 + localScale 1.2（UI_ChaInfo Talk/Text 序列化）→ 有效 43.2 设计px，
+         * 本页 x 换算 = 43.2 × 0.5797 ≈ 25。原实现只用了 36（21px）且字体是系统雅黑，
+         * 所以字明显偏小、行距也被雅黑的行高带偏。
+         * 纵向内边距不再照抄 prefab 的 40/90：把 863×1920 截图按“名条 328 设计宽”定标后，
+         * 两行气泡 543×133px、文字块 69px、上下留白各约 32px —— 反推画布为 T14/B37
+         * （prefab 的 40/90 会把两行气泡撑到 ~150px，比游戏高 20%+）。
+         * 横向 L58/R30 与截图一致（文字左缘距气泡可见左缘 37px）。 */
+        const int TalkPadL = 34, TalkPadR = 17, TalkPadT = 14, TalkPadB = 37;
+        const int TalkFontSize = 25;                           // 36×1.2×0.5797 ≈ 25
         /* 【2026-12-01 气泡口径（对照用户实机截图定稿）】
          * 用 863×1920 截图量出来：气泡宽 548/863、高 133/1920（单行）→ 换算设计稿
          * ≈800×186，而 UIBak_048 的原始尺寸是 436×200、m_Border=(218,128,215,71)。
@@ -1083,7 +1094,8 @@ namespace TkfmPlayer
 
             // 文本按游戏内边距四边拉伸（不用 LayoutGroup：CSF 算出的高度会小于九宫格上下
             // 边距之和 —— 单行 21px 时只有 ~103px，而上下边距 41+74=115，气泡尾巴会被压扁）。
-            touchBubbleText = NewText("Text", touchBubble.transform, font, TalkFontSize,
+            if (talkFont == null) talkFont = CgPlayerBootstrap.LoadDialogueFont();
+            touchBubbleText = NewText("Text", touchBubble.transform, talkFont, TalkFontSize,
                                       TalkTextColor, TextAnchor.UpperLeft);
             touchBubbleText.lineSpacing = 1f;
             var trt = (RectTransform)touchBubbleText.transform;
@@ -1135,7 +1147,7 @@ namespace TkfmPlayer
             nsh.effectDistance = new Vector2(0f, -2f * UiSY);
             nsh.useGraphicAlpha = true;
 
-            namePlateText = NewText("Text", namePlate.transform, LoadHeavyFont(), NamePlateFontSize,
+            namePlateText = NewText("Text", namePlate.transform, talkFont, NamePlateFontSize,
                                     Color.white, TextAnchor.MiddleLeft);
             namePlateText.horizontalOverflow = HorizontalWrapMode.Overflow;
             namePlateText.verticalOverflow = VerticalWrapMode.Truncate;
@@ -1193,11 +1205,30 @@ namespace TkfmPlayer
             // 高度 = 文本首选高 + 内外边距，下限取素材设计高（200×0.595=119，保证九宫格
             // 上下饰件不被压扁；游戏里单行气泡的实拍高度就是 199 设计px）。
             // 名条在气泡外，**不参与**正文排版与高度计算。
-            float h = Mathf.Max(TalkMinH, touchBubbleText.preferredHeight + TalkPadT + TalkPadB);
+            /* 【2026-12-02 实机反馈 #4 根因】不能直接读 Text.preferredHeight：
+             * 气泡此时还没 SetActive(true)，Text 的 rect 宽还是 0/旧值，Wrap 下它按
+             * “一行”返回高度（实测两行文本也只给 ~36px）→ 气泡永远是 119 最小高、
+             * 第二行被挤到气泡外。这里用 TextGenerator 按**固定内宽**算折行高度，
+             * 与激活状态无关。 */
+            float innerW = TalkWidth - TalkPadL - TalkPadR;
+            float prefH = PreferredTextHeight(touchBubbleText, text, innerW);
+            float h = Mathf.Max(TalkMinH, prefH + TalkPadT + TalkPadB);
             rt.sizeDelta = new Vector2(TalkWidth, h);
             touchBubble.SetActive(true);
             touchBubbleGroup.alpha = 1f;
             LayoutRebuilder.ForceRebuildLayoutImmediate(rt);
+        }
+
+        /// <summary>按指定宽度算 Text 的折行高度（不依赖节点是否激活 / 当前 rect 宽）。</summary>
+        static float PreferredTextHeight(Text t, string s, float width)
+        {
+            if (t == null) return 0f;
+            var settings = t.GetGenerationSettings(new Vector2(Mathf.Max(1f, width), 0f));
+            settings.horizontalOverflow = HorizontalWrapMode.Wrap;
+            settings.verticalOverflow = VerticalWrapMode.Overflow;
+            settings.lineSpacing = t.lineSpacing;
+            return t.cachedTextGeneratorForLayout.GetPreferredHeight(s ?? "", settings)
+                   / Mathf.Max(0.0001f, t.pixelsPerUnit);
         }
 
         void HideTouchBubble()
@@ -1221,6 +1252,13 @@ namespace TkfmPlayer
         /// <summary>名条文字首选宽（Canvas 单位）；0 = 字体/文本未就绪（自适应会失效）。冒烟用。</summary>
         public float TouchBubbleNameTextWidth
             => namePlateText != null ? namePlateText.preferredWidth : 0f;
+
+        /// <summary>气泡正文字体名/字号/当前高度（冒烟用：必须是原版 Noto、25 号、两行约 123）。</summary>
+        public string TouchBubbleFontName => touchBubbleText != null && touchBubbleText.font != null
+            ? touchBubbleText.font.name : "";
+        public int TouchBubbleFontSize => touchBubbleText != null ? touchBubbleText.fontSize : 0;
+        public float TouchBubbleHeight => touchBubble != null
+            ? ((RectTransform)touchBubble.transform).sizeDelta.y : 0f;
 
         // BtnTalk 等价（UI_ChaInfo.ClickedTalk @0x21E91E4 → UpdateTalkIcon @0x21E3A6C）：
         // 翻转「台词显示」开关 → Talk 图标换 UIicon_120/121 + 气泡父节点 SetActive。

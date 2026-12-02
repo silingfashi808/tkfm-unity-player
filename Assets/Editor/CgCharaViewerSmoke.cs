@@ -974,6 +974,15 @@ public static class CgCharaViewerSmoke
                       $"size={nps.x:F1}x{nps.y:F1}（真值 ≥190.1×38.1） y={viewer.TouchBubbleNamePlateY:F1}（>0 = 在气泡上方）");
                 Check("v2-twins-nameplate-textwidth", viewer.TouchBubbleNameTextWidth > 1f,
                       $"preferredWidth={viewer.TouchBubbleNameTextWidth:F1}（>0 才能按 CSF 向右扩）");
+                /* 【2026-12-02 实机反馈 #4】气泡正文：原版 Noto Medium、有效字号 36×1.2，
+                 * 两行文本高度应落在 118..132（截图反推 123）。旧实现是雅黑 21 号。 */
+                Check("t-talk-font-noto", viewer.TouchBubbleFontName.Contains("NotoSansCJK"),
+                      $"font='{viewer.TouchBubbleFontName}'");
+                Check("t-talk-font-size", viewer.TouchBubbleFontSize == 25,
+                      $"size={viewer.TouchBubbleFontSize}");
+                Check("t-talk-two-line-height",
+                      viewer.TouchBubbleHeight > 116f && viewer.TouchBubbleHeight < 134f,
+                      $"h={viewer.TouchBubbleHeight:F1}（两行；min 119，文字 66.7）");
                 var twinTalkShot = "D:/Unity/exp/out/chara_smoke/chara_talk_twins.png";
                 Check("v2-twins-nameplate-capture",
                       viewer.CapturePng(twinTalkShot) && File.Exists(twinTalkShot), twinTalkShot);
