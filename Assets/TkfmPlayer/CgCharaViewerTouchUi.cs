@@ -1113,8 +1113,15 @@ namespace TkfmPlayer
             nrt.anchoredPosition = new Vector2(NamePlateX, NamePlateY);
             var nimg = namePlate.GetComponent<Image>();
             // 渐变烘进 48×48 原图（与语音行同一套 GradientSprite；边距用真值 23）
-            nimg.sprite = GradientSprite("name_plate", NamePlateGradLeft, NamePlateGradRight,
-                                         new Vector4(23f, 23f, 23f, 23f));
+            var plateSprite = GradientSprite("name_plate", NamePlateGradLeft, NamePlateGradRight,
+                                             new Vector4(23f, 23f, 23f, 23f));
+            /* 老数据根兜底：name_plate.png 是 2026-12-02 新增的种子文件，只换 APK 不重跑
+             * 导入管线的设备上还没有它；dlg_soft.png 是同一张 UIbak_039（11-08 起就在），
+             * 用同一套渐变+边距重建即可，避免升级后名条变纯白块。 */
+            if (plateSprite == null)
+                plateSprite = GradientSprite("dlg_soft", NamePlateGradLeft, NamePlateGradRight,
+                                             new Vector4(23f, 23f, 23f, 23f));
+            nimg.sprite = plateSprite;
             if (nimg.sprite != null)
             {
                 nimg.type = Image.Type.Sliced;
