@@ -1095,25 +1095,62 @@ namespace TkfmPlayer
             touchBubbleGroup.blocksRaycasts = false;
             touchBubble.SetActive(false);
 
-            /* 【2026-12-01 双人模式】真值 UI_SpineChar.PlayInteractText @0x244A6CC：
-             * 双人（mMultiTalkGrp 分支）会把 GData.GetCharName(talkerID) 写进 mMultiTalkName，
-             * 即气泡上多一行**说话者名字**；单人分支没有这行。这里在气泡内侧左上角补一行
-             * （18 号，紫灰偏亮），有名字时正文整体下移，高度一起算进去。 */
-            bubbleSpeaker = NewText("Speaker", touchBubble.transform, LoadHeavyFont(), 18,
-                                    TalkSpeakerColor, TextAnchor.MiddleLeft);
-            var srt = (RectTransform)bubbleSpeaker.transform;
-            srt.anchorMin = new Vector2(0f, 1f); srt.anchorMax = new Vector2(1f, 1f);
-            srt.pivot = new Vector2(0.5f, 1f);
-            srt.offsetMin = new Vector2(TalkPadL, 0f);
-            srt.offsetMax = new Vector2(-TalkPadR, -TalkPadT + 2f);
-            srt.sizeDelta = new Vector2(srt.sizeDelta.x, TalkSpeakerH);
-            bubbleSpeaker.gameObject.SetActive(false);
+            /* 【2026-12-02 双人说话者名条（实机反馈 #3）】
+             * 真值（uis.bundle `UI_Main/Top/TalkName/Name` 序列化，见 work/tmp/main_talkname.txt）：
+             *   Name = UISprite `UIbak_039`（48×48，m_Border=23/23/23/23，Sliced）
+             *          + UIEffect.GradientColor（横向：左 #FD5392 → 右 #F86F64）
+             *          尺寸 328×64；子 Text 288×54、字号 36、白字、MiddleLeft。
+             * 位置（对照用户 863×1920 截图量得，换算 1242 设计稿）：
+             *   气泡左缘 +55px、底边在气泡顶边上方 6px —— 即**独立一块牌子贴在气泡左上外**，
+             *   不参与气泡高度、也不占正文行。
+             * 旧实现把它当成气泡内的一行紫灰字（18 号），与游戏截图不符，已整体替换。 */
+            namePlate = new GameObject("NamePlate", typeof(RectTransform), typeof(Image));
+            namePlate.transform.SetParent(touchBubble.transform, false);
+            var nrt = (RectTransform)namePlate.transform;
+            nrt.anchorMin = nrt.anchorMax = new Vector2(0f, 1f);   // 气泡左上角
+            nrt.pivot = new Vector2(0f, 0f);                       // 以底边定位（向上长）
+            nrt.sizeDelta = new Vector2(NamePlateW, NamePlateH);
+            nrt.anchoredPosition = new Vector2(NamePlateX, NamePlateY);
+            var nimg = namePlate.GetComponent<Image>();
+            // 渐变烘进 48×48 原图（与语音行同一套 GradientSprite；边距用真值 23）
+            nimg.sprite = GradientSprite("name_plate", NamePlateGradLeft, NamePlateGradRight,
+                                         new Vector4(23f, 23f, 23f, 23f));
+            if (nimg.sprite != null)
+            {
+                nimg.type = Image.Type.Sliced;
+                nimg.pixelsPerUnitMultiplier = UiSliceMul;
+            }
+            nimg.raycastTarget = false;
+            NamePlateSpriteKey = nimg.sprite != null ? "name_plate" : "";
+            // 真值 Name 节点还挂了一颗 Shadow：色 #4F4B71 @0.706、偏移 (0,-2) 设计px。
+            var nsh = namePlate.AddComponent<Shadow>();
+            nsh.effectColor = new Color(0.310f, 0.294f, 0.443f, 0.706f);
+            nsh.effectDistance = new Vector2(0f, -2f * UiSY);
+            nsh.useGraphicAlpha = true;
+
+            namePlateText = NewText("Text", namePlate.transform, LoadHeavyFont(), NamePlateFontSize,
+                                    Color.white, TextAnchor.MiddleLeft);
+            namePlateText.horizontalOverflow = HorizontalWrapMode.Overflow;
+            namePlateText.verticalOverflow = VerticalWrapMode.Truncate;
+            var ntrt = (RectTransform)namePlateText.transform;
+            ntrt.anchorMin = Vector2.zero; ntrt.anchorMax = Vector2.one;
+            ntrt.offsetMin = new Vector2(NamePlatePadX, 0f);
+            ntrt.offsetMax = new Vector2(-NamePlatePadX, 0f);
+            namePlate.SetActive(false);
         }
 
-        // 双人气泡的说话者行高（设计 30 × 0.595 ≈ 18）
-        const float TalkSpeakerH = 18f;
-        static readonly Color TalkSpeakerColor = new Color(0.478f, 0.412f, 0.757f, 1f);  // #7A69C1
-        Text bubbleSpeaker;
+        // ---- 双人说话者名条（游戏真值 × 本页换算，见 EnsureTouchBubble 注释）
+        const float NamePlateW = 328f * UiSX;          // 190.1
+        const float NamePlateH = 64f * UiSY;           // 38.1
+        const float NamePlateX = 55f * UiSX;           // 31.9（气泡左缘内缩）
+        const float NamePlateY = 6f * UiSY;            // 3.6（底边在气泡顶边上方）
+        const float NamePlatePadX = 20f * UiSX;        // 11.6
+        const int NamePlateFontSize = 21;              // 36 × UiSY
+        static readonly Color NamePlateGradLeft = new Color(0.992f, 0.325f, 0.573f, 1f);   // #FD5392
+        static readonly Color NamePlateGradRight = new Color(0.973f, 0.435f, 0.392f, 1f);  // #F86F64
+        GameObject namePlate;
+        Text namePlateText;
+        public string NamePlateSpriteKey { get; private set; } = "";
 
         // 成员显示名（双人成员 id 在 chars[] 里时用它，否则退回网格条目的全名）
         string SpeakerNameOf(int npcID)
@@ -1132,19 +1169,24 @@ namespace TkfmPlayer
             if (!talkVisible) return;          // BtnTalk 关掉气泡 → 只播动作/语音
             touchBubbleText.text = text;
             bool withName = IsTwinsMode && talker > 0;
-            if (bubbleSpeaker != null)
+            if (namePlate != null)
             {
-                bubbleSpeaker.gameObject.SetActive(withName);
-                if (withName) bubbleSpeaker.text = SpeakerNameOf(talker);
+                namePlate.SetActive(withName);
+                if (withName)
+                {
+                    namePlateText.text = SpeakerNameOf(talker);
+                    // 游戏里 Name 节点是 CSF(HorizontalFit=PreferredSize)：328 只是最小宽，
+                    // 名字更长时向右长（pivot 在左下，所以只往右扩，不挪左缘）。
+                    float need = namePlateText.preferredWidth + NamePlatePadX * 2f;
+                    var nr = (RectTransform)namePlate.transform;
+                    nr.sizeDelta = new Vector2(Mathf.Max(NamePlateW, need), NamePlateH);
+                }
             }
-            // 有说话者行 → 正文下移一行（名字行 + 间距）
-            var trt = (RectTransform)touchBubbleText.transform;
-            trt.offsetMax = new Vector2(-TalkPadR, -(TalkPadT + (withName ? TalkSpeakerH + 2f : 0f)));
             var rt = (RectTransform)touchBubble.transform;
             // 高度 = 文本首选高 + 内外边距，下限取素材设计高（200×0.595=119，保证九宫格
-            // 上下饰件不被压扁；游戏里单行气泡的实拍高度就是 199 设计px）
-            float h = Mathf.Max(TalkMinH, touchBubbleText.preferredHeight + TalkPadT + TalkPadB
-                                               + (withName ? TalkSpeakerH + 2f : 0f));
+            // 上下饰件不被压扁；游戏里单行气泡的实拍高度就是 199 设计px）。
+            // 名条在气泡外，**不参与**正文排版与高度计算。
+            float h = Mathf.Max(TalkMinH, touchBubbleText.preferredHeight + TalkPadT + TalkPadB);
             rt.sizeDelta = new Vector2(TalkWidth, h);
             touchBubble.SetActive(true);
             touchBubbleGroup.alpha = 1f;
@@ -1156,9 +1198,22 @@ namespace TkfmPlayer
             if (touchBubble != null) touchBubble.SetActive(false);
         }
 
-        /// <summary>台词气泡当前显示（可见）的说话者名；单人/未显示 = ""。</summary>
+        /// <summary>台词气泡当前显示的说话者名；单人/未显示 = ""。</summary>
         public string TouchBubbleSpeaker
-            => bubbleSpeaker != null && bubbleSpeaker.gameObject.activeSelf ? bubbleSpeaker.text : "";
+            => namePlate != null && namePlate.activeSelf ? namePlateText.text : "";
+
+        /// <summary>名条尺寸（设计换算后的画布值）；未显示时为 zero。冒烟用。</summary>
+        public Vector2 TouchBubbleNamePlateSize
+            => namePlate != null && namePlate.activeSelf
+               ? ((RectTransform)namePlate.transform).sizeDelta : Vector2.zero;
+
+        /// <summary>名条底边相对气泡顶边的 y（正 = 在气泡上方）。冒烟用。</summary>
+        public float TouchBubbleNamePlateY
+            => namePlate != null ? ((RectTransform)namePlate.transform).anchoredPosition.y : 0f;
+
+        /// <summary>名条文字首选宽（Canvas 单位）；0 = 字体/文本未就绪（自适应会失效）。冒烟用。</summary>
+        public float TouchBubbleNameTextWidth
+            => namePlateText != null ? namePlateText.preferredWidth : 0f;
 
         // BtnTalk 等价（UI_ChaInfo.ClickedTalk @0x21E91E4 → UpdateTalkIcon @0x21E3A6C）：
         // 翻转「台词显示」开关 → Talk 图标换 UIicon_120/121 + 气泡父节点 SetActive。

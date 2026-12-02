@@ -961,6 +961,22 @@ public static class CgCharaViewerSmoke
                 // 双人气泡带说话者名字（真值 PlayInteractText → mMultiTalkName = GetCharName(talkerID)）
                 Check("v2-twins-speaker-name", !string.IsNullOrEmpty(viewer.TouchBubbleSpeaker),
                       $"speaker='{viewer.TouchBubbleSpeaker}'");
+                /* 【2026-12-02 实机反馈 #3】名条必须是**独立牌子**（UIbak_039 + 横向渐变），
+                 * 贴气泡左上外侧：328×64 设计、底边在气泡顶上方（y>0）、左缘内缩 55 设计。
+                 * 旧实现是气泡内 18 号紫灰字（随正文排版），这里一并钉住。 */
+                Check("v2-twins-nameplate-sprite", viewer.NamePlateSpriteKey == "name_plate",
+                      $"sprite='{viewer.NamePlateSpriteKey}'（UIbak_039）");
+                var nps = viewer.TouchBubbleNamePlateSize;
+                Check("v2-twins-nameplate-geometry",
+                      Mathf.Abs(nps.y - 64f * 1600f / 2688f) < 1.5f
+                      && nps.x >= 328f * 720f / 1242f - 1f
+                      && viewer.TouchBubbleNamePlateY > 0f,
+                      $"size={nps.x:F1}x{nps.y:F1}（真值 ≥190.1×38.1） y={viewer.TouchBubbleNamePlateY:F1}（>0 = 在气泡上方）");
+                Check("v2-twins-nameplate-textwidth", viewer.TouchBubbleNameTextWidth > 1f,
+                      $"preferredWidth={viewer.TouchBubbleNameTextWidth:F1}（>0 才能按 CSF 向右扩）");
+                var twinTalkShot = "D:/Unity/exp/out/chara_smoke/chara_talk_twins.png";
+                Check("v2-twins-nameplate-capture",
+                      viewer.CapturePng(twinTalkShot) && File.Exists(twinTalkShot), twinTalkShot);
                 int guard = 0;
                 while (viewer.LastEmoNpc != 10035 && guard < 1200)
                 {
