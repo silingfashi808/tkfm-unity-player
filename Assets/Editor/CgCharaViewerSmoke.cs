@@ -996,6 +996,32 @@ public static class CgCharaViewerSmoke
                       && viewer.TwinEmoOf(10035) > 0,
                       $"npc={viewer.LastEmoNpc} emoR={viewer.TwinEmoOf(10035)} frames={guard}");
             }
+            /* ---- 13d) 2026-12-02 用户实机反馈 #6：双人动作 → 回待机的**相位对齐**
+             * 动作只打触发那副骨（真值 GTwinsSpineCharObj.PlayAni 的路由），另一副骨继续跑
+             * AVG_Idle；若直接立刻回待机，两姐妹的待机相位会随每次动作漂移（"一个动一个等"）。
+             * 现在把回待机延后到另一副骨 idle 绕回同相：等待期间停在动作末帧，之后一起动。 */
+            if (viewer.IsTwinsMode && viewer.TwinsSkeletonCount >= 2)
+            {
+                viewer.SetIdleEnabledForTest(false);
+                /* 12001 的胸池 grp14 有 4 句：10035 的 AVG_Hit → 10034 的 Act_13（ani=13）→ …
+                 * TouchGroupForTest 只起播第一句，逐句推进要泵帧，泵到动作那句才断言。 */
+                bool acted = viewer.TouchGroupForTest(1, 0);
+                int g4 = 0;
+                while (g4 < 600 && !viewer.LastReactAnimation.StartsWith("Act_"))
+                { viewer.PumpTouchFrame(1f / 60f); g4++; }
+                Check("v4-twins-act-started", acted && viewer.LastReactAnimation.StartsWith("Act_"),
+                      $"acted={acted} act='{viewer.LastReactAnimation}' frames={g4}");
+                Check("v4-twins-idle-delay", viewer.LastIdleQueued && viewer.LastIdleDelay > 0.05f,
+                      $"queued={viewer.LastIdleQueued} delay={viewer.LastIdleDelay:F2}s"
+                      + "（等另一副骨的 idle 相位绕回 0）");
+                int f = 0;
+                while (f < 900 && viewer.TwinAnimationOf(10034) == "Act_13") { viewer.PumpTouchFrame(1f / 60f); f++; }
+                float t34 = viewer.TwinTrackTimeOf(10034), t35 = viewer.TwinTrackTimeOf(10035);
+                float ph35 = Mathf.Repeat(t35, 1.8f);
+                Check("v4-twins-phase-locked",
+                      t34 >= 0f && t34 < 0.15f && (ph35 < 0.15f || ph35 > 1.65f),
+                      $"t34={t34:F2}s（她自己的待机从 0 起） 妹妹相位={ph35:F2}/1.8s frames={f}");
+            }
             /* ---- 13c) 2026-12-02 用户实机反馈 #5：无触摸数据角色的「点击 → 受击」入口
              * touch.json 只覆盖 265 个角色：「敌人/换装」63 条里 52 条、「未归类」3/3 条没有行。
              * 数据驱动版 PlayInteract 取不到池就直接 return → 实机"点了没反应"；11-22 那版对所有

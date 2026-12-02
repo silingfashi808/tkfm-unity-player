@@ -123,6 +123,7 @@ namespace TkfmPlayer
         float lastAnimMix = -1f;
         float lastIdleMix = -1f;
         bool lastIdleQueued;
+        float lastIdleDelay;                   // 双人：回待机相对动作结束的延后（秒，0 = 立即）
         // 台词气泡显示开关（= 游戏 BtnTalk / UpdateTalkIcon @0x21E3A6C 的 GConfig.e52）
         bool talkVisible = true;
         Image talkToggleIcon;
@@ -373,6 +374,8 @@ namespace TkfmPlayer
         /// <summary>排队待机动画的混合时长（0 就是"硬切回正"；真值是骨架 defaultMix）。</summary>
         public float LastIdleMix => lastIdleMix;
         public bool LastIdleQueued => lastIdleQueued;
+        /// <summary>双人：动作结束后回待机的延后秒数（0 = 立即；>0 = 等另一副骨的 idle 绕回同相）。</summary>
+        public float LastIdleDelay => lastIdleDelay;
         /// <summary>当前角色在 touch.json 里的池大小（诊断）。</summary>
         public int TouchPoolCount(int touchID)
         {
@@ -439,6 +442,17 @@ namespace TkfmPlayer
         /// <summary>双人某成员当前表情 id（0 = 没切过；副骨路由断言用）。</summary>
         public int TwinEmoOf(int npcID)
             => actor != null && actor.twinNowEmo.TryGetValue(npcID, out var v) ? v : 0;
+
+        /// <summary>某副骨 track0 当前动画名（"" = 无；#6 相位对齐断言用）。</summary>
+        public string TwinAnimationOf(int npcID)
+            => SkelOfNpc(npcID)?.state?.GetCurrent(0)?.Animation?.Name ?? "";
+
+        /// <summary>某副骨 track0 的播放时刻（秒；#6 相位对齐断言用）。</summary>
+        public float TwinTrackTimeOf(int npcID)
+        {
+            var e = SkelOfNpc(npcID)?.state?.GetCurrent(0);
+            return e != null ? e.TrackTime : -1f;
+        }
 
         /// <summary>某 npcID 的当前表情（主骨读 nowEmoID、副骨读 twinNowEmo；冒烟路由断言）。</summary>
         public int EmoOf(int npcID)
@@ -609,6 +623,7 @@ namespace TkfmPlayer
             idleCounter = -TouchIdleCooldownSec;
             lastReactAnimation = "";
             lastReactZone = -1;
+            lastIdleDelay = 0f;
             lastVoiceRel = "";
             lastText = "";
             touchHitCount = 0;
@@ -711,6 +726,7 @@ namespace TkfmPlayer
                 lastReactAnimation = "";
                 lastAnimMix = -1f;
                 lastIdleQueued = false;
+                lastIdleDelay = 0f;
                 lastReactZone = -1;
                 if (actors != null) actors.EmoteOn(10, SelectedId, 7);   // 没有动作也换受击脸
                 return;
@@ -738,6 +754,55 @@ namespace TkfmPlayer
             if (data.FindAnimation("AVG_Hit") != null) return "AVG_Hit";
             if (data.FindAnimation("Hit") != null) return "Hit";
             return null;
+        }
+
+        /* 【2026-12-02 实机反馈 #6】双人回待机的相位对齐（"等一拍再一起动"）。
+         * 问题：Action 只打在触发那副骨上（真值 GTwinsSpineCharObj.PlayAni @0x2862C64 的路由，
+         * npcID == charidLeft ? charAnimation_L : charAnimation），另一副骨继续循环 AVG_Idle。
+         * 动作结束回待机时，触发方从相位 0 重新开始，另一方已经跑到 (actDur mod D) 处 ——
+         * 两副骨的待机永远错拍，实机看着就是"一个在动、一个在等"。
+         * 修法：把回待机的起播**推到另一副骨 idle 相位刚绕回 0 的那个时刻 T**，等待期间骨架停在
+         * 动作末帧，之后两姐妹从同一相位一起动（两副骨 AVG_Idle 都是 1.8 s，对齐后不再漂移）。
+         *   · 对方已在循环待机 → 下一次相位归零点 t0 = D - (TrackTime mod D)；
+         *   · 对方还有一次性动作在播（刚被打过 Hit / 自己也做了动作）→ idle 起播点
+         *     t0 = 剩余时长 + 队列里的 delay（TrackEntry.Next）；
+         *   · T = t0 + k·D，取最小的 T ≥ actDur；delay = T - actDur。
+         * 对方既不在循环待机、也没排队待机（被换掉了 / 空骨）→ 不延迟。 */
+        float TwinIdleSyncDelay(SkeletonAnimation acting, float actDur)
+        {
+            if (actor == null || actor.twinSkel.Count == 0) return 0f;
+            SkeletonAnimation other = null;
+            foreach (var kv in actor.twinSkel)
+            {
+                if (kv.Value != null && kv.Value != acting) { other = kv.Value; break; }
+            }
+            // acting 是主骨（不在 twinSkel 里）时任一成员即"另一副骨"
+            if (other == null)
+                foreach (var kv in actor.twinSkel)
+                    if (kv.Value != null) { other = kv.Value; break; }
+            if (other == null || other.state == null || other == acting) return 0f;
+            var e = other.state.GetCurrent(0);
+            var anim = e?.Animation;
+            if (anim == null) return 0f;
+            float D, t0;
+            if (e.Loop && anim.Duration > 0.01f)
+            {
+                D = anim.Duration;                     // 已在循环待机
+                t0 = D - Mathf.Repeat(e.TrackTime, D); // 下一次相位归零
+            }
+            else
+            {
+                var next = e.Next;                     // 她的一次性动作接下来排的待机
+                if (next?.Animation == null || next.Animation.Duration <= 0.01f) return 0f;
+                D = next.Animation.Duration;
+                t0 = Mathf.Max(0f, anim.Duration - e.TrackTime) + Mathf.Max(0f, next.Delay);
+            }
+            if (D <= 0.01f) return 0f;
+            // 取最小的 T = t0 + k·D ≥ actDur
+            float T = t0;
+            if (T < actDur) T += Mathf.Ceil((actDur - T) / D) * D;
+            float delay = T - actDur;
+            return delay < 0.02f ? 0f : delay;
         }
 
         void StartGroup(TouchGroup g, int touchID)
@@ -788,15 +853,22 @@ namespace TkfmPlayer
                 if (e != null) e.TimeScale = 1f;
                 lastReactAnimation = actName;
                 lastAnimMix = e != null ? e.MixDuration : -1f;
-                /* 单次动作播完必须回待机（真值 PlayAni 之后紧跟 PlayIdle(idle, add:true)）。 */
+            /* 单次动作播完必须回待机（真值 PlayAni 之后紧跟 PlayIdle(idle, add:true)）。
+             * 【2026-12-02 实机反馈 #6】双人不是"两副骨各播各的"：动作只打触发的那副骨
+             *（真值 GTwinsSpineCharObj.PlayAni 的路由），但回待机的**起播时刻要对齐另一副骨的
+             * 待机循环**——延后到妹妹的 idle 相位绕回 0 再一起起播，两姐妹才"等一拍、一起动"。
+             * 不这么做的后果：每做一次动作，触发方的 idle 从 0 重新开始，另一方的相位已经跑到
+             * 中间，之后两姐妹的呼吸/摆姿永远错拍（用户实机"看起来怪怪的"）。 */
                 string idleName = IdleNameOf(line.idle, skel);
                 if (idleName != null)
                 {
-                    var ie = skel.state.AddAnimation(0, idleName, true, 0);
+                    float delay = TwinIdleSyncDelay(skel, e != null ? e.Animation.Duration : 0f);
+                    var ie = skel.state.AddAnimation(0, idleName, true, delay);
                     if (ie != null) lastIdleMix = ie.MixDuration;
+                    lastIdleDelay = delay;
                     lastIdleQueued = true;
                 }
-                else lastIdleQueued = false;
+                else { lastIdleQueued = false; lastIdleDelay = 0f; }
             }
             else
             {
