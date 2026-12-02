@@ -102,8 +102,13 @@ namespace TkfmPlayer
         public const string CategoryUnclassified = "unclassified";
         static readonly string[] CategoryOrder =
             { CategoryAll, CategorySolo, CategoryEnemy, CategoryTwins, CategoryUnclassified };
+        /* 【2026-12-02 实机反馈 #4】顶部分类标签只留文字、且要短：
+         *   原先「敌人/换装 88」这类"名字+条数"在 5 等分槽（step≈129.6、Text 宽 119.6）里
+         *   放不下（5+1 字 ≈ 160px），会压到隔壁标签上；现在条数只在「筛选与搜索」弹窗的
+         *   分类节显示（BuildIconSection 的 lab.text = "名字\n条数"，那里有 116×64 两行位），
+         *   顶部只显示 2~3 字的名字。 */
         static readonly string[] CategoryLabel =
-            { "全部", "单人", "敌人/换装", "双人", "未归类" };
+            { "全部", "单人", "敌人", "双人", "未归类" };
 
         // 弹窗里的一枚筛选按钮（职业/属性 = 菱形图标，稀有度 = 字样按钮）——CgGallery.DlgToggle 同款
         class DlgToggle
@@ -307,6 +312,9 @@ namespace TkfmPlayer
         public string ActiveCategory => activeCategory;
         public string[] CategoryTabs => CategoryOrder;
         public int CategoryCount(string cat) => categoryCounts.TryGetValue(cat ?? CategoryAll, out var n) ? n : 0;
+        /// <summary>顶部标签当前文字（冒烟断言：只有分类名、不含条数）。</summary>
+        public string CategoryTabText(string cat)
+            => tabTexts.TryGetValue(cat ?? CategoryAll, out var t) && t != null ? t.text : "";
         /// <summary>条目的分类（-1 = 无此 id）；冒烟核对四类归属用。</summary>
         public string CategoryOf(int id) => chars.Find(c => c.id == id)?.category ?? "";
         /// <summary>条目的显示名（含双人合成名）。</summary>
@@ -751,8 +759,8 @@ namespace TkfmPlayer
                 trt.pivot = new Vector2(0.5f, 0.5f);
                 trt.sizeDelta = new Vector2(step - 10f, 60);
                 trt.anchoredPosition = new Vector2(0f, -TabH * 0.5f);
-                // 本页标签带条数（如"敌人/换装 88"）比真值 Text(200×100) 容得下的长，
-                // Wrap 会折成两行错版 → Overflow 单行居中（自定口径，真值文字短无此问题）。
+                // 标签只显示分类名（2026-12-02 #4：条数移出顶部、只留在筛选弹窗的分类节）。
+                // 仍用 Overflow 单行居中：真值 Text(200×100) 是单行，Wrap 会把长名折成两行错版。
                 txt.horizontalOverflow = HorizontalWrapMode.Overflow;
                 // 描边：游戏是 UIEffect GradientOutline（effectColor (0.729,0.498,1,0.235)、
                 // distance (1,-1)）。用两个 Outline 叠出"上白下紫"的渐变近似：
@@ -800,10 +808,8 @@ namespace TkfmPlayer
                 if (tabNow.TryGetValue(cat, out var now) && now != null) now.SetActive(sel);
                 if (tabTexts.TryGetValue(cat, out var t) && t != null)
                 {
-                    int n = categoryCounts.TryGetValue(cat, out var c) ? c : 0;
-                    // 条数写进标签（真值 Text 只有名字；本页需要它区分"空分类"）
-                    t.text = n > 0 ? $"{CategoryLabel[Array.IndexOf(CategoryOrder, cat)]} {n}"
-                                   : CategoryLabel[Array.IndexOf(CategoryOrder, cat)];
+                    // 顶部只显示分类名（用户口径：条数只在「筛选与搜索」的分类节显示）
+                    t.text = CategoryLabel[Array.IndexOf(CategoryOrder, cat)];
                     // 两态恒白（截图实测游戏不加暗，见 TabTextColor 注释）；sel 只用于 Now 线
                     t.color = TabTextColor;
                 }

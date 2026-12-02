@@ -26,6 +26,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using UnityEngine;
+using Spine;
 using Spine.Unity;
 
 namespace TkfmPlayer
@@ -146,8 +147,8 @@ namespace TkfmPlayer
          * 真有表情槽 ColorTimeline（10198 Act_11 → Emo_09_X，抽样 8 角色唯一一处），
          * 钉 alpha 会压掉动画自己的淡变。只保护当前表情组、不碰 A=0 的其它槽，
          * 避免影响皮肤/差分/马赛克的正常显隐。 */
-        readonly Dictionary<SkeletonAnimation, HashSet<int>> emoGuard =
-            new Dictionary<SkeletonAnimation, HashSet<int>>();
+        readonly Dictionary<SkeletonAnimation, Dictionary<int, string>> emoGuard =
+            new Dictionary<SkeletonAnimation, Dictionary<int, string>>();
         readonly HashSet<SkeletonAnimation> emoGuardHooked = new HashSet<SkeletonAnimation>();
 
         // 游戏 UI 像素（GConst.UI_HEIGHT=2688，dump.cs 实测常量）→ 播放器 UI 单位（1600）
@@ -1001,13 +1002,42 @@ namespace TkfmPlayer
                 }
             /* 【2026-12-01 实机反馈 #2】记下本组「可见槽」→ 交给 UpdateComplete 守卫。
              * 动作动画的 AttachmentTimeline 会在 Apply 时把附件摘成 null（见字段注释），
-             * 守卫在每次 Apply 之后立刻装回，渲染前不存在空白帧。 */
-            var guard = new HashSet<int> { nb };
-            if (blushSlot.TryGetValue(emoID, out int gbl) && !closeBlush) guard.Add(gbl);
+             * 守卫在每次 Apply 之后立刻装回，渲染前不存在空白帧。
+             * 【2026-12-02 实机反馈 #2 续】守卫存的不再只是槽号，而是**槽号 → 附件名**：
+             * 10057（煌星 妲丝艾菲娜）的 Emo_02..Emo_08 在 skeleton 里 SlotData.AttachmentName
+             * 全是 null（附件只在 skin 里），旧守卫用 slot.Data.AttachmentName 反查 → null →
+             * 每帧把附件又写回 null，表现为"一摸表情就没了"。见 DesiredAttachmentName。 */
+            var guard = new Dictionary<int, string>();
+            guard[nb] = DesiredAttachmentName(sa.skeleton, nb);
+            if (blushSlot.TryGetValue(emoID, out int gbl) && !closeBlush)
+                guard[gbl] = DesiredAttachmentName(sa.skeleton, gbl);
             if (emoExtra.TryGetValue(emoID, out var gex))
-                foreach (var k in gex) guard.Add(k);
+                foreach (var k in gex) guard[k] = DesiredAttachmentName(sa.skeleton, k);
             emoGuard[sa] = guard;
             EnsureEmoGuardHook(sa);
+        }
+
+        /* 槽的「期望附件名」：优先当前附件名（皮肤已应用后的真值）→ SlotData 的 setup 名 →
+         * 当前皮肤/默认皮肤里该槽的附件名。10057 的 Emo 附件属于第三种（setup 为 null）。 */
+        string DesiredAttachmentName(Skeleton sk, int slotIndex)
+        {
+            if (sk?.Slots == null || slotIndex < 0 || slotIndex >= sk.Slots.Count) return null;
+            var slot = sk.Slots.Items[slotIndex];
+            if (slot?.Attachment != null && !string.IsNullOrEmpty(slot.Attachment.Name))
+                return slot.Attachment.Name;
+            string setup = slot?.Data?.AttachmentName;
+            if (!string.IsNullOrEmpty(setup)) return setup;
+            string fromSkin = FindSkinAttachmentName(sk.Skin, slotIndex);
+            return fromSkin ?? FindSkinAttachmentName(sk.Data?.DefaultSkin, slotIndex);
+        }
+
+        static string FindSkinAttachmentName(Skin skin, int slotIndex)
+        {
+            if (skin == null) return null;
+            foreach (var e in skin.GetAttachments())
+                if (e.SlotIndex == slotIndex && e.Attachment != null && !string.IsNullOrEmpty(e.Name))
+                    return e.Name;
+            return null;
         }
 
         void EnsureEmoGuardHook(SkeletonAnimation sa)
@@ -1023,20 +1053,20 @@ namespace TkfmPlayer
             if (sa != null) RestoreEmoGuard(sa);
         }
 
-        /// <summary>把当前表情组可见槽的 setup 附件装回（动作动画 Apply 之后调用）。</summary>
+        /// <summary>把当前表情组可见槽的附件装回（动作动画 Apply 之后调用）。</summary>
         void RestoreEmoGuard(SkeletonAnimation sa)
         {
             if (!emoGuard.TryGetValue(sa, out var guard) || guard == null) return;
             var sk = sa.skeleton;
             if (sk == null) return;
             var slots = sk.Slots;
-            foreach (int idx in guard)
+            foreach (var kv in guard)
             {
+                int idx = kv.Key;
                 if (idx < 0 || idx >= slots.Count) continue;
-                var slot = slots.Items[idx];
-                string attName = slot.Data.AttachmentName;
+                string attName = kv.Value;
                 var want = string.IsNullOrEmpty(attName) ? null : sk.GetAttachment(idx, attName);
-                if (!ReferenceEquals(slot.Attachment, want)) slot.Attachment = want;
+                if (!ReferenceEquals(slots.Items[idx].Attachment, want)) slots.Items[idx].Attachment = want;
             }
         }
 
@@ -1056,8 +1086,9 @@ namespace TkfmPlayer
             if (!emoGuard.TryGetValue(sa, out var guard) || guard == null) return 0;
             int miss = 0;
             var slots = sa.skeleton.Slots;
-            foreach (int idx in guard)
+            foreach (var kv in guard)
             {
+                int idx = kv.Key;
                 if (idx < 0 || idx >= slots.Count) continue;
                 var slot = slots.Items[idx];
                 if (slot.A > 0.5f && slot.Attachment == null) miss++;
@@ -1259,12 +1290,14 @@ namespace TkfmPlayer
 
         void SetupAttachment(CgActor a, int slotIndex) => SetupAttachmentOn(a.SAnim, slotIndex);
 
-        /// <summary>按目标骨架装回 setup 附件（ChangeEmo / EmoteOn 共用；副骨也能装）。</summary>
+        /// <summary>按目标骨架装回 setup 附件（ChangeEmo / EmoteOn 共用；副骨也能装）。
+        /// 【2026-12-02】附件名走 DesiredAttachmentName：10057 这类骨架的 Emo 槽
+        /// SlotData.AttachmentName 为 null（附件只在 skin 里），旧的直读会装成 null。</summary>
         void SetupAttachmentOn(SkeletonAnimation sa, int slotIndex)
         {
             var sk = sa.skeleton;
             var slot = sk.Slots.Items[slotIndex];
-            var att = slot.Data.AttachmentName;
+            var att = DesiredAttachmentName(sk, slotIndex);
             slot.Attachment = string.IsNullOrEmpty(att) ? null : sk.GetAttachment(slotIndex, att);
         }
 

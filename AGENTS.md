@@ -122,6 +122,19 @@ Python：`D:\py-uv`（所有第三方库，勿再建 venv）；ffmpeg：`C:\User
 |---|---|---|
 | 触摸表情 × 动作互斥（#2） | `CgActors.emoGuard`/`ApplyEmoGroup`/`RestoreEmoGuard` + `CgCharaViewerTouchUi.EmoGuardMissingOf` | 根因不是概率：`Hit` 的 `AttachmentTimeline` 在 t=0 把 `Emo_*` 摘 null，10001 只在 0.07s 装回 `Emo_07`（其它表情整段空）；`Idle` 则整段不装回。`ChangeEmo` 真值只写 alpha ⇒ 修法 = `ApplyEmoGroup` 记「当前组可见槽」，挂 `SkeletonAnimation.UpdateComplete`（state.Apply 之后、渲染之前）按当前皮肤装回 setup 附件；**不钉 alpha**（`AnimationState.Apply` 只回填 attachment；10198 `Act_11` 有 `Emo_09_X` ColorTimeline，钉 alpha 会压掉淡变）。`ReleaseAll` 先退订。探针 `TouchEmoProbe`：修复前 `badFrames=3` → 修复后 0；冒烟新增 `t-touch-emo-guard-hit`（0/12）、`t-touch-emo-guard-other-emo`（0/30），`CgCharaViewerSmoke` **227 PASS / 0 FAIL** |
 
+### 2026-12-02 第三轮六项实机反馈（#3 暂缓；详见 `D:/手游文件夹/tkfm/work/out/六项实机反馈_2026-12-02.md`）
+
+| 任务 | 落点 | 口径 |
+|---|---|---|
+| #1 破衣水珠素材 | `CgCharaViewerTouchUi.EnsureBreakFlash` + `gallery/ui/screen_water.png` + `Resources/UiSeed/gallery_ui/screen_water.png.bytes` | 素材 = `EF_ScreenWater_001`（uis.bundle，1024²；alpha 只 0.59% / 34 个连通块 = 水珠）。白底层不变，水珠层替换旧 `screen_cum`（缺文件回退它），**不旋转**、1.00→1.03 推近。`export_gallery_ui.py TEXTURE_TARGETS` 已登记 |
+| #2 10057 触摸表情消失 | `CgActors.DesiredAttachmentName` / `emoGuard`（槽号→附件名） | 10057 的 `Emo_02..08` 在 skeleton 里 `SlotData.AttachmentName=null`（附件只在 skin），旧守卫按它反查 → 每帧把附件写回 null。守卫改存「槽号→附件名」（ApplyEmoGroup 时附件还在，取 `Attachment.Name`），并加皮肤兜底。`TouchEmoDump` 修复前全段 badFrames=240 → 修复后 0 |
+| #4 顶部分类去数字/缩短 | `CgCharaGridUi.SyncCategoryTabs` / `CategoryLabel` | 顶部只写分类名（条数只留在筛选弹窗分类节）；`敌人/换装`→`敌人`（5 字 140px > 槽宽 119.6 会压邻居） |
+| #5 气泡自动消失 | `CgCharaViewerTouchUi.PlayNextLine`/`TickInteract`/`EndInteract` | 真值 `NextInteract @0x244af00`：有语音/动作 → 末条播完 + **0.5s**（mCountEnd=0x3f000000）；都没有 → **3.0s**（常量池 0xbe1b30）；`InteractEnd @0x244a1b8` 隐两个 talkGrp。旧实现只在语音在播时递减、EndInteract 不隐气泡 → "永远不消失"。**顺带修** `TrackEntry.Delay` 语义：它是"距上一条动画开始"的绝对时刻，上一轮把间隙直接传进去 → `Act_13` 只播 0.07s 就被待机顶掉；现传 `actDur+delay`（0 仍传 0） |
+| #6 声音鉴赏显示台词 | `CgCharaViewerTouchUi.RebuildVoiceSlots`/`ApplyVoiceSlotDetail` | 点槽就地向下展开台词（行 71→71+h，pivot 顶对齐），文本 = touch.json 同 voiceID 行的 sc 台词；全量 5830 槽命中 1596（27.4%），其余显示「（无文本）」 |
+| #3 气泡九宫格排版 | — | 用户本轮明确暂缓，未动 |
+
+> 验证：`TouchEmoDump --ids 10057,10001` 全 0；`TouchUxProbe` **8/8 PASS**（新工具，`-executeMethod TouchUxProbe.Run`）。
+
 ## 二、常用命令
 
 ```bash

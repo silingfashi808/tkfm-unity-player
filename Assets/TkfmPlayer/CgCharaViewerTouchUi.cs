@@ -58,6 +58,13 @@ namespace TkfmPlayer
         const float TouchIdleWaitSec = 8f;
         // 破衣：UI_Home.ClickMainPic 真值 —— 3 秒窗口内每 5 次 +1 档，clamp 1..3。
         const int BreakClothPerLevel = 5;
+        /* 台词气泡收尾计时（UI_SpineChar.NextInteract @0x244af00 的真值常量）：
+         *   · 本句有语音/有动作 → mCountEnd = 0.5 s（0x3f000000），等最后一条播完再计时；
+         *   · 两者都没有       → mCounter = 0 / mCountEnd = 3.0（常量池 0xbe1b30 的 double 对）；
+         * 到点走 NextInteract，末句进 InteractEnd → 那里把 mSingleTalkGrp/mMultiTalkGrp
+         * SetActive(false)，气泡就自动收掉了（0x244a1b8-0x244a1d4）。 */
+        const float TouchLineTailSec = 0.5f;
+        const float TouchLineNoMediaSec = 3f;
 
         // ---- 触摸数据（touch.json）
         class TouchLine
@@ -141,6 +148,13 @@ namespace TkfmPlayer
         readonly List<Image> voiceSlotIcons = new List<Image>();
         readonly List<GameObject> voiceSlotAccents = new List<GameObject>();
         readonly List<bool> voiceSlotHasAudio = new List<bool>();
+        /* 【2026-12-02 实机反馈 #6】点语音 → 在这条下面展开台词。
+         * 数据来源：touch.json 的 pools[].lines[] 里同 voiceID 那行的 sc 台词（InteractiveStr）。
+         * 语音页 22 槽按 cid*100+n 编号，只有一部分槽与触摸台词共用同一个 voiceID（全量
+         * 5830 槽里 1596 槽命中，27.4%）—— 命不中就是真·无文本，显示「（无文本）」。 */
+        readonly List<Text> voiceSlotDetails = new List<Text>();
+        readonly List<int> voiceSlotIds = new List<int>();
+        readonly Dictionary<int, string> voiceTextMap = new Dictionary<int, string>();
         Sprite voiceRowSpriteNormal, voiceRowSpriteActive;
         float voicePlayLeft;                   // 当前语音剩余时长（秒）；<=0 清高亮
         Button voiceDiffBtn;                   // 10176 差分套开关（其余角色隐藏）
@@ -795,7 +809,11 @@ namespace TkfmPlayer
                 var next = e.Next;                     // 她的一次性动作接下来排的待机
                 if (next?.Animation == null || next.Animation.Duration <= 0.01f) return 0f;
                 D = next.Animation.Duration;
-                t0 = Mathf.Max(0f, anim.Duration - e.TrackTime) + Mathf.Max(0f, next.Delay);
+                /* next.Delay 是「距上一条动画**开始**」的绝对时刻（AnimationState.AddAnimation
+                 * 把 <=0 的入参归一化成 max(duration,trackTime)-mix），所以剩余等待 =
+                 * Delay - TrackTime，不能再加上「动作剩余时长」（旧实现会多算一倍，
+                 * 相位反而对不上）。 */
+                t0 = Mathf.Max(0f, next.Delay - e.TrackTime);
             }
             if (D <= 0.01f) return 0f;
             // 取最小的 T = t0 + k·D ≥ actDur
@@ -847,10 +865,12 @@ namespace TkfmPlayer
             var skel = actors.SkelForActor(10, actorNpc);
             bool aniIsAvgIdle = line.ani == 4;                 // EAvgAniKind.AVG_Idle → 跳过
             string actName = aniIsAvgIdle ? null : AniNameOf(line.ani, skel);
+            float animDur = 0f;
             if (actName != null && skel?.state != null)
             {
                 var e = skel.state.SetAnimation(0, actName, false);
                 if (e != null) e.TimeScale = 1f;
+                if (e?.Animation != null) animDur = e.Animation.Duration;
                 lastReactAnimation = actName;
                 lastAnimMix = e != null ? e.MixDuration : -1f;
             /* 单次动作播完必须回待机（真值 PlayAni 之后紧跟 PlayIdle(idle, add:true)）。
@@ -863,7 +883,14 @@ namespace TkfmPlayer
                 if (idleName != null)
                 {
                     float delay = TwinIdleSyncDelay(skel, e != null ? e.Animation.Duration : 0f);
-                    var ie = skel.state.AddAnimation(0, idleName, true, delay);
+                    /* 【2026-12-02 修正】Spine 的 TrackEntry.Delay 语义是「距**上一条动画开始**
+                     * 的时间」（AnimationState.cs:940-945），不是「动作结束后再等多久」。
+                     * TwinIdleSyncDelay 返回的是相对动作结束的等待量（0 = 不延迟），
+                     * 因此上屏必须传 actDur + delay；传 delay 会让 idle 在动作开始 0.07s 后
+                     * 就顶掉动作（12001 实测：Act_13 dur=2.8 只播了 6 帧）。
+                     * 0 保持 0：走 Spine 的「上一条时长 − mix」默认口径（正常混合回待机）。 */
+                    float addDelay = delay > 0f && e?.Animation != null ? e.Animation.Duration + delay : 0f;
+                    var ie = skel.state.AddAnimation(0, idleName, true, addDelay);
                     if (ie != null) lastIdleMix = ie.MixDuration;
                     lastIdleDelay = delay;
                     lastIdleQueued = true;
@@ -880,6 +907,7 @@ namespace TkfmPlayer
             lastReactZone = nowTouchID;
             lineWaitingVoice = false;
             lineTimer = -1f;
+            float voiceDur = 0f;
             if (line.voice > 0)
             {
                 var sys = boot != null ? boot.Audio : null;
@@ -890,15 +918,19 @@ namespace TkfmPlayer
                     sys.PlayVoice(name);
                     lastVoiceRel = rel;
                     lineWaitingVoice = true;
-                    lineTimer = AudioDurationOf(rel);
+                    voiceDur = AudioDurationOf(rel);
                 }
             }
-            // 计时：单句 = 语音时长（无语音给 3 s，对齐 UpdateInteract 的 32.0f/3.0f 分支里
-            // "无动作无语音 → 3 s"），到点 EndInteract（台词气泡保留到下一次触摸/待机替换）；
-            // 多句组 = 语音时长推进，无语音给 1.2 s 显示窗（双人连续对白，不能卡死）。
-            // actTime 本版本 3671 行全 0，不参与。
-            if (nowLines.Count < 2) { if (!lineWaitingVoice) lineTimer = 3f; }
-            else if (!lineWaitingVoice) lineTimer = 1.2f;
+            /* 【2026-12-02 实机反馈 #5】气泡自动消失的计时（逐指令对齐 NextInteract）：
+             *   · 本句有语音/动作：等「最后播完的那条」（音长 / 动作时长取大）+ 0.5 s 收尾；
+             *     真值 mCounter 在 PlaySoundEnd / PlayAniEnd 回调里被置 0，随后 0.5 s 到点；
+             *   · 两者都没有：mCounter=0 / mCountEnd=3.0 → 3 s；
+             * 到点后单句走 InteractEnd（那里 SetActive(false) 收气泡），多句走 NextInteract。
+             * 旧实现只在语音在播时递减计时（lineWaitingVoice=false 时直接跳过递减），
+             * 且单句无语音给 3 s 但第一帧就 EndInteract —— 计时形同虚设；EndInteract 又
+             * 不收气泡，于是"气泡永远不消失"。 */
+            float hold = Mathf.Max(voiceDur, animDur);
+            lineTimer = hold > 0f ? hold + TouchLineTailSec : TouchLineNoMediaSec;
         }
 
         /* aniID → 动画名（2026-12-01 按 NextInteract + PlayAni 逐指令定稿；2026-12-02 修正字面量）：
@@ -949,18 +981,14 @@ namespace TkfmPlayer
             return d > 0f ? d : 1.5f;          // 兜底（时长未知时给个短窗）
         }
 
-        // 逐句推进（UpdateInteract 等价）：语音在播就等；播完再按计时推进
+        // 逐句推进（UpdateInteract 等价）：计时到点再推进（语音/动作时长已折进 lineTimer）
         void TickInteract(float dt)
         {
             if (!interactActive || nowLines == null) return;
             if (lineTimer < 0f) return;          // 无计时（防御）
-            if (lineWaitingVoice)
-            {
-                // 语音时长到了 = 认为播完（AudioSys 本身不回报）。
-                lineTimer -= dt;
-                if (lineTimer > 0f) return;
-                lineWaitingVoice = false;
-            }
+            lineTimer -= dt;
+            if (lineTimer > 0f) return;
+            lineWaitingVoice = false;
             if (nowLines.Count > 1) PlayNextLine();
             else EndInteract();
         }
@@ -972,8 +1000,12 @@ namespace TkfmPlayer
             nowLineIdx = 0;
             lineTimer = -1f;
             lineWaitingVoice = false;
-            // 台词气泡保留（游戏 GrpTalk 只在 InteractEnd/ResetInteract 里 SetActive(false)，
-            // 单句池的 mCounter 保持 -4 → 永不走 InteractEnd，气泡停在最后一句）。
+            /* 台词气泡收掉（真值 UI_SpineChar.InteractEnd @0x244a1b8 / 0x244a1c8：
+             * mSingleTalkGrp.SetActive(false) + mMultiTalkGrp.SetActive(false)）。
+             * 【2026-12-02 实机反馈 #5】旧实现注释写"气泡保留"—— 那是漏读了 InteractEnd
+             * 的两条 SetActive(false)；游戏里气泡在计时到点后自己消失，这里照抄。
+             * lastText 不清：BtnTalk 再打开时按真值 UpdateTalkIcon 重新 SetActive 同一句。 */
+            HideTouchBubble();
             /* 【2026-11-30】不再在这里 ChangeEmo(10, 0)：真值 UI_SpineChar.InteractEnd
              * @0x244A134 只做「mSpineObjDic 里取对象 → 虚调用 → 隐两个 talkGrp →
              * mInteractCounter=-4 / mIsInteracting=0 / mCounter=0」，**没有任何表情复位**；
@@ -1061,17 +1093,28 @@ namespace TkfmPlayer
             breakFlashWhite.color = new Color(1f, 1f, 1f, 0f);
             breakFlashWhite.raycastTarget = false;
 
-            // 白浊层（EF_ScreenCum_001，按覆盖全屏的比例放大并缓慢旋转）
-            var cumGo = new GameObject("Cum", typeof(RectTransform), typeof(Image));
-            cumGo.transform.SetParent(breakFlashGo.transform, false);
-            breakFlashCumRt = (RectTransform)cumGo.transform;
+            /* 水珠层（【2026-12-02 实机反馈 #1】）：
+             * 素材 = EF_ScreenWater_001（1024²，ETC1 RGB + _alpha 合成，uis.bundle）→
+             * gallery/ui/screen_water.png。它就是游戏里"屏幕被水打湿/挂水珠"的那张屏幕特效：
+             * RGB 近纯白、边缘压暗，alpha 只有 ~0.6% 的水珠（1024² 上 ~6.8k px，34 个连通块）。
+             * 叠在下面的全屏白底上 = 「屏幕变白 + 水珠附着」；旧版用的是 EF_ScreenCum_001
+             * （白浊飞溅），缺这条素材时回退它（老数据根只有 screen_cum.png 也不至于白屏）。 */
+            var dropGo = new GameObject("WaterDrops", typeof(RectTransform), typeof(Image));
+            dropGo.transform.SetParent(breakFlashGo.transform, false);
+            breakFlashCumRt = (RectTransform)dropGo.transform;
             breakFlashCumRt.anchorMin = breakFlashCumRt.anchorMax = new Vector2(0.5f, 0.5f);
             breakFlashCumRt.pivot = new Vector2(0.5f, 0.5f);
-            // 纹理 1024×1024 → 画布 720×1600：取长边比例 ~1.57 倍保证铺满（旋转后仍满）
+            // 1024² 贴图铺满 720×1600 画布：长边比例 ~1.57 倍（1848），四角仍覆盖
             breakFlashCumRt.sizeDelta = new Vector2(1850f, 1850f);
             breakFlashCumRt.anchoredPosition = Vector2.zero;
-            breakFlashCum = cumGo.GetComponent<Image>();
-            var sp = LoadedSprite("screen_cum");
+            breakFlashCum = dropGo.GetComponent<Image>();
+            var sp = LoadedSprite("screen_water");
+            BreakFlashLiquidSpriteKey = sp != null ? "screen_water" : "";
+            if (sp == null)
+            {
+                sp = LoadedSprite("screen_cum");
+                BreakFlashLiquidSpriteKey = sp != null ? "screen_cum" : "";
+            }
             if (sp != null) { breakFlashCum.sprite = sp; breakFlashCum.preserveAspect = true; }
             breakFlashCum.color = new Color(1f, 1f, 1f, 0f);
             breakFlashCum.raycastTarget = false;
@@ -1094,17 +1137,17 @@ namespace TkfmPlayer
                 breakFlashWhite.color = new Color(1f, 1f, 1f, Mathf.Clamp01(a));
             if (breakFlashCum != null)
             {
-                /* 白浊层比白底晚一点起、全程可见时长更长：0→0.25 淡入，0.55→1 淡出；
-                 * 峰值 0.85（贴图本身是"白浊飞溅"，直接叠在白色闪上正好是"喷溅"观感）。*/
+                /* 水珠层：比白底晚一点起、留在屏上更久（0→0.2 淡入，0.6→1 淡出）。
+                 * 「附着在屏幕上」= 不旋转、几乎不缩放（旧版给 Cum 飞溅层做了 1.12 倍放大
+                 * + 18° 旋转，水珠跟着转会像雨在斜着下，不像挂在屏幕上）。 */
                 float cu;
-                if (u < 0.25f) cu = Mathf.InverseLerp(0f, 0.25f, u);
-                else if (u < 0.55f) cu = 1f;
-                else cu = 1f - Mathf.InverseLerp(0.55f, 1f, u);
-                breakFlashCum.color = new Color(1f, 1f, 1f, Mathf.Clamp01(cu) * 0.85f);
-                // 轻微放大（1.0→1.12）制造"涌出"感；旋转 0→18°（贴图本身无方向性）
-                float s = Mathf.Lerp(1f, 1.12f, u);
+                if (u < 0.2f) cu = Mathf.InverseLerp(0f, 0.2f, u);
+                else if (u < 0.6f) cu = 1f;
+                else cu = 1f - Mathf.InverseLerp(0.6f, 1f, u);
+                breakFlashCum.color = new Color(1f, 1f, 1f, Mathf.Clamp01(cu));
+                float s = Mathf.Lerp(1f, 1.03f, u);       // 极轻微推近，只是避免"死图"
                 breakFlashCumRt.localScale = new Vector3(s, s, 1f);
-                breakFlashCumRt.localRotation = Quaternion.Euler(0f, 0f, Mathf.Lerp(0f, 18f, u));
+                breakFlashCumRt.localRotation = Quaternion.identity;
             }
         }
 
@@ -1129,8 +1172,10 @@ namespace TkfmPlayer
         public float BreakFlashWhiteAlpha => breakFlashWhite != null ? breakFlashWhite.color.a : 0f;
         /// <summary>破衣闪屏白浊层当前 alpha（冒烟断言）。</summary>
         public float BreakFlashCumAlpha => breakFlashCum != null ? breakFlashCum.color.a : 0f;
-        /// <summary>白浊层 sprite 是否装载成功（= gallery/ui/screen_cum.png 存在）。</summary>
+        /// <summary>破衣闪屏水珠层 sprite 是否装载成功（screen_water，回退 screen_cum）。</summary>
         public bool BreakFlashHasSprite => breakFlashCum != null && breakFlashCum.sprite != null;
+        /// <summary>破衣水珠层用的素材 key（"screen_water" = EF_ScreenWater_001；"screen_cum" = 旧回退）。</summary>
+        public string BreakFlashLiquidSpriteKey { get; private set; } = "";
 
         // 待机（UI_ChaInfo.Update / PlayDefaultInteract）：counter<0 不计，超时抽 touchID=100
         /* 【2026-12-01 用户反馈 #3】语音页打开时**禁止待机自动播报**：
@@ -1622,6 +1667,8 @@ namespace TkfmPlayer
             }
             voiceSlotButtons.Clear(); voiceSlotTexts.Clear();
             voiceSlotBgs.Clear(); voiceSlotIcons.Clear(); voiceSlotAccents.Clear(); voiceSlotHasAudio.Clear();
+            voiceSlotDetails.Clear(); voiceSlotIds.Clear(); voiceTextMap.Clear();
+            BuildVoiceTextMap(tc);
             voicePlayingIdx = -1;
             voicePlayLeft = 0f;
             if (voiceRowSpriteNormal == null)
@@ -1652,7 +1699,9 @@ namespace TkfmPlayer
 
                 var rowGo = new GameObject("VoiceSlot" + n, typeof(RectTransform), typeof(Image), typeof(Button));
                 rowGo.transform.SetParent(voiceListRoot, false);
-                ((RectTransform)rowGo.transform).sizeDelta = new Vector2(0f, VoiceRowH);
+                var rowRt = (RectTransform)rowGo.transform;
+                rowRt.sizeDelta = new Vector2(0f, VoiceRowH);
+                rowRt.pivot = new Vector2(0.5f, 1f);   // 展开台词时向下长，行顶不动
                 var rowImg = rowGo.GetComponent<Image>();
                 if (voiceRowSpriteNormal != null)
                 {
@@ -1683,8 +1732,8 @@ namespace TkfmPlayer
 
                 var pi = UiIcon("Icon", rowGo.transform, "gallery/ui/voice_play.png", new Vector2(40f, 40f));
                 Anchor((RectTransform)pi.transform,
-                       new Vector2(0f, 0.5f), new Vector2(0f, 0.5f), new Vector2(0f, 0.5f),
-                       new Vector2(40f, 40f), new Vector2(22f, 0f));
+                       new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(0f, 0.5f),
+                       new Vector2(40f, 40f), new Vector2(22f, -VoiceRowH * 0.5f));
                 pi.preserveAspect = true;
                 // 缺音频的槽：播放图标压暗（只作提示，不影响点击）
                 if (!hasAudio) pi.color = new Color(1f, 1f, 1f, 0.45f);
@@ -1692,9 +1741,23 @@ namespace TkfmPlayer
                 var label = NewText("Text", rowGo.transform, font, 29, Color.white, TextAnchor.MiddleLeft);
                 label.text = voiceLabels.TryGetValue(10601 + i, out var lb) ? lb : ("语音 " + n);
                 Anchor((RectTransform)label.transform,
-                       new Vector2(0f, 0.5f), new Vector2(1f, 0.5f), new Vector2(0f, 0.5f),
-                       new Vector2(-96f, 48f), new Vector2(72f, 0f));
+                       new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(0f, 0.5f),
+                       new Vector2(-96f, 48f), new Vector2(72f, -VoiceRowH * 0.5f));
                 label.alignment = TextAnchor.MiddleLeft;
+
+                /* 台词（选中后才展开）：挂在整行底部，行高由 ApplyVoiceSlotHighlight 按文本
+                 * 首选高加长（VoiceRowH + detailH）；未选中时 SetActive(false) 且行高回到 71。 */
+                var detail = NewText("Detail", rowGo.transform, font, VoiceDetailFontSize,
+                                     VoiceDetailColor, TextAnchor.UpperLeft);
+                detail.horizontalOverflow = HorizontalWrapMode.Wrap;
+                detail.verticalOverflow = VerticalWrapMode.Truncate;
+                detail.raycastTarget = false;
+                var drt = (RectTransform)detail.transform;
+                drt.anchorMin = new Vector2(0f, 0f); drt.anchorMax = new Vector2(1f, 0f);
+                drt.pivot = new Vector2(0.5f, 0f);
+                drt.sizeDelta = new Vector2(-VoiceDetailPadR - 72f, 0f);
+                drt.anchoredPosition = new Vector2((72f - VoiceDetailPadR) * 0.5f, 8f);
+                detail.gameObject.SetActive(false);
 
                 voiceSlotButtons.Add(rowBtn);
                 voiceSlotTexts.Add(label);
@@ -1702,6 +1765,8 @@ namespace TkfmPlayer
                 voiceSlotIcons.Add(pi);
                 voiceSlotAccents.Add(accent);
                 voiceSlotHasAudio.Add(hasAudio);
+                voiceSlotDetails.Add(detail);
+                voiceSlotIds.Add(vid);
             }
             ApplyVoiceSlotHighlight();
             VoiceUnlockedCount = unlocked;
@@ -1749,8 +1814,42 @@ namespace TkfmPlayer
             ApplyVoiceSlotHighlight();
         }
 
+        /* 语音 → 台词表（2026-12-02 #6）：同一角色所有触摸行里，voiceID 相同的行带上
+         * InteractiveStr 的 sc 台词。语音页槽 (cid*100+n) 与触摸行共用 voiceID 时就能显示；
+         * 全量 5830 槽里 1596 槽有文本（27.4%），其余是游戏里本来就没有对应台词文本的语音。 */
+        void BuildVoiceTextMap(TouchChar tc)
+        {
+            voiceTextMap.Clear();
+            if (tc == null) return;
+            foreach (var pool in tc.pools.Values)
+                foreach (var g in pool)
+                    foreach (var l in g.lines)
+                    {
+                        if (l.voice <= 0 || string.IsNullOrEmpty(l.text)) continue;
+                        if (!voiceTextMap.ContainsKey(l.voice)) voiceTextMap[l.voice] = l.text;
+                    }
+        }
+
+        /// <summary>某个 voiceID 的台词；null = 无文本（语音页显示「（无文本）」）。</summary>
+        public string VoiceTextOf(int vid)
+            => vid > 0 && voiceTextMap.TryGetValue(vid, out var s) ? s : null;
+
+        /// <summary>第 idx 槽的 voiceID（含 10176 差分套偏移），冒烟断言用。</summary>
+        public int VoiceSlotId(int idx)
+            => idx >= 0 && idx < voiceSlotIds.Count ? voiceSlotIds[idx] : 0;
+
+        /// <summary>第 idx 槽当前展开的台词（未展开/未选中 = ""）。冒烟断言用。</summary>
+        public string VoiceSlotDetailText(int idx)
+            => idx >= 0 && idx < voiceSlotDetails.Count && voiceSlotDetails[idx].gameObject.activeSelf
+               ? voiceSlotDetails[idx].text : "";
+
+        /// <summary>第 idx 槽的行高（展开台词时会 > VoiceRowH）。</summary>
+        public float VoiceSlotHeight(int idx)
+            => idx >= 0 && idx < voiceSlotBgs.Count ? ((RectTransform)voiceSlotBgs[idx].transform).sizeDelta.y : 0f;
+
         /* 选中态视觉（用户反馈 #3）：底图换亮一档的渐变 + 左侧白强调条 + 播放图标满白放大，
-         * 其余槽回到常态（缺音频的图标仍压暗）。整表重刷，22 条成本可忽略。 */
+         * 其余槽回到常态（缺音频的图标仍压暗）。整表重刷，22 条成本可忽略。
+         * 【2026-12-02 #6】选中槽同时向下展开台词（无文本也展开，写「（无文本）」）。 */
         void ApplyVoiceSlotHighlight()
         {
             for (int i = 0; i < voiceSlotBgs.Count; i++)
@@ -1770,7 +1869,35 @@ namespace TkfmPlayer
                 }
                 if (i < voiceSlotTexts.Count && voiceSlotTexts[i] != null)
                     voiceSlotTexts[i].color = on ? VoiceLabelOn : Color.white;
+                ApplyVoiceSlotDetail(i, on);
             }
+        }
+
+        /// <summary>展开/收起某槽的台词行，并同步行高（其余槽不变）。</summary>
+        void ApplyVoiceSlotDetail(int i, bool on)
+        {
+            if (i < 0 || i >= voiceSlotDetails.Count) return;
+            var rowRt = (RectTransform)voiceSlotBgs[i].transform;
+            var detail = voiceSlotDetails[i];
+            if (!on)
+            {
+                if (detail.gameObject.activeSelf) detail.gameObject.SetActive(false);
+                rowRt.sizeDelta = new Vector2(rowRt.sizeDelta.x, VoiceRowH);
+                return;
+            }
+            int vid = i < voiceSlotIds.Count ? voiceSlotIds[i] : 0;
+            string text = VoiceTextOf(vid);
+            bool has = !string.IsNullOrEmpty(text);
+            detail.text = has ? text : "（无文本）";
+            detail.color = has ? VoiceDetailColor : VoiceDetailEmptyColor;
+            // 行内可用宽 = 卡宽 - 左对齐 72 - 右留白；按首选高加长（夹在 1~3 行之间）
+            float w = ((RectTransform)voiceListRoot).rect.width - 72f - VoiceDetailPadR;
+            if (w < 200f) w = VoiceListInnerW - 72f - VoiceDetailPadR;   // 布局未算完时的兜底
+            float h = Mathf.Clamp(PreferredTextHeight(detail, detail.text, w) + 10f, 32f, 96f);
+            var drt = (RectTransform)detail.transform;
+            drt.sizeDelta = new Vector2(-VoiceDetailPadR - 72f, h - 8f);
+            detail.gameObject.SetActive(true);
+            rowRt.sizeDelta = new Vector2(rowRt.sizeDelta.x, VoiceRowH + h);
         }
 
         // 语音播放态刷新：到点清高亮（AudioSys 无 IsVoicePlaying 公开接口，按时长计）
@@ -1797,6 +1924,12 @@ namespace TkfmPlayer
         const float VoiceCardH = 774f;                     // 1300×0.5952
         const float VoiceRowH = 71f;                       // BtnPlay 120×0.5952
         const int VoiceRowPadX = 31;                       // (1170-1060)/2×0.5797
+        const float VoiceListInnerW = 678f - VoiceRowPadX * 2f;   // 列表内容宽 616（行实际宽）
+        // 语音台词（2026-12-02 #6）：字号 22（≈38 设计px）、行高按 Noto 1.44、左右与标签对齐
+        const int VoiceDetailFontSize = 22;
+        const float VoiceDetailPadR = 18f;
+        static readonly Color VoiceDetailColor = new Color(0.906f, 0.882f, 0.973f, 1f);  // #E7E1F8
+        static readonly Color VoiceDetailEmptyColor = new Color(0.72f, 0.70f, 0.82f, 1f); // 「（无文本）」压暗
         // VOICE_UNUSED_ALPHA=0.392（未解锁行的灰显）随羁绊锁一起删除（2026-12-01）。
         // 语音行渐变（BtnPlay 的 UIEffect.GradientColor 真值：左深紫 → 右亮紫，横向）
         static readonly Color VoiceRowGradLeft = new Color(0.173f, 0.102f, 0.263f, 1f);
