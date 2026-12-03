@@ -70,6 +70,12 @@ public static class CgCharaViewerSmoke
             var stage = session.Stage;
             Check("session-ready", data != null && stage != null && stage.bgCamera != null && stage.UiRoot != null,
                   $"data={data != null} stage={stage != null}");
+            /* 【2026-12-03 回归守卫】未装载 CG 页时，页背景占位精灵（4×4 白贴图）不得 enabled：
+             * 否则世界原点 (0,0)=画面正中会画出一个白点，角色鉴赏深色底上最明显（用户报「原点标记」）。
+             * avg 层由剧本 initBg 正常打开，不在此断言；page/mask 必须关闭。 */
+            var bgLayers = stage.BgLayerState();
+            Check("bg-placeholder-hidden", !bgLayers.page && !bgLayers.mask,
+                  $"avg={bgLayers.avg} page={bgLayers.page} mask={bgLayers.mask}");
 
             bootGo = new GameObject("CgCharaSmokeBoot");
             var boot = bootGo.AddComponent<CgPlayerBootstrap>();   // edit-mode 不跑 Start，Headless=false

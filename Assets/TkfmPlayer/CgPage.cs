@@ -61,14 +61,17 @@ namespace TkfmPlayer
             return page;
         }
 
-        /* 背景节点 → (贴图名, 贴图对象) 快照（见 Create 里的注释）。
+        /* 背景节点 → (贴图名, _MainTex, _AlphaTex) 快照（见 Create 里的注释）。
          * 【关键】必须同时缓存 Texture 对象本身：cgbg 背景贴图在 bundle 里是 **hidden asset**
          * （不在 m_Container 里，GetAllAssetNames()/LoadAllAssets() 都拿不到），
-         * 唯一可用的句柄就是 Background 材质的 _MainTex PPtr —— 而材质回退会把它换掉。
+         * 唯一可用的句柄就是 Background 材质的 PPtr —— 而材质回退会把它换掉。
          * 另外 mainTexture 属性对 Hidden/InternalErrorShader 材质返回 null，
-         * 但 GetTexture("_MainTex") 走序列化的 m_TexEnvs，仍能读到（实测）。 */
-        readonly Dictionary<Transform, (string name, Texture2D tex)> bgTexNames
-            = new Dictionary<Transform, (string, Texture2D)>();
+         * 但 GetTexture("_MainTex") 走序列化的 m_TexEnvs，仍能读到（实测）。
+         * 【2026-12-03】_AlphaTex 也要一起抓：cg10301 前景层 cgbg10301b 的 _MainTex 只有
+         * RGB（alpha 恒 255），形状在 _AlphaTex；只抓 main 会把前景层画成不透明深色矩形
+         * （「夏日 露露」h1/h3 半屏黑回归）。 */
+        readonly Dictionary<Transform, (string name, Texture2D tex, Texture2D alpha)> bgTexNames
+            = new Dictionary<Transform, (string, Texture2D, Texture2D)>();
 
         void CaptureBackgroundTexNames()
         {
@@ -79,11 +82,12 @@ namespace TkfmPlayer
                 var r = t.GetComponent<Renderer>() ?? t.GetComponentInChildren<Renderer>(true);
                 if (r == null || r.sharedMaterial == null) continue;
                 var m = r.sharedMaterial;
-                Texture2D got = null;
+                Texture2D got = null, alpha = null;
                 try { got = m.GetTexture("_MainTex") as Texture2D; } catch { }
                 if (got == null) { try { got = m.mainTexture as Texture2D; } catch { } }
+                try { alpha = m.GetTexture("_AlphaTex") as Texture2D; } catch { }
                 string n = got != null ? got.name : m.name;
-                if (!string.IsNullOrEmpty(n)) bgTexNames[t] = (n, got);
+                if (!string.IsNullOrEmpty(n)) bgTexNames[t] = (n, got, alpha);
             }
         }
 
@@ -153,29 +157,39 @@ namespace TkfmPlayer
                 }
                 var r = t.GetComponent<Renderer>() ?? t.GetComponentInChildren<Renderer>(true);
                 /* 贴图来源（顺序重要）：
-                 * ① 建页时抓下的对象快照（CaptureBackgroundTexNames，材质回退**之前**）。
+                 * ① 建页时抓下的 _MainTex/_AlphaTex 快照（CaptureBackgroundTexNames，材质回退**之前**）。
                  *    这是设备端唯一可靠的路径：cgbg 贴图在 bundle 里是 hidden asset，
                  *    LoadAllAssets / GetAllAssetNames 都拿不到，只有材质 PPtr 能引用到它。
                  * ② 材质对象现成的 mainTexture（材质未被回退时）。 */
                 string texName = null;
-                Texture2D texCaptured = null;
+                Texture2D texCaptured = null, texAlphaCaptured = null;
                 if (bgTexNames.TryGetValue(t, out var captured))
                 {
                     texName = captured.name;
                     texCaptured = captured.tex;
+                    texAlphaCaptured = captured.alpha;
                 }
                 if (string.IsNullOrEmpty(texName) && r != null && r.sharedMaterial != null)
                 {
                     if (r.sharedMaterial.mainTexture != null) texName = r.sharedMaterial.mainTexture.name;
                     else if (!string.IsNullOrEmpty(r.sharedMaterial.name)) texName = r.sharedMaterial.name;
                 }
-                /* 【Bug1 2026-11-19】背景贴图取用优先级：
-                 * ① 建页时从原材质抓到的 Texture 对象（设备端主路径，hidden asset）；
-                 * ② alpha_png/<tex>.png（PC 导出直通 PNG，旧数据形态）；
-                 * ③ 页 bundle 内按名找（只对 container 里公开的贴图有效）。
+                /* 【2026-12-03 半屏黑回归修复】背景贴图取用优先级：
+                 * ① 建页时抓到的 _MainTex × _AlphaTex **现场合成**（straight alpha）——
+                 *    cg10301 前景层 cgbg10301b 的 _MainTex 是不带 alpha 的 RGB（alpha 恒 255），
+                 *    形状在 _AlphaTex；直接贴 _MainTex 会得到一块不透明深色矩形（h1/h3 半屏黑）。
+                 *    与 alpha_png 的导出算法同口径，设备端没有 alpha_png 时这是唯一正确路径。
+                 * ② alpha_png/<tex>.png（PC 导出端预合成图，既有验收基线）。
+                 * ③ 抓到的 _MainTex 原样（确实没有 _AlphaTex 的普通背景）。
+                 * ④ 页 bundle 内按名找（只对 container 里公开的贴图有效）。
                  * 都没有 → 保持禁用（沿用"不渲染"口径）。 */
-                Texture2D tex = texCaptured;
+                Texture2D tex = null;
+                if (texCaptured != null && texAlphaCaptured != null)
+                    tex = Stage.CompositeAlpha(texCaptured, texAlphaCaptured, "bg:" + n);
                 if (tex == null && texName != null) tex = Stage.LoadPng(Stage.Data.AlphaPngPath(texName));
+                /* 有 _AlphaTex 但合成失败（shader 缺失等）且没有 alpha_png 时，不能再退回
+                 * 无 alpha 的 _MainTex —— 那正是黑块本身。宁可不出这一层也不画错。 */
+                if (tex == null && texAlphaCaptured == null) tex = texCaptured;
                 if (tex == null && texName != null && !string.IsNullOrEmpty(Meta.bundleFile))
                 {
                     try

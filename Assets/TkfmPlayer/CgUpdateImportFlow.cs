@@ -131,7 +131,10 @@ namespace TkfmPlayer
                     AndroidImportUi.SetBusy(true);   // 复制目录期间按钮无效
                     AndroidDataImporter.StartSystemPicker();
                     if (string.IsNullOrEmpty(AndroidDataImporter.Error))
+                    {
+                        AndroidImportUi.BeginProgress("正在读取所选文件夹…");   // 系统选择器已返回：进入进度页，收掉导入说明
                         yield return AndroidDataImporter.WaitForResult(log, AndroidImportUi.SetStatus);
+                    }
                     AndroidImportUi.SetBusy(false);
                     if (!string.IsNullOrEmpty(AndroidDataImporter.Error)
                         || AndroidDataImporter.LastState == "error")
@@ -181,6 +184,7 @@ namespace TkfmPlayer
                     yield return FinishPage("导入失败\n\n" + AndroidDataImporter.Error, log, null, false);
                     yield break;
                 }
+                AndroidImportUi.BeginProgress("正在读取数据包…");     // 系统选择器已返回：进入进度页，收掉导入说明
                 yield return AndroidDataImporter.WaitForResult(log, AndroidImportUi.SetStatus);
                 AndroidImportUi.SetBusy(false);
                 if (AndroidDataImporter.LastState == "error")
@@ -363,7 +367,7 @@ namespace TkfmPlayer
                 {
                     // 编辑器 / 非暂存目录：整目录复制换入（与 zip 完整包同一套 staging/备份语义）
                     yield return RunWorker(() => DoFullImportFromDir(srcDir, target),
-                        () => "正在导入 playerdata 文件夹\n\n目标 " + target + "\n\n" + ProgressLine("复制中"));
+                        () => "正在导入数据文件夹\n\n目标 " + target + "\n\n" + ProgressLine("复制中"));
                     if (workerError != null)
                     {
                         yield return FinishPage("导入失败\n\n" + FirstLine(workerError.Message)
@@ -497,6 +501,7 @@ namespace TkfmPlayer
             // 再打开这些文件会直接拿到 null（S5b 报 22 个「cb 扫描打不开」、S7 报 8 个音频包），
             // 于是它们从重建的 gallery.json spines[] 里消失。必须先卸载句柄再扫描。
             ReleaseResidentBundles(log);
+            AndroidImportUi.BeginProgress("正在生成播放数据…");   // 收掉引导页正文（见 RunWorker 注释）
             AndroidImportUi.SetBusy(true);
             AndroidImportUi.SetStatus("正在生成播放数据…");
             var report = new CgPipelineReport();
@@ -755,6 +760,10 @@ namespace TkfmPlayer
         {
             workerError = null;
             lastLog = "";
+            /* 【2026-12-03 实机反馈】解析/落地阶段先收掉引导页正文（数据导入说明），
+             * 标题换成状态行首行（"正在解析更新包" / "正在落地原始数据"…）。
+             * 旧版整段工作期都留着引导页的「选 zip / 选文件夹…」说明，直到结果页才覆盖。 */
+            AndroidImportUi.BeginProgress(FirstLine(status()));
             AndroidImportUi.SetBusy(true);      // 工作阶段藏按钮（点了也不会有反应）
             var t = new Thread(() =>
             {

@@ -254,10 +254,17 @@ namespace TkfmPlayer
             camFx.worldRoot = worldRoot;
 
             // ---- 背景层精灵
+            /* 【2026-12-03 实机反馈「角色鉴赏屏幕正中一个白点」】三张精灵建出来就带 4×4 白
+             * 占位贴图，SpriteRenderer 默认 enabled=true → 未装载任何背景时，世界原点
+             * (0,0)=画面正中会画出一个 4×4 白点（角色鉴赏页没有全屏底图，深色底上最明显）。
+             * 占位贴图只服务于 Fit/尺寸口径；真正上屏必须由 SetAvgBg / AttachPage 打开。
+             * mask 原本就关，这里把 avg/page 一并归位。 */
             whiteSprite = MakeSprite(MakeWhiteTex());
             avgBgSprite = NewSprite("AvgBg", z: 0, order: -10);
             pageBgSprite = NewSprite("PageBg", z: 1, order: 0);
             maskSprite = NewSprite("BgMask", z: 2, order: 10);
+            avgBgSprite.enabled = false;
+            pageBgSprite.enabled = false;
             maskSprite.color = new Color(0, 0, 0, 0);
             maskSprite.enabled = false;
 
@@ -968,12 +975,37 @@ namespace TkfmPlayer
             }
             if (main == null) { LogFn($"[composite] skip {tag ?? m.name}: main=null alpha={alpha.name}"); return null; }
             if (ReferenceEquals(main, alpha)) return null;         // 自引用（Mosaic）：游戏也不乘
+
+            var composed = CompositeAlpha(main, alpha, tag ?? m.name);
+            if (composed == null) return null;
+            m.SetTexture("_AlphaTex", null);
+            m.SetTexture("_MainTex", composed);
+            m.EnableKeyword("_STRAIGHT_ALPHA_INPUT");
+            return composed;
+        }
+
+        /// <summary>
+        /// 把任意两张贴图按 `_MainTex × _AlphaTex` 语义现场合成为 straight RGBA32
+        /// （与导出端 alpha_png 逐像素同口径，亮度系数见 Tkfm/AlphaComposite）。
+        /// 结果按 main 贴图实例缓存，spine 材质与页背景四边形共用同一张。
+        ///
+        /// 【2026-12-03 实机回归：夏日 露露 h1/h3 半屏黑】cg10301 的第二个 Background
+        /// 四边形（前景遮挡层 cgbg10301b）材质是双贴图：`_MainTex` 只有 RGB（alpha 恒 255）、
+        /// 真正形状在 `_AlphaTex`。旧 SetupPageBackgrounds 把抓到的 `_MainTex` 直接贴到
+        /// Sprites/Default 上 → 一张不透明深色矩形盖住人物（h1/h3 共用 cg10301，h2 用
+        /// cg10302 所以正常）。PC 端以前靠 alpha_png 预合成图没暴露；设备端自解析管线
+        /// 不产出 alpha_png，必须在这里合成。
+        /// </summary>
+        public Texture2D CompositeAlpha(Texture2D main, Texture2D alpha, string tag = null)
+        {
+            if (main == null || alpha == null) return null;
+            if (ReferenceEquals(main, alpha)) return null;         // 自引用（Mosaic）：游戏也不乘
             if (alphaComposed.TryGetValue(main, out var cached) && cached != null) return cached;
 
             var sh = AlphaCompositeShader();
             if (sh == null)
             {
-                LogFn($"[composite] 缺 Tkfm/AlphaComposite shader，跳过 {m.name}");
+                LogFn($"[composite] 缺 Tkfm/AlphaComposite shader，跳过 {tag ?? main.name}");
                 return null;
             }
 
@@ -998,7 +1030,7 @@ namespace TkfmPlayer
             }
             catch (Exception e)
             {
-                LogFn($"[composite] {m.name} 合成失败 {e.GetType().Name}: {e.Message}");
+                LogFn($"[composite] {tag ?? main.name} 合成失败 {e.GetType().Name}: {e.Message}");
                 if (composed != null) { DestroyNow(composed); composed = null; }
             }
             finally
@@ -1010,10 +1042,7 @@ namespace TkfmPlayer
             if (composed == null) return null;
 
             alphaComposed[main] = composed;
-            m.SetTexture("_AlphaTex", null);
-            m.SetTexture("_MainTex", composed);
-            m.EnableKeyword("_STRAIGHT_ALPHA_INPUT");
-            LogFn($"[composite] {tag ?? m.name}: {main.name} × {alpha.name} → {w}x{h} RGBA");
+            LogFn($"[composite] {tag ?? main.name}: {main.name} × {alpha.name} → {w}x{h} RGBA");
             return composed;
         }
 

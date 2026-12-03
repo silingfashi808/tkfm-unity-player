@@ -545,6 +545,22 @@ namespace TkfmPlayer
             bodyText.gameObject.SetActive(body.Length > 0);
         }
 
+        /// <summary>进度阶段入口：清掉引导页正文（数据导入说明），标题可换成当前阶段名。
+        /// 【2026-12-03 实机反馈】旧版选择完 zip/文件夹后只 SetStatus，引导页的整段
+        /// 「导入 / 更新游戏数据包……选 zip……选文件夹……」原样留在屏幕上，直到结果页
+        /// 才被 WaitForIntro 覆盖 —— 解析/解包/跑管线整段都看着旧说明。
+        /// 现在进入任何工作阶段（复制/解析/落地/管线）前调用本方法：正文清空并禁用，
+        /// 标题换成阶段名（null/空 = 保留标题），下方状态行继续由 SetStatus 刷新。
+        /// 结果页 WaitForIntro → SetMessage 会重新铺标题+正文，不受影响。</summary>
+        public static void BeginProgress(string title = null)
+        {
+            EnsureUi();
+            ApplyScale();
+            if (!string.IsNullOrEmpty(title)) titleText.text = title;
+            bodyText.text = "";
+            bodyText.gameObject.SetActive(false);
+        }
+
         /// <summary>进度/错误文字（空串忽略——进度回调里常见空帧，避免覆盖成空白闪烁）。
         /// 注意：这里**不动按钮**。工作阶段的「按钮点了没反应」由调用方用 SetBusy(true) 关闭
         /// （旧版一直是「选择数据包」按钮挂在进度页上、点了没反应，实机观感很差）。</summary>

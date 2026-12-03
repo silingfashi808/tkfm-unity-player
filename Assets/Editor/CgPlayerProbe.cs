@@ -1401,6 +1401,13 @@ public static class CgPlayerProbe
                     && zBg.sharedMaterial.renderQueue == 2000
                     && zFg.sharedMaterial.renderQueue >= 3000,
                     $"bg={zBg?.sharedMaterial.renderQueue} fg={zFg?.sharedMaterial.renderQueue}");
+                // 【2026-12-03 回归守卫】前景层 cgbg10301b 是双贴图（_MainTex 无 alpha、
+                // 形状在 _AlphaTex）：必须用合成后的 RGBA（名字 <main>_rgba），否则把
+                // 不透明深色矩形贴上去 = 夏日 露露 h1/h3「半屏黑」。
+                var fgTex = zFg != null ? zFg.sharedMaterial.mainTexture as Texture2D : null;
+                Check("cg10301 前景层带 alpha（_MainTex×_AlphaTex 合成，不得回退无 alpha 原图）",
+                    fgTex != null && fgTex.name.EndsWith("_rgba", StringComparison.Ordinal),
+                    $"fgTex={fgTex?.name ?? "null"}");
                 bool spineAlive = rs.Any(r => r != null && r.gameObject.activeInHierarchy
                     && r.enabled && r.gameObject.name == "CG");
                 Check("cg10301 主 spine 渲染器保留（守卫全禁假阳性）", spineAlive, $"CG active={spineAlive}");

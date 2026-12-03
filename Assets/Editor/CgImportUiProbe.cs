@@ -29,8 +29,9 @@ public static class CgImportUiProbe
         AndroidImportUi.ClearStatus();
         Shot("import_intro.png");
 
-        // 进度页（真实流程在工作阶段 SetBusy(true) 藏按钮，这里同样调一次）
-        AndroidImportUi.SetMessage("导入 / 更新游戏数据包\n\n正在更新数据…");
+        // 进度页（真实流程：RunWorker/RunPipeline 先 BeginProgress 收掉引导页正文，
+        // 再 SetBusy(true) 藏按钮 + SetStatus 刷新状态行 —— 见 CgUpdateImportFlow.RunWorker）
+        AndroidImportUi.BeginProgress("正在更新数据");
         AndroidImportUi.SetBusy(true);
         AndroidImportUi.SetStatus("正在更新数据\n\n已落地 72 / 200（新增） · 替换 58\n\n[update] cb spine 扫描 128/313");
         Shot("import_progress.png");

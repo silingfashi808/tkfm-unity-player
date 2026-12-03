@@ -136,6 +136,17 @@ Python：`D:\py-uv`（所有第三方库，勿再建 venv）；ffmpeg：`C:\User
 
 > 验证：`TouchEmoDump --ids 10057,10001` 全 0；`TouchUxProbe` **8/8 PASS**（新工具，`-executeMethod TouchUxProbe.Run`）。
 
+### 2026-12-03 第四轮实机反馈（三项：原点标记 / 导入说明残留 / 半屏黑回归）
+
+| 任务 | 落点 | 口径 |
+|---|---|---|
+| #1 角色鉴赏「原点标记」 | `CgStage.Build` | AvgBg/PageBg 背景精灵建出即带 4×4 白占位贴图、SpriteRenderer 默认 enabled → 未装载背景时世界原点 (0,0)=画面正中一个白点（鉴赏页没有全屏底图，深色底上最明显）。改为 Build 起三张背景精灵一律 disabled，真正上屏由 `SetAvgBg`/`AttachPage` 打开。冒烟新增 `bg-placeholder-hidden`（avg=true 来自剧情 initBg，page/mask 必须 false） |
+| #2 解析阶段残留导入说明 | `AndroidImportUi.BeginProgress` + `CgUpdateImportFlow` | 系统选择器返回后的复制阶段 / RunWorker（标题取状态行首行）/ RunPipeline 调 BeginProgress：清空并禁用正文、换标题；结果页 `WaitForIntro→SetMessage` 原样恢复。`CgImportUiProbe` 的进度页出图同步改 |
+| #3 夏日 露露 h1/h3 半屏黑（回归） | `CgPage.CaptureBackgroundTexNames`/`SetupPageBackgrounds` + `CgStage.CompositeAlpha` | cg10301 前景四边形 `Background (1)` 材质是双贴图：`_MainTex`=cgbg10301b_rgb（alpha 恒 255）、形状在 `_AlphaTex`。2026-11-20 Bug1 改成「抓到的 _MainTex 优先」后把无 alpha 原图贴到 Sprites/Default → 不透明深色矩形盖住半屏（h1=savg10301 / h3=savg10303 共用 cg10301；h2 用 cg10302 所以正常）。修法：抓取快照带 `_AlphaTex`，取图优先级 ① `Stage.CompositeAlpha(main,alpha)` 现场合成（与 alpha_png 同算法，设备端无 alpha_png 也可用）② alpha_png ③ 无掩码时才用 _MainTex；有掩码但合成失败则不画该层。探针新增「cg10301 前景层带 alpha」（fgTex 必须 `_rgba`） |
+
+> 验证：`CgPlayerProbe` **266 PASS / 0 FAIL**（fgTex=cgbg10301b_rgb_rgba）；`CgCharaViewerSmoke` **271 ALL PASS**（含新 `bg-placeholder-hidden`）；编译 0 error。
+> APK：`D:/Unity/exp/out/apk/TkfmPlayer.apk`（2026-12-03 19:23，110 MB，`TkfmPlayerApkBuild.Build` / IL2CPP+ARM64 / result=Succeeded / errors=0；旧包备份 `TkfmPlayer_20261203_1641.apk`）。
+
 ## 二、常用命令
 
 ```bash
