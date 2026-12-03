@@ -25,6 +25,10 @@
 // 文件侧排除：31007 个 mp3 帧级全量校验 0 损坏（verify_mp3_integrity_20261117.py）。
 // 残差（未修，TODO 登记）：listener z=-100 而 maxDistance=1 → CustomRolloff 全程出界
 // （clamp 语义 = 恒 0.5 增益），真值曲线（m_Pre/PostInfinity=2 Loop）近场设计未生效。
+// 【2026-12-03】设备端 bundle 音频改为"挂载一次 + 按单条 LoadAssetAsync"（真值
+// SoundBox.LocalLoadSound → RMS.LoadAssetCoroutine），不再整包 LoadAllAssets 解码：
+// 首次点击成本从 183~914ms 降到单条 mp3 装载；详见 bundle 段注释与工作区报告
+// work/out/音频加载优化_2026-12-03.md。
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -56,7 +60,6 @@ namespace TkfmPlayer
         AudioSource bgmSource;
         int bgmId;
         readonly Dictionary<string, AudioClip> clipCache = new Dictionary<string, AudioClip>();
-        readonly Dictionary<string, AssetBundle> bundleAudioBundles = new Dictionary<string, AssetBundle>();
         readonly List<AudioSource> oneShots = new List<AudioSource>();
         readonly Dictionary<string, AudioSource> loopSources = new Dictionary<string, AudioSource>();   // 'se'(op31)。
         // 【F5b】op30 循环人声不再进这个单槽字典——真值是逐角色字典
@@ -234,10 +237,10 @@ namespace TkfmPlayer
             int g = gen;   // 跨批量清（ClearAudioCache）的在途装载：落地时代号已变 = 已被剧本边界作废，不再入缓存
             // 装载耗时（>30ms 才打）：2026-11-30 角色鉴赏「首点卡一下」的取证钩子 ——
             // 散文件路径 = SendWebRequest + DownloadHandlerAudioClip.GetContent（mp3 解码），
-            // bundle 路径 = 整包 ReadAllBytes+LoadAllAssets（见 LoadClipFromBundle）。
+            // bundle 路径 = 挂载 + 单条 LoadAssetAsync（见 LoadClipFromBundle，2026-12-03 起）。
             var sw = System.Diagnostics.Stopwatch.StartNew();
             // 【设备端音频名表 P6】"<bundleFile>/<assetName>" 形态 = bundle 名表条目：
-            // 直接 LoadAsset<AudioClip>，时长走装载后的真值（CacheDuration 回填推进门）。
+            // 挂载 + 单条 LoadAssetAsync，时长走装载后的真值（CacheDuration 回填推进门）。
             if (rel.Contains(".bundle/"))
             {
                 yield return LoadClipFromBundle(rel, g, done);
@@ -266,174 +269,485 @@ namespace TkfmPlayer
 
         /// <summary>
         /// 角色鉴赏首点预热：把一条语音装配进 <see cref="clipCache"/>（不播放、不改任何播放状态）。
-        /// 散文件路径（PC / APK 载荷里的 mp3）在这里就是 UnityWebRequest + mp3 解码，
-        /// 预热点过之后播放期再取是纯字典命中。bundle 名表条目不走这里
-        /// （整包解码交给 <see cref="PreloadBundleAsync"/>，单条 LoadAsset 对这批包不可靠）。
+        /// 散文件路径（PC / APK 载荷里的 mp3）在这里就是 UnityWebRequest + mp3 解码；
+        /// 设备端 bundle 名表条目（`&lt;bundle&gt;.bundle/&lt;asset&gt;`）走 2026-12-03 的单条
+        /// 异步路径（挂载 bundle + LoadAssetAsync，只解码这一条，见 <see cref="LoadClipFromBundle"/>）。
+        /// 预热点过之后播放期再取是纯字典命中。
         /// </summary>
         public void WarmVoice(string name)
         {
             if (!Enabled || SpeedMode) return;
             string rel = data.ResolveVoice(name);
-            if (rel == null || rel.Contains(".bundle/")) return;
+            if (rel == null) return;
             if (clipCache.ContainsKey(rel)) return;
             host.StartCoroutine(LoadClip(rel, _ => { }));   // 装载即入缓存，回调丢弃
         }
 
-        // bundle 名表装载：LoadAsset 后 Unload(false)（保留已加载 clip 的数据本体）。
-        // 时长回填（推进门在装载后取，P6 契约）；miss 不入缓存。
-        // 【Bug2 2026-11-18 定案】LoadAsset<AudioClip>(短名) 对这批 mp3 bundle 系统性 NULL：
-        // GetAllAssetNames 返回**小写归一路径**（assets/resourcesbuild/music/bgm1/bgm002.mp3），
-        // 但 LoadAsset 匹配需要**真实大小写全路径**（Assets/ResourcesBuild/...，Editor 探针实测：
-        // 短名/带扩展名/小写全路径全 NULL，只有真实大小写全路径命中）。跨版本最稳口径 =
-        // LoadAllAssets<AudioClip>() 按 name 过滤。
-        // 【2026-11-18 卡顿修复】sound 包平均 46 clip/包，每次 miss 都整包解码只为拿 1 个
-        // → 实机人声起播前卡 0-4s。bundleClipCache = bundleFile → 全部 clip 按 name 收纳：
-        // 同包第一句付一次整包解码，其后包内任意 clip 直接命中（与 PC 版散文件 clipCache
-        // 全量驻留同内存口径；剧本边界 ClearAudioCache 一并清）。
-        // 【2026-11-19 BGM 无声修复】Streaming clip 需要 bundle 数据源活着；改为保存
-        // bundleAudioBundles[bundleFile] = ab，不再 Unload，等待 ClearAudioCache 统一卸载。
-        readonly Dictionary<string, Dictionary<string, AudioClip>> bundleClipCache =
-            new Dictionary<string, Dictionary<string, AudioClip>>();
+        /* ============================================================ bundle 音频：按需单条异步装载
+         * 【2026-12-03 实机反馈 #2「语音是异步加载，但加载时间长、卡顿明显」重做】
+         * 真值（work/out/disasm_touch/SoundBox__LocalLoadSound.asm @0x24faa20）：
+         *   RMSPreLoadMgr.GetResObj(soundName) 命中 → PlayLoadedSound；
+         *   未命中 → 置 loading 标志(0x5D) → RMS.LoadAssetCoroutine_2(soundName, EndEvent, ErrorEvent)
+         *   —— **按单条资产异步**，不是整包 LoadAllAssets。UI_ChaInfo.ClickedVoiceObj 也只调
+         *   AudioSys.PlaySound(voiceID)，没有任何"整包预解码"。
+         * 旧实现（2026-11-18 卡顿修复）为了绕开"LoadAsset 短名系统性 NULL"改成整包
+         * LoadAllAssets<AudioClip>：同包平均 46 条全解码，首次 miss 实机主线程冻结 183~914ms。
+         *
+         * 现在三层：
+         *   ① 挂载：AssetBundle.LoadFromFileAsync(path, crc=0, offset) —— 异步、按需从盘读，
+         *      避免 File.ReadAllBytes + LoadFromMemory 的 managed 整包拷贝。
+         *      offset = 文件头前 64 字节里 "UnityFS" 的位置（数据文件可能带 1 字节非 UnityFS
+         *      前缀；与设备导入 CgDevicePipeline.ProbeBundleOffset 同口径，且能覆盖
+         *      "前缀不止 1 字节"的实机包）。失败/探测不到 → 回退 LoadFromMemory（旧路径）。
+         *   ② 单条：GetAllAssetNames() 建 name→path 映射 → ab.LoadAssetAsync<AudioClip>(path)。
+         *      映射大小写不敏感，收全路径 / 去扩展 basename / 带扩展 basename；实际传给
+         *      LoadAssetAsync 的是 GetAllAssetNames 返回的**原样字符串**（旧结论"只有真实
+         *      大小写全路径命中"不再需要手工重建大小写）。
+         *   ③ 兜底：单条 API 若返回 null（对个别包不可用），该包标记 singleAssetUnreliable，
+         *      改走整包 LoadAllAssetsAsync —— 只在必要时，仍由引擎分帧。
+         * 同一 bundle 只挂一次；同一 clip 的并发请求复用一个 AssetBundleRequest；同一 bundle
+         * 的整包兜底请求也共享。所有 Unity API 都在主线程协程里。Streaming clip 依赖 bundle
+         * 数据源，句柄常驻 bundleStates，只有 ClearAudioCache 才 Unload(false)。
+         */
+        sealed class AudioBundleState
+        {
+            public string bundleFile;
+            public AssetBundle ab;                       // 已挂载句柄（Streaming clip 的数据源）
+            public AssetBundleCreateRequest mountReq;    // 在途挂载（同包并发复用）
+            public bool mountStarted, mountFailed, disposed;
+            public bool mountUsedMemoryFallback;
+            public int mountOffset;
+            public System.Diagnostics.Stopwatch mountSw;
+            public Dictionary<string, string> pathByName;   // 归一 key → GetAllAssetNames 原样路径
+            public readonly Dictionary<string, AudioClip> clips = new Dictionary<string, AudioClip>();
+            public readonly Dictionary<string, AssetBundleRequest> clipReqs = new Dictionary<string, AssetBundleRequest>();
+            public Dictionary<string, AudioClip> pack;      // 整包兜底（仅 singleAssetUnreliable 时建）
+            public AssetBundleRequest packReq;
+            public bool singleAssetUnreliable;
+        }
+        readonly Dictionary<string, AudioBundleState> bundleStates = new Dictionary<string, AudioBundleState>();
+
+        // ---- 观测钩子（Editor 探针 / 冒烟断言；只读，ResetLoadStats 后从 0 计）----
+        public int BundleMountCount { get; private set; }
+        public int BundleMountFailCount { get; private set; }
+        public int BundleMemoryFallbackCount { get; private set; }
+        public int ClipLoadCount { get; private set; }            // 单条异步成功次数
+        public int ClipLoadFailCount { get; private set; }        // 最终取不到 clip 的次数
+        public int SingleAssetMissCount { get; private set; }     // LoadAssetAsync 返回 null（随后整包兜底）
+        public int WholePackFallbackCount { get; private set; }   // 整包 LoadAllAssetsAsync 次数（正常应恒 0）
+        public long LastBundleMountMs { get; private set; }
+        public long LastClipLoadMs { get; private set; }          // 端到端（含挂载）
+        public long LastClipLoadDecodeMs { get; private set; }    // 挂载完成后的单条装载
+        public bool LastClipLoadWasSingle { get; private set; }
+        public int MountedBundleCount { get { int n = 0; foreach (var s in bundleStates.Values) if (s.ab != null) n++; return n; } }
+        public int LoadedClipCount { get { int n = 0; foreach (var s in bundleStates.Values) n += s.pack != null ? s.pack.Count : s.clips.Count; return n; } }
+        public int InFlightClipLoads { get { int n = 0; foreach (var s in bundleStates.Values) n += s.clipReqs.Count; return n; } }
+
+        public void ResetLoadStats()
+        {
+            BundleMountCount = BundleMountFailCount = BundleMemoryFallbackCount = 0;
+            ClipLoadCount = ClipLoadFailCount = SingleAssetMissCount = WholePackFallbackCount = 0;
+            LastBundleMountMs = LastClipLoadMs = LastClipLoadDecodeMs = 0;
+            LastClipLoadWasSingle = false;
+        }
+
+        AudioBundleState StateOf(string bundleFile)
+        {
+            if (!bundleStates.TryGetValue(bundleFile, out var st))
+            {
+                st = new AudioBundleState { bundleFile = bundleFile };
+                bundleStates[bundleFile] = st;
+            }
+            return st;
+        }
+
+        /// <summary>文件头前 64 字节里 "UnityFS" 的位置（0 = 无前缀；&gt;0 = 前缀长度；-1 = 不是 UnityFS 包）。
+        /// 与 CgDevicePipeline.ProbeBundleOffset 同口径（比"首字节非 U 就 offset=1"稳：
+        /// 2026-12-01 实机出现过前缀不止 1 字节的包）。</summary>
+        static int ProbeBundleOffset(string path)
+        {
+            try
+            {
+                using (var fs = File.OpenRead(path))
+                {
+                    var head = new byte[64];
+                    int got = fs.Read(head, 0, head.Length);
+                    for (int i = 0; i + 7 <= got; i++)
+                    {
+                        if (head[i] != 'U' || head[i + 1] != 'n' || head[i + 2] != 'i') continue;
+                        if (System.Text.Encoding.ASCII.GetString(head, i, 7) == "UnityFS") return i;
+                    }
+                }
+            }
+            catch { }
+            return -1;
+        }
+
+        /// <summary>挂载一个音频 bundle：同包只挂一次，并发协程共享同一个 AssetBundleCreateRequest。
+        /// 先 LoadFromFileAsync（offset 跳过前缀），失败回退旧的内存装载。</summary>
+        IEnumerator EnsureBundleMounted(AudioBundleState st)
+        {
+            if (st.ab != null || st.mountFailed || st.disposed) yield break;
+            if (!st.mountStarted)
+            {
+                st.mountStarted = true;
+                st.mountSw = System.Diagnostics.Stopwatch.StartNew();
+                string path = data.BundlePath(st.bundleFile);
+                if (!File.Exists(path))
+                {
+                    st.mountFailed = true;
+                    BundleMountFailCount++;
+                    LogFn($"[audio] bundle 缺失 {st.bundleFile}");
+                    yield break;
+                }
+                st.mountOffset = ProbeBundleOffset(path);
+                if (st.mountOffset >= 0)
+                {
+                    try
+                    {
+                        st.mountReq = st.mountOffset > 0
+                            ? AssetBundle.LoadFromFileAsync(path, 0u, (ulong)st.mountOffset)
+                            : AssetBundle.LoadFromFileAsync(path);
+                    }
+                    catch (Exception e)
+                    {
+                        LogFn($"[audio] LoadFromFileAsync 异常 {st.bundleFile}: {e.Message}");
+                        st.mountReq = null;
+                    }
+                }
+                if (st.mountReq == null)
+                {
+                    MountBundleFromMemory(st);   // 同步回退（函数内记账后返回）
+                    yield break;
+                }
+            }
+            if (st.mountReq != null && !st.mountReq.isDone) yield return st.mountReq;
+            if (st.ab != null || st.mountFailed || st.disposed) yield break;
+            AssetBundle ab = null;
+            try { ab = st.mountReq != null ? st.mountReq.assetBundle : null; }
+            catch (Exception e) { LogFn($"[audio] LoadFromFileAsync 结果异常 {st.bundleFile}: {e.Message}"); }
+            st.mountReq = null;
+            if (ab != null) FinishMount(st, ab, false);
+            else MountBundleFromMemory(st);
+        }
+
+        /// <summary>挂载失败/异步不可用时的旧路径同步兜底（整文件读入 + 按探测偏移剥前缀）。
+        /// 比 CgUpdateUnpacker.Stripped 多覆盖"前缀不止 1 字节"的实机包。</summary>
+        void MountBundleFromMemory(AudioBundleState st)
+        {
+            BundleMemoryFallbackCount++;
+            string path = data.BundlePath(st.bundleFile);
+            try
+            {
+                byte[] raw = File.ReadAllBytes(path);
+                int off = st.mountOffset;
+                if (off < 0) off = CgUpdateUnpacker.LooksLikeBundle(raw) ? 1 : 0;
+                byte[] body = raw;
+                if (off > 0 && raw.Length > off)
+                {
+                    body = new byte[raw.Length - off];
+                    Buffer.BlockCopy(raw, off, body, 0, body.Length);
+                }
+                var ab = AssetBundle.LoadFromMemory(body);
+                if (ab != null) { FinishMount(st, ab, true); return; }
+            }
+            catch (Exception e) { LogFn($"[audio] bundle 内存装载异常 {st.bundleFile}: {e.Message}"); }
+            st.mountFailed = true;
+            BundleMountFailCount++;
+            LogFn($"[audio] bundle 装载失败 {st.bundleFile}");
+        }
+
+        void FinishMount(AudioBundleState st, AssetBundle ab, bool memory)
+        {
+            if (st.disposed) { try { ab.Unload(false); } catch { } return; }   // 清理后才落地：不留无用句柄
+            st.ab = ab;
+            st.mountUsedMemoryFallback = memory;
+            LastBundleMountMs = st.mountSw != null ? st.mountSw.ElapsedMilliseconds : 0;
+            BundleMountCount++;
+            LogFn($"[audio] bundle 挂载 {st.bundleFile} {LastBundleMountMs}ms"
+                + (memory ? "（内存回退）" : $"（LoadFromFileAsync offset={st.mountOffset}）"));
+        }
+
+        /// <summary>GetAllAssetNames → 归一映射（每包只建一次）。key 收全路径 / 带扩展 basename /
+        /// 去扩展 basename，大小写不敏感；value 是 GetAllAssetNames 的原样字符串。</summary>
+        bool EnsureAssetMap(AudioBundleState st)
+        {
+            if (st.pathByName != null) return true;
+            if (st.ab == null) return false;
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (var p in st.ab.GetAllAssetNames())
+                {
+                    if (string.IsNullOrEmpty(p)) continue;
+                    string full = p.Replace('\\', '/');
+                    map[full] = p;
+                    string file = Path.GetFileName(full);
+                    if (!string.IsNullOrEmpty(file)) map[file] = p;
+                    string bare = Path.GetFileNameWithoutExtension(full);
+                    if (!string.IsNullOrEmpty(bare)) map[bare] = p;
+                }
+            }
+            catch (Exception e) { LogFn($"[audio] GetAllAssetNames 异常 {st.bundleFile}: {e.Message}"); }
+            st.pathByName = map;
+            return true;
+        }
+
+        static string ResolveAssetPath(AudioBundleState st, string asset)
+        {
+            if (st.pathByName == null) return null;
+            string key = asset.Replace('\\', '/');
+            if (st.pathByName.TryGetValue(key, out var p)) return p;
+            string bare = Path.GetFileNameWithoutExtension(key);
+            if (!string.IsNullOrEmpty(bare) && st.pathByName.TryGetValue(bare, out p)) return p;
+            string file = Path.GetFileName(key);
+            if (!string.IsNullOrEmpty(file) && st.pathByName.TryGetValue(file, out p)) return p;
+            return null;
+        }
+
+        /// <summary>整包兜底（只有单条 API 对某包不可用才走）。同包并发共享同一个请求。</summary>
+        IEnumerator EnsureWholePack(AudioBundleState st)
+        {
+            if (st.pack != null || st.disposed || st.ab == null) yield break;
+            if (st.packReq == null)
+            {
+                try { st.packReq = st.ab.LoadAllAssetsAsync<AudioClip>(); }
+                catch (Exception e)
+                {
+                    LogFn($"[audio] LoadAllAssetsAsync 异常 {st.bundleFile}: {e.Message}");
+                    st.packReq = null;
+                }
+                if (st.packReq == null) yield break;
+                WholePackFallbackCount++;
+                LogFn($"[audio] 整包兜底 {st.bundleFile}（单条 LoadAssetAsync 不可用，已缓存 {st.clips.Count} 条）");
+            }
+            if (!st.packReq.isDone) yield return st.packReq;
+            if (st.pack != null || st.disposed) yield break;
+            var pack = new Dictionary<string, AudioClip>();
+            UnityEngine.Object[] all = null;
+            try { all = st.packReq.allAssets; }
+            catch (Exception e) { LogFn($"[audio] 整包结果异常 {st.bundleFile}: {e.Message}"); }
+            if (all != null)
+                foreach (var o in all)
+                {
+                    var c = o as AudioClip;
+                    if (c != null) pack[c.name] = c;
+                }
+            st.pack = pack;
+            st.packReq = null;
+        }
+
+        /// <summary>一条 clip 落地：回填时长（推进门 P6 契约）+ 入 rel 缓存（gen 守卫）+ 回调。</summary>
+        void CompleteClip(string rel, AudioClip clip, int g, Action<AudioClip> done)
+        {
+            if (clip == null) { done(null); return; }
+            data.CacheDuration(rel, clip.length);
+            if (g == gen) clipCache[rel] = clip;
+            done(clip);
+        }
 
         IEnumerator LoadClipFromBundle(string rel, int g, Action<AudioClip> done)
         {
             int slash = rel.IndexOf('/');
             string bundleFile = slash > 0 ? rel.Substring(0, slash) : rel;
             string asset = slash > 0 ? rel.Substring(slash + 1) : rel;
-            // 包级缓存命中：零 IO 零解码
-            if (bundleClipCache.TryGetValue(bundleFile, out var pack))
+            var st = StateOf(bundleFile);
+            var totalSw = System.Diagnostics.Stopwatch.StartNew();
+
+            // 1) 已解出的单条缓存：零 IO 零解码（保持"同帧回调"契约）
+            if (st.clips.TryGetValue(asset, out var hit) && hit != null)
             {
-                var hit = pack.TryGetValue(asset, out var c0) ? c0 : null;
-                if (hit != null)
+                CompleteClip(rel, hit, g, done);
+                yield break;
+            }
+            if (st.pack != null)
+            {
+                if (st.pack.TryGetValue(asset, out var ph) && ph != null) CompleteClip(rel, ph, g, done);
+                else
                 {
-                    data.CacheDuration(rel, hit.length);
-                    if (g == gen) clipCache[rel] = hit;
-                    done(hit);
+                    ClipLoadFailCount++;
+                    LogFn($"[audio] bundle 里没有 {asset}（{bundleFile}，已装载过整包）");
+                    done(null);
+                }
+                yield break;
+            }
+
+            // 2) 挂载（同包复用；并发协程等同一个 create request）
+            if (st.ab == null) yield return EnsureBundleMounted(st);
+            if (st.disposed || st.ab == null)
+            {
+                if (!st.disposed) { ClipLoadFailCount++; LogFn($"[audio] bundle 装载失败 {bundleFile}"); }
+                done(null);
+                yield break;
+            }
+
+            // 3) 挂载窗口里可能已被别的协程解出来，复核一次
+            if (st.clips.TryGetValue(asset, out hit) && hit != null) { CompleteClip(rel, hit, g, done); yield break; }
+            if (st.pack != null)
+            {
+                if (st.pack.TryGetValue(asset, out var ph2) && ph2 != null) CompleteClip(rel, ph2, g, done);
+                else { ClipLoadFailCount++; LogFn($"[audio] bundle 里没有 {asset}（{bundleFile}）"); done(null); }
+                yield break;
+            }
+
+            // 4) 单条异步（真值 SoundBox.LocalLoadSound → RMS.LoadAssetCoroutine 口径）
+            if (!st.singleAssetUnreliable && EnsureAssetMap(st))
+            {
+                string exact = ResolveAssetPath(st, asset);
+                if (exact == null)
+                {
+                    // GetAllAssetNames 未命中 = 包里真的没有；不白解码整包
+                    ClipLoadFailCount++;
+                    LogFn($"[audio] bundle 里没有 {asset}（{bundleFile}，GetAllAssetNames 未命中）");
+                    done(null);
                     yield break;
                 }
-                LogFn($"[audio] bundle 里没有 {asset}（{bundleFile}，已装载过整包）");
-                done(null);
-                yield break;
+                long t0 = totalSw.ElapsedMilliseconds;
+                if (!st.clipReqs.TryGetValue(exact, out var req) || req == null)
+                {
+                    try { req = st.ab.LoadAssetAsync<AudioClip>(exact); }
+                    catch (Exception e)
+                    {
+                        LogFn($"[audio] LoadAssetAsync 异常 {asset}（{bundleFile}）: {e.Message}");
+                        req = null;
+                    }
+                    if (req == null) st.singleAssetUnreliable = true;
+                    else st.clipReqs[exact] = req;
+                }
+                if (req != null)
+                {
+                    if (!req.isDone) yield return req;
+                    st.clipReqs.Remove(exact);
+                    // 并发请求：先落地的那个已入缓存 → 本次按命中处理，不重复计数
+                    if (st.clips.TryGetValue(asset, out var shared) && shared != null)
+                    {
+                        CompleteClip(rel, shared, g, done);
+                        yield break;
+                    }
+                    AudioClip clip = null;
+                    try { clip = req.asset as AudioClip; }
+                    catch (Exception e) { LogFn($"[audio] LoadAssetAsync 结果异常 {asset}（{bundleFile}）: {e.Message}"); }
+                    if (clip != null)
+                    {
+                        if (st.disposed) { done(null); yield break; }
+                        LastClipLoadMs = totalSw.ElapsedMilliseconds;
+                        LastClipLoadDecodeMs = LastClipLoadMs - t0;
+                        LastClipLoadWasSingle = true;
+                        ClipLoadCount++;
+                        st.clips[asset] = clip;
+                        if (LastClipLoadMs >= 30)
+                            LogFn($"[audio] 单条 {asset} ← {bundleFile} {LastClipLoadMs}ms（装载 {LastClipLoadDecodeMs}ms，包内驻留 {st.clips.Count}）");
+                        CompleteClip(rel, clip, g, done);
+                        yield break;
+                    }
+                    // 返回 null：单条 API 对这批包不可用 → 标记后整包兜底（每包只用一次）
+                    st.singleAssetUnreliable = true;
+                    SingleAssetMissCount++;
+                    LogFn($"[audio] LoadAssetAsync 未命中 {asset}（{bundleFile}），回退整包");
+                }
             }
-            var sw2 = System.Diagnostics.Stopwatch.StartNew();
-            if (!LoadBundlePack(bundleFile, g, out var pack2, out int clipN))
+
+            // 5) 整包兜底
+            yield return EnsureWholePack(st);
+            if (st.pack != null && st.pack.TryGetValue(asset, out var pc) && pc != null)
             {
-                done(null);
-                yield break;
+                LastClipLoadMs = totalSw.ElapsedMilliseconds;
+                LastClipLoadDecodeMs = LastClipLoadMs;
+                LastClipLoadWasSingle = false;
+                CompleteClip(rel, pc, g, done);
             }
-            long msPack = sw2.ElapsedMilliseconds;
-            var clip = pack2 != null && pack2.TryGetValue(asset, out var c1) ? c1 : null;
-            if (clip != null)
+            else
             {
-                data.CacheDuration(rel, clip.length);
-                if (g == gen) clipCache[rel] = clip;
+                ClipLoadFailCount++;
+                LogFn($"[audio] bundle 里没有 {asset}（{bundleFile}）");
+                done(null);
             }
-            else LogFn($"[audio] bundle 里没有 {asset}（{bundleFile}）");
-            if (msPack >= 30) LogFn($"[audio] 整包 {bundleFile} {msPack}ms（{clipN} clip，取 {asset}）");
-            done(clip);
         }
 
-        /// <summary>
-        /// bundle 装载 + 整包解码，写进 bundleClipCache。同步、主线程、代价随包体积线性增长，
-        /// 由 <see cref="LoadClipFromBundle"/>（播放期 miss）与 <see cref="PreloadBundle"/>（loading 窗口）共用。
-        /// 【2026-11-27 卡顿归因】实测播放期 &gt;400ms 的尖峰全部出自这里：语音包 4.4MB 的
-        /// ReadAllBytes + LoadFromMemory + LoadAllAssets&lt;AudioClip&gt;（平均 46 clip/包）在主线程一次做完。
-        /// </summary>
-        bool LoadBundlePack(string bundleFile, int g, out Dictionary<string, AudioClip> pack, out int clipCount)
+        /// <summary>同步版预载：只挂载 bundle（LoadFromFile + 前缀偏移），**不整包解码**。
+        /// 给没有 loading 窗口的入口（开场剧本 / R / N / B）兜底 —— 比整包解码便宜两个量级，
+        /// 首次发声由 <see cref="LoadClipFromBundle"/> 走单条异步（引擎分帧）。
+        /// 已挂载 / 异步挂载在途则立即返回（交给在途请求）。</summary>
+        public void PreloadBundle(string bundleFile)
         {
-            pack = null;
-            clipCount = 0;
+            if (string.IsNullOrEmpty(bundleFile) || !Enabled) return;
+            var st = StateOf(bundleFile);
+            if (st.ab != null || st.mountStarted) return;
             string path = data.BundlePath(bundleFile);
             if (!File.Exists(path))
             {
-                LogFn($"[audio] bundle 缺失 {bundleFile}");
-                return false;
+                st.mountFailed = true;
+                BundleMountFailCount++;
+                LogFn($"[preload] audio 缺包 {bundleFile}");
+                return;
             }
-            byte[] bytes = File.ReadAllBytes(path);
-            var ab = AssetBundle.LoadFromMemory(CgUpdateUnpacker.Stripped(bytes));
-            if (ab == null)
+            st.mountStarted = true;
+            st.mountSw = System.Diagnostics.Stopwatch.StartNew();
+            st.mountOffset = ProbeBundleOffset(path);
+            AssetBundle ab = null;
+            if (st.mountOffset >= 0)
             {
-                LogFn($"[audio] bundle 装载失败 {bundleFile}");
-                return false;
-            }
-            var pack2 = new Dictionary<string, AudioClip>();
-            try
-            {
-                foreach (var c in ab.LoadAllAssets<AudioClip>())
+                try
                 {
-                    if (c == null) continue;
-                    pack2[c.name] = c;
-                    clipCount++;
+                    ab = st.mountOffset > 0
+                        ? AssetBundle.LoadFromFile(path, 0u, (ulong)st.mountOffset)
+                        : AssetBundle.LoadFromFile(path);
                 }
+                catch (Exception e) { LogFn($"[preload] audio LoadFromFile 异常 {bundleFile}: {e.Message}"); }
             }
-            catch (Exception e)
-            {
-                LogFn($"[audio] bundle 资产异常 {bundleFile}: {e.Message}");
-            }
-            // 【2026-11-19】不 Unload：Streaming clip 依赖 bundle 数据源。
-            // 保存 bundle 与 clip 包，待 ClearAudioCache 统一卸载。
-            if (g == gen)
-            {
-                bundleClipCache[bundleFile] = pack2;
-                bundleAudioBundles[bundleFile] = ab;
-            }
-            else ab.Unload(false);   // 过期装载（剧本边界已清场）：不写回缓存，直接卸掉句柄
-            pack = pack2;
-            return true;
-        }
-
-        /// <summary>同步版预载：给没有 loading 窗口的入口（开场剧本 / R / N / B）兜底用。
-        /// 图鉴路径一律走 <see cref="PreloadBundleAsync"/>，否则 loading 图标会整段冻住。</summary>
-        public void PreloadBundle(string bundleFile)
-        {
-            if (string.IsNullOrEmpty(bundleFile) || bundleClipCache.ContainsKey(bundleFile)) return;
-            if (!Enabled) return;
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            if (LoadBundlePack(bundleFile, gen, out _, out int n))
-                LogFn($"[preload] audio {bundleFile} {n} clip {sw.ElapsedMilliseconds}ms（同步）");
+            if (ab != null) FinishMount(st, ab, false);
+            else MountBundleFromMemory(st);
         }
 
         /// <summary>
-        /// PrepareScript 窗口用：把剧本会用到的一个音频包整包装载进 bundleClipCache，
-        /// 播放期首次发声就变成纯字典命中（零 IO、零解码）。已缓存则立即返回。
-        /// 不改音质/音量/时序 —— 只把首次装载的成本从播放期挪到 loading。
-        ///
-        /// 【为什么用协程 + LoadAllAssetsAsync】实测同步版单包 183~914ms，loading 的翻转
-        /// 图标会整段冻住，观感比播放期卡顿更差。读盘与 bundle 反序列化 Unity 没有异步 API
-        /// （仍同步，实测占小头），整包解码走 LoadAllAssetsAsync 由引擎分摊到多帧。
+        /// PrepareScript 窗口用：**只挂载 bundle handle**（LoadFromFileAsync，异步、无 managed
+        /// 整包拷贝），不整包解码。已挂载立即返回。播放期首次发声由单条 LoadAssetAsync 完成
+        /// （真值 SoundBox.LocalLoadSound 口径），不再出现整包 183~914ms 的主线程冻结。
+        /// 需要"首点零等待"的入口用 <see cref="PreloadClipAsync(string)"/> 把具体几条排进来。
         /// </summary>
         public IEnumerator PreloadBundleAsync(string bundleFile)
         {
-            if (string.IsNullOrEmpty(bundleFile) || bundleClipCache.ContainsKey(bundleFile)) yield break;
-            if (!Enabled) yield break;
-            string path = data.BundlePath(bundleFile);
-            if (!File.Exists(path)) { LogFn($"[preload] audio 缺包 {bundleFile}"); yield break; }
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            byte[] bytes = File.ReadAllBytes(path);
-            var ab = AssetBundle.LoadFromMemory(CgUpdateUnpacker.Stripped(bytes));
-            long msLoad = sw.ElapsedMilliseconds;
-            if (ab == null) { LogFn($"[preload] audio 装载失败 {bundleFile}"); yield break; }
-            var req = ab.LoadAllAssetsAsync<AudioClip>();
-            while (!req.isDone) yield return null;      // 解码由引擎分帧，图标照转
-            long msDecode = sw.ElapsedMilliseconds - msLoad;
-            var pack2 = new Dictionary<string, AudioClip>();
-            if (req.allAssets != null)
-            {
-                foreach (var o in req.allAssets)
-                {
-                    var c = o as AudioClip;
-                    if (c == null) continue;
-                    pack2[c.name] = c;
-                }
-            }
-            bundleClipCache[bundleFile] = pack2;
-            bundleAudioBundles[bundleFile] = ab;
-            LogFn($"[preload] audio {bundleFile} {pack2.Count} clip {sw.ElapsedMilliseconds}ms（反序列化 {msLoad}ms / 解码 {msDecode}ms）");
+            if (string.IsNullOrEmpty(bundleFile) || !Enabled) yield break;
+            var st = StateOf(bundleFile);
+            if (st.ab != null) yield break;
+            yield return EnsureBundleMounted(st);
         }
 
-        /// <summary>包是否已整包装载（预载幂等与冒烟断言用）。</summary>
+        /// <summary>按单条资产异步预载（不播放、不改任何播放状态）。bundle 名表条目
+        /// （`&lt;bundle&gt;.bundle/&lt;asset&gt;`）与散文件都支持，已缓存立即返回。
+        /// 语音页打开 / 角色装载时把"点开就会播"的几条排进来，首次点击即纯字典命中。</summary>
+        public IEnumerator PreloadClipAsync(string rel)
+        {
+            if (!Enabled || string.IsNullOrEmpty(rel)) yield break;
+            if (clipCache.ContainsKey(rel)) yield break;
+            yield return LoadClip(rel, _ => { });
+        }
+
+        /// <summary>多条顺序预载（不插帧，只串行等每条落地；插帧节奏由调用方控制）。</summary>
+        public IEnumerator PreloadClipsAsync(IEnumerable<string> rels)
+        {
+            if (rels == null) yield break;
+            foreach (var rel in rels)
+            {
+                if (string.IsNullOrEmpty(rel)) continue;
+                yield return PreloadClipAsync(rel);
+            }
+        }
+
+        /// <summary>包是否已挂载（预载幂等与冒烟断言用）。2026-12-03 起语义从"整包解码完"
+        /// 改为"bundle handle 已挂载"—— clip 仍按需单条装载。</summary>
         public bool IsBundleLoaded(string bundleFile) =>
-            !string.IsNullOrEmpty(bundleFile) && bundleClipCache.ContainsKey(bundleFile);
+            !string.IsNullOrEmpty(bundleFile) && bundleStates.TryGetValue(bundleFile, out var st) && st.ab != null;
+
+        /// <summary>同 <see cref="IsBundleLoaded"/>（语义更直白的别名）。</summary>
+        public bool IsBundleMounted(string bundleFile) => IsBundleLoaded(bundleFile);
+
+        /// <summary>该包当前驻留的 clip 数（单条缓存 + 整包兜底）。探针断言"只加载 1 条"用。</summary>
+        public int LoadedClipCountOf(string bundleFile)
+        {
+            if (string.IsNullOrEmpty(bundleFile) || !bundleStates.TryGetValue(bundleFile, out var st)) return 0;
+            return st.pack != null ? st.pack.Count : st.clips.Count;
+        }
 
         /// <summary>
         /// 音频代号：StopEverything() 递增它，所有"异步加载完成后才起播"的回调
@@ -908,6 +1222,18 @@ namespace TkfmPlayer
         /// <summary>缓存 clip 条数（观测/探针用；headless/NoAudio 下恒为 0）。</summary>
         public int ClipCacheCount => clipCache.Count;
 
+        /// <summary>某条 rel 是否已在缓存（rel 级 clipCache 或所属 bundle 的单条缓存）。
+        /// 探针断言"第二次点击零装载"用。</summary>
+        public bool IsClipCached(string rel)
+        {
+            if (string.IsNullOrEmpty(rel)) return false;
+            if (clipCache.TryGetValue(rel, out var c) && c != null) return true;
+            int slash = rel.IndexOf('/');
+            if (slash <= 0) return false;
+            return bundleStates.TryGetValue(rel.Substring(0, slash), out var st)
+                && st.clips.TryGetValue(rel.Substring(slash + 1), out var bc) && bc != null;
+        }
+
         /// <summary>
         /// 整段停声（换剧本 / 跳过剧本）：BGM + 循环轨 + 所有单发音源，并作废在途的异步加载。
         /// clipCache 保留（同一剧本内复用），只释放 AudioSource 对象。
@@ -944,7 +1270,7 @@ namespace TkfmPlayer
             StopEverything();
             /* keepBundles = 刚在 loading 窗口预载好、本剧本马上要用的包。
              * 换剧本时清缓存是对的（上一剧本的语音必须放掉），但预载发生在清理之前，
-             * 一刀切会把新剧本的包连同旧剧本一起销毁 —— 白付一次整包解码。 */
+             * 一刀切会把新剧本的包连同旧剧本一起销毁 —— 白付一次挂载/单条装载。 */
             var keepRels = new HashSet<string>();
             var keepSet = keepBundles != null && keepBundles.Count > 0 ? new HashSet<string>(keepBundles) : null;
             if (keepSet != null)
@@ -964,25 +1290,30 @@ namespace TkfmPlayer
                 dropRels.Add(kv.Key);
             }
             foreach (var k in dropRels) clipCache.Remove(k);
-            // 【2026-11-18】bundle 级 clip 缓存一并清（同批 clip 会被上面销毁，留残引用会空放）
+            /* 【2026-12-03】bundle 级缓存：先销毁单条/整包 clip，再 Unload(false) 句柄
+             * （Streaming clip 依赖 bundle 数据源，必须先停声/销毁 clip —— StopEverything
+             * 已在上面做过）。keepBundles = 本剧本马上要用的包（预载发生在清理之前），整包跳过。
+             * disposed 让在途协程落地时不写回缓存；挂载请求若在清理后才完成，由该协程
+             * 自己 Unload（FinishMount 见 disposed），不泄漏句柄。 */
             var dropBundles = new List<string>();
-            foreach (var kv in bundleClipCache)
+            foreach (var kv in bundleStates)
             {
                 if (keepSet != null && keepSet.Contains(kv.Key)) continue;
-                foreach (var c in kv.Value.Values)
+                var st = kv.Value;
+                st.disposed = true;
+                foreach (var c in st.clips.Values)
                     if (c != null) UnityEngine.Object.Destroy(c);
+                if (st.pack != null)
+                    foreach (var c in st.pack.Values)
+                        if (c != null) UnityEngine.Object.Destroy(c);
+                st.clips.Clear();
+                st.pack = null;
+                st.packReq = null;
+                st.clipReqs.Clear();
+                if (st.ab != null) { st.ab.Unload(false); st.ab = null; }
                 dropBundles.Add(kv.Key);
             }
-            foreach (var k in dropBundles) bundleClipCache.Remove(k);
-            // 【2026-11-19】卸载音频 bundle——保护 Streaming clip 数据源的生命周期。
-            var dropAudioBundles = new List<string>();
-            foreach (var kv in bundleAudioBundles)
-            {
-                if (keepSet != null && keepSet.Contains(kv.Key)) continue;
-                if (kv.Value != null) kv.Value.Unload(false);
-                dropAudioBundles.Add(kv.Key);
-            }
-            foreach (var k in dropAudioBundles) bundleAudioBundles.Remove(k);
+            foreach (var k in dropBundles) bundleStates.Remove(k);
             if (n > 0) LogFn($"[audio] 批量清缓存 {n} clips ({why}){(keepSet != null ? $"，保留 {keepSet.Count} 包" : "")}");
             return n;
         }
