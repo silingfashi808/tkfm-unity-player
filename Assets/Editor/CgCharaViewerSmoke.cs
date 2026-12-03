@@ -899,8 +899,9 @@ public static class CgCharaViewerSmoke
                   rowInfo.Contains("type=Sliced") && rowInfo.Contains("mult=1.73")
                   && rowInfo.Contains("border=(23.00"),
                   rowInfo);
-            /* 语音页开着时待机自动播报必须停：泵 15 秒（> TouchIdleWaitSec 8s）后
-             * 不应出现触摸段/新台词（旧实现会在语音页里突然插一句待机台词并抢语音槽）。 */
+            /* 语音页开着时待机自动播报必须停：泵 15 秒（真值阈值 180 s，见
+             * TouchIdleWaitSec）后不应出现触摸段/新台词（旧实现会在语音页里突然插一句
+             * 待机台词并抢语音槽）。 */
             {
                 viewer.SetIdleEnabledForTest(true);
                 string beforeText = viewer.LastTouchText;
@@ -1069,17 +1070,19 @@ public static class CgCharaViewerSmoke
                       $"34='{viewer.TwinAnimationOf(10034)}'（期望 {exp34}：本行 idleID=14）"
                       + $" 35='{viewer.TwinAnimationOf(10035)}'（另一副骨自己跑 idle）");
             }
-            /* ---- 13e) 【2026-12-03 实机反馈 #4b】cb12020（白衣天使 露露 & 护士 优璃）热区。
+            /* ---- 13e) 【2026-12-03 双人逆向】cb12020（白衣天使 露露 & 护士 优璃）热区 + 触摸组语音页。
              * prefab 真值：每个换装变体 8 个 PolygonCollider2D（_0 = Touch_00..07 =
-             * 头/头/屏幕/胸/罐/手套/私处/腿，全 active/enabled/非 trigger）。旧实现只收 0..2，
-             * 点屏幕/胸/道具/私处都没反应。现在全收；Interactive 表对 10179/10180 只有
-             * touchID 0/1/2/98/99/100 → zone>=3 回退普通池 0。 */
+             * 头/头/屏幕/胸/罐/手套/私处/腿，全 active/enabled/非 trigger）。
+             * Interactive 表对 12020 有 0..23 全部 24 个池（touchID = 变体×8 + 穴位）；
+             * 旧版 pools 硬编码只留 0/1/2 → zone>=3 回退 pool 0。现在按 prefab 分区保留，
+             * zone 3 必须走它自己的池（不再回退）。 */
             viewer.SetIdleEnabledForTest(false);
             viewer.SelectTwins(12020);
             Check("v5-zones12020-loaded", viewer.SpineLoaded && viewer.SelectedId == 12020,
                   $"{viewer.SelectedId}/{viewer.SpineLoaded}");
-            Check("v5-zones12020-count", viewer.TouchZoneCount > 2
-                  && Array.IndexOf(viewer.TouchZoneIds, 3) >= 0,
+            Check("v5-zones12020-count", viewer.TouchZoneCount == 8
+                  && Array.IndexOf(viewer.TouchZoneIds, 3) >= 0
+                  && Array.IndexOf(viewer.TouchZoneIds, 7) >= 0,
                   $"count={viewer.TouchZoneCount} ids=[{string.Join(",", viewer.TouchZoneIds)}]"
                   + "（_0 变体应有 Touch_00..07）");
             int zBody = -1;
@@ -1088,28 +1091,78 @@ public static class CgCharaViewerSmoke
             Check("v5-zones12020-body-hit", foundBody,
                   foundBody ? $"zone={zBody} at ({zBodyPt.x:F0},{zBodyPt.y:F0})" : "没有 zone>=3 的命中点");
             int routed = foundBody ? viewer.TouchZoneRoutingOf(zBody) : -1;
-            Check("v5-zones12020-route-pool0", foundBody && routed == 0,
-                  $"zone={zBody} → pool {routed}（细分热区回退普通池 0）");
+            Check("v5-zones12020-route-own-pool", foundBody && routed == zBody,
+                  $"zone={zBody} → pool {routed}（表里每个分区都有自己的池，不回退 0）");
             if (foundBody)
             {
                 bool clicked2 = viewer.TouchAt(zBodyPt.x, zBodyPt.y);
-                Check("v5-zones12020-click-pool0",
-                      clicked2 && viewer.InteractActive && viewer.LastReactZone == 0
+                Check("v5-zones12020-click-own-pool",
+                      clicked2 && viewer.InteractActive && viewer.LastReactZone == zBody
                       && !string.IsNullOrEmpty(viewer.LastTouchText),
                       $"clicked={clicked2} active={viewer.InteractActive} zone={viewer.LastReactZone}"
                       + $" text='{viewer.LastTouchText}'");
             }
-            /* #8：双人 12020 语音页可开，且「其他音频」来自 12020xx（23..51）。 */
+            /* #8（2026-12-03 改口径）：双人没有 22 槽语音页（游戏真值 UI_ChaInfo 只吃 TPlayerChar），
+             * 改成「触摸组」浏览器：分区 → 组（一次点击）→ 句（talker+台词+se）。
+             * 12020：24 个分区 / 33 组 / 51 条有声句（n=1..51 各一次）、无 22 槽/无 extra。
+             * 注意：`VoicePagePlayableTotal` 是「本地有音频」的条数 —— 编辑器数据根
+             * （D:/Unity/exp/playerdata）没导出 12020xx 语音时为 0，但行仍全部列出（图标压暗），
+             * 所以这里只断言行数，playable 放消息里。 */
             viewer.OpenVoicePage();
-            Check("v5-voice-12020-extra",
-                  viewer.VoicePageVisible && viewer.VoiceSlotCount == 22
-                  && viewer.VoiceExtraSlotCount >= 20
-                  && Array.IndexOf(viewer.VoiceExtraCategories, "胜利") >= 0,
-                  $"extra={viewer.VoiceExtraSlotCount} playable={viewer.VoiceExtraPlayableCount} "
-                  + $"cats=[{string.Join(",", viewer.VoiceExtraCategories)}]");
+            Check("v5-voice-12020-browser",
+                  viewer.VoicePageVisible && viewer.VoiceIsTouchBrowser
+                  && viewer.VoiceSlotCount == 0 && viewer.VoiceExtraSlotCount == 0
+                  && viewer.VoiceTouchGroupCount == 33
+                  && viewer.VoiceTouchLineCount == 51,
+                  $"browser={viewer.VoiceIsTouchBrowser} slots={viewer.VoiceSlotCount}"
+                  + $" groups={viewer.VoiceTouchGroupCount} lines={viewer.VoiceTouchLineCount}"
+                  + $" playable={viewer.VoicePagePlayableTotal}");
+            {
+                var tids = viewer.VoiceTouchGroupTouchIds;
+                Check("v5-voice-12020-browser-zones",
+                      tids.Length == 24 && tids[0] == 0 && tids[tids.Length - 1] == 23,
+                      $"[{string.Join(",", tids)}]");
+                Check("v5-voice-12020-group-label",
+                      viewer.VoiceTouchGroupLabel(0).Contains("第1组")
+                      && viewer.VoiceTouchGroupLabel(0).Contains("句"),
+                      viewer.VoiceTouchGroupLabel(0));
+                string line0 = viewer.VoiceTouchLineLabel(0);
+                Check("v5-voice-12020-line-label",
+                      line0.StartsWith("【") && !line0.StartsWith("【10179】")
+                      && !line0.StartsWith("【10180】"),
+                      line0);
+                /* 整组顺序播：组 0 = 2 句（1202001/1202002）。播第一句后高亮组+句；
+                 * 用手泵推进「音长 + 0.5s」→ 第二句；再推 → 整组结束清高亮。 */
+                viewer.PlayVoiceTouchGroupForTest(0);
+                Check("v5-voice-group-play-start",
+                      viewer.VoiceTouchPlayingGroup == 0 && viewer.VoiceTouchPlayingLine >= 0
+                      && viewer.VoiceTouchGroupHighlighted(0)
+                      && viewer.VoiceTouchLineHighlighted(viewer.VoiceTouchPlayingLine),
+                      $"group={viewer.VoiceTouchPlayingGroup} line={viewer.VoiceTouchPlayingLine}");
+                int firstLine = viewer.VoiceTouchPlayingLine;
+                viewer.PumpVoiceForTest(60f);
+                Check("v5-voice-group-play-next",
+                      viewer.VoiceTouchPlayingGroup == 0
+                      && viewer.VoiceTouchPlayingLine != firstLine
+                      && viewer.VoiceTouchPlayingLine >= 0,
+                      $"first={firstLine} now={viewer.VoiceTouchPlayingLine}");
+                viewer.PumpVoiceForTest(60f);
+                Check("v5-voice-group-play-end",
+                      viewer.VoiceTouchPlayingGroup == -1 && viewer.VoiceTouchPlayingLine == -1,
+                      $"group={viewer.VoiceTouchPlayingGroup} line={viewer.VoiceTouchPlayingLine}");
+                /* 单句播：组队列不参与，句行高亮 + 展开详情（含 se 编号）。 */
+                viewer.PlayVoiceTouchLineForTest(1);
+                Check("v5-voice-line-play",
+                      viewer.VoiceTouchPlayingLine == 1 && viewer.VoiceTouchPlayingGroup == -1
+                      && viewer.VoiceTouchLineHighlighted(1)
+                      && viewer.VoiceTouchLineDetailText(1).Contains("se"),
+                      $"line={viewer.VoiceTouchPlayingLine} detail='{viewer.VoiceTouchLineDetailText(1)}'");
+                viewer.PumpVoiceForTest(60f);
+            }
             viewer.CloseVoicePage();
             /* cb12001 回归：双人合并 prefab 仍只有 Touch_00/01/02，三个分区分别命中、
-             * 路由仍是各自的池（不能被「全收」改坏）。 */
+             * 路由仍是各自的池（不能被「全收」改坏）；语音页同样是触摸组浏览器
+             *（17 组 / 52 条有声句）。 */
             viewer.SelectTwins(12001);
             var pz0 = FindZonePoint(viewer, 0);
             var pz1 = FindZonePoint(viewer, 1);
@@ -1122,6 +1175,12 @@ public static class CgCharaViewerSmoke
                   $"hit 0/1/2={pz0.HasValue}/{pz1.HasValue}/{pz2.HasValue}"
                   + $" route={viewer.TouchZoneRoutingOf(0)}/{viewer.TouchZoneRoutingOf(1)}"
                   + $"/{viewer.TouchZoneRoutingOf(2)} count={viewer.TouchZoneCount}");
+            viewer.OpenVoicePage();
+            Check("v5-voice-12001-browser",
+                  viewer.VoiceIsTouchBrowser && viewer.VoiceSlotCount == 0
+                  && viewer.VoiceTouchGroupCount == 17 && viewer.VoiceTouchLineCount == 52,
+                  $"groups={viewer.VoiceTouchGroupCount} lines={viewer.VoiceTouchLineCount}");
+            viewer.CloseVoicePage();
 
             /* ---- 13c) 2026-12-02 用户实机反馈 #5：无触摸数据角色的「点击 → 受击」入口
              * touch.json 只覆盖 265 个角色：「敌人/换装」63 条里 52 条、「未归类」3/3 条没有行。

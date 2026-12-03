@@ -78,9 +78,35 @@ namespace TkfmPlayer
         // mIsPlaying(0x28)||IsLoading(0x5D)（快进时恒 false）——播放器用"窗口 + 音源实际在播"
         // 的并集等价：加载窗口（IsLoading）由窗口覆盖，自然播完由 isPlaying 覆盖。
         double voiceActiveUntil;
+        /* 在途加载的句语音条数（真值 SoundBox.IsLoading 0x5D 的等价物）。
+         * 【2026-12-03 双人触摸「一句没播完就跳下一句」根因】bundle 名表条目的时长在装载前
+         * 恒 0（CgData.DurationOf=0 → 旧 AudioDurationOf 兜 1.5 s），而 PlayVoice 是异步装载：
+         * 用"时长+0.5s"当推进门会在语音还没起播/没播完时就到点。现在由 IsVoicePlaying
+         * 统一裁决（isPlaying || 装载中 || 激活窗未到），触摸/语音页都改问它。 */
+        int voiceLoadPending;
         double bgmFadeT0;
         double lastTick;
         public const float BgmVol = 0.5f;
+
+        /// <summary>
+        /// 真值 UI_Avg.get_IsVoicePlaying @0x21621fc 的等价物（mVoiceBox/m3DVoiceBox 的
+        /// mIsPlaying(0x28) || IsLoading(0x5D)；快进 mGoSpeedMode 时恒 false）。
+        /// 触摸逐句推进 / 语音页整组播放用它做「本句语音是否真的播完」的判据：
+        ///   · 2D/3D 槽正在播（isPlaying）→ true；
+        ///   · 异步装载中（voiceLoadPending&gt;0，对应 IsLoading）→ true；
+        ///   · 否则 false。**不依赖 Tick 时钟**（鉴赏页里 Runner 可能没在推进 ClockMs，
+        ///     用激活窗会卡住）——无音频/加载失败的句子据此立即放行，不会卡死整组。
+        /// </summary>
+        public bool IsVoicePlaying
+        {
+            get
+            {
+                if (SpeedMode) return false;
+                if (voiceSource != null && voiceSource.isPlaying) return true;
+                if (voice3DSource != null && voice3DSource.isPlaying) return true;
+                return voiceLoadPending > 0;
+            }
+        }
 
         /* ---- F5b 3D 空间化参数（全部按反汇编定案，RVA 见注释）----
          * SoundBox.Awake @0x24fa53c：AddComponent<AudioSource> 后
@@ -779,8 +805,10 @@ namespace TkfmPlayer
             if (!Enabled) return dur;
             int g = gen;
             int req = ++voiceReq2D;
+            voiceLoadPending++;      // IsLoading 记账（IsVoicePlaying 在装载期间为 true）
             host.StartCoroutine(LoadClip(rel, clip =>
             {
+                voiceLoadPending = Math.Max(0, voiceLoadPending - 1);
                 if (clip == null || g != gen || req != voiceReq2D) return;   // 过期请求：丢弃，不去掐槽
                 // 【P6】bundle 名表条目：装载后才拿到真时长 → 激活窗（闪避）用真值延长
                 if (clip.length > 0)
@@ -825,8 +853,10 @@ namespace TkfmPlayer
             if (!Enabled) return dur;
             int g = gen;
             int req = ++voiceReq3D;
+            voiceLoadPending++;      // IsLoading 记账（同 PlayVoice）
             host.StartCoroutine(LoadClip(rel, clip =>
             {
+                voiceLoadPending = Math.Max(0, voiceLoadPending - 1);
                 if (clip == null || g != gen || req != voiceReq3D) return;
                 // 【P6】bundle 名表条目：装载后才拿到真时长 → 激活窗（闪避）用真值延长
                 if (clip.length > 0)
@@ -848,6 +878,7 @@ namespace TkfmPlayer
             voiceReq2D++;
             voiceReq3D++;
             voiceActiveUntil = 0;    // 句语音被掐 → 激活窗关闭（真值 IsVoicePlaying 随槽清空转 false）
+            voiceLoadPending = 0;    // 在途加载的请求号已过期 → 不再算 IsLoading
             bool any = voiceSource != null || voice3DSource != null;
             StopSlot(ref voiceSource);
             StopSlot(ref voice3DSource);

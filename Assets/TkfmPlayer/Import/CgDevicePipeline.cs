@@ -1408,15 +1408,20 @@ namespace TkfmPlayer
                 int cid = kv.Key;
                 var pools = new JObject();
                 int unreachable = 0;
+                /* 【2026-12-03 双人逆向】不再丢弃 touchID 3..97：Interactive 表本来就是按
+                 * prefab 分区逐行编写的（265 角色的每一行 touchID ⊆ prefab Touch_NN ∪
+                 * {98,99,100}，PC 侧已用 touch_zones.json 全量核对过）。旧版硬编码
+                 * 0/1/2/98/99/100 把 12020（0..23 三变体×8 穴）、12017（0..7）、
+                 * 12014（0..6）以及 10133/10203 等 23 个多分区角色的真实池全丢了，
+                 * 运行时只能靠 zone>=3 回退 pool 0。现在与 PC build_touch.py 同口径：
+                 * 全部保留，可达性交给 prefab 的碰撞体（点不到的分区自然没有入口）。
+                 * unreachable 字段保留（恒 0），消费方兼容旧结构。 */
                 // grp 连续合并（与 PC build_touch 同口径）
                 var ordered = kv.Value;
                 var byTouch = new SortedDictionary<int, List<JObject>>();
                 JObject cur = null; int curGrp = int.MinValue;
                 foreach (var r in ordered)
                 {
-                    if (r.TouchID != 0 && r.TouchID != 1 && r.TouchID != 2
-                        && r.TouchID != 98 && r.TouchID != 99 && r.TouchID != 100)
-                    { unreachable++; continue; }
                     if (!byTouch.TryGetValue(r.TouchID, out var list)) byTouch[r.TouchID] = list = new List<JObject>();
                     if (cur == null || r.Grp != curGrp || list.Count == 0 || !ReferenceEquals(list[list.Count - 1], cur))
                     {

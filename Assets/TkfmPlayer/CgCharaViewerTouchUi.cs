@@ -14,25 +14,33 @@
 //     group 内多行 = 同一段对白（双人轮流），NextInteract 逐句播。
 //   · 每句：talkID → 台词气泡；emoID → ChangeEmo；aniID → PlayAni；idleID 排队回待机；
 //     voiceID → se<id>_jp；actTime>0 时按毫秒停，否则单句停住等下一点（原作 99% 单句）。
-//   · 破衣：isBreakCloth=1 的行才进 UI_Home.ClickMainPic 的连点逻辑 —— 3 秒窗口，
+//   · 破衣：命中组的**首行** isBreakCloth=1 才进 UI_Home.ClickMainPic 的连点逻辑 —— 3 秒窗口，
 //     每次命中 +1，达到 5 的倍数时 SetSkin(clamp(基础暴露度 + count/5, 1, 3))。
-//   · 待机：UI_ChaInfo.Update 的 mInteractCounter/mInteractWaitTime：计数器 <0 不计，
-//     超时抽 touchID=100 并重置为 -4 秒（游戏 ctor 初值 -0x40800000 = -4.0）。
+//     双人块全部行 brk=0（2026-12-03 全量核对）⇒ 双人模式没有破衣。
+//   · 待机：UI_Home/UI_ChaInfo.OnInteractEnd 真值 = (0, 180) → 闲置 **180 s** 播 touchID=100；
+//     交互命中后 counter=-4 冷却。12020/10176 没有 100 组，永远不播待机。
 //   · 胜负台词（98/99）只在战斗结算播，本页作为"全触摸台词"调试入口保留数据，不参与点击。
 //
 // 二、语音页（UI_ChaInfo.OpenVoicePage / InitVoiceObjList / ClickedVoiceObj）
-//   · 22 个槽 = n=1..22，标签全角色共用（CommonStr 10601+i）；
+//   · 单人：22 个槽 = n=1..22，标签全角色共用（CommonStr 10601+i）；
 //   · **【2026-12-01 用户要求】取消全部显隐门槛**：游戏原本 n=14..17 需 rare!=0、
 //     n=18..22 需 kizuna >= n-17（未解锁灰显 alpha=0.392 + 10410 文案）；播放器没有羁绊
 //     存档 → 18..22 恒锁死，实机反馈"看不到也点不到"。现在 22 槽恒显、恒可点，
 //     本地缺音频的槽点下去只记日志（播放图标压暗作提示）。
 //   · 点播只调 AudioSys.PlaySound，**没有台词文本**（原作就这么设计的，不要硬加）；
 //   · 10176 的 mDiff==2 差分套（+51）本页用「差分」开关暴露，其余角色无此套。
+//   · **双人 / 合并怪（touch.json twins==1）没有 22 槽页**（2026-12-03 逆向：UI_ChaInfo 只吃
+//     TPlayerChar，组合 id 不是玩家角色、游戏里根本没有双人语音页）。双人页改成「触摸组」：
+//     分区 → 组（=一次点击，GetInteractData 随机单位）→ 句（talker 名字 + 台词 + 该句 se）；
+//     组头行可整组顺序播（音长 + 0.5 s，与 NextInteract 的单句口径一致）。
 //
 // 三、与旧实现的关系
 //   2026-11-22 那版（分区→Act_NN 推断 + (charID-9001)*1000 号段 + 随机表情）已被本文件
 //   整体替换。旧版三处硬伤（语音号段错、池划分错、随机/连点混用）在
 //   work/out/触摸系统逆向_2026-11-29.md §八 有逐条说明。
+//   2026-12-03 双人逆向（work/out/双人模式全量逆向_2026-12-03.md）后：pools 已按 prefab
+//   真实分区保留 3..97（12020 24 池 / 12017 0..7 / 12014 0..6 / 10133 等 6~9 区角色），
+//   zone>=3 回退 pool 0 只作为"prefab 有分区但表里没行"的兜底。
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -53,9 +61,14 @@ namespace TkfmPlayer
         // UI_ChaInfo 待机默认台词：mInteractCounter 初值 -4（ctor @0x21EDF6C str #-0x40800000），
         // Update 只在 counter>=0 时累计；命中后重置回 -4 → 等效 4 秒冷却后开始计时。
         const float TouchIdleCooldownSec = 4f;
-        // 待机超时阈值：mInteractWaitTime 静态不可得（序列化里没有），取 8 秒（观察口径，
-        // 不是真值；比"永远不触发"更接近原作首页看板娘的体感）。冒烟可用 SetIdleEnabledForTest 关掉。
-        const float TouchIdleWaitSec = 8f;
+        /* 待机超时阈值：**真值 180 s**（2026-12-03 逐指令定稿，覆盖旧注释的 8 s 猜测）。
+         * UI_Home.OnInteractEnd @0x232577C / UI_ChaInfo.OnInteractEnd @0x21E9D3C：
+         *   `ldr d0,[0xbe2060]`（= (0.0, 180.0)）→ `str d0,[this+0x410/0x228]`
+         *   ⇒ mInteractCounter=0、mInteractWaitTime=180；之后 Update 用
+         *   CheckTimeOut_Delta(mInteractCounter, mInteractWaitTime) 累计到 180 s 才播 touchID=100。
+         * 交互命中后调用方把 counter 置 -4（冷却），InteractEnd 回调再重置为 0/180。
+         * 冒烟可用 SetIdleEnabledForTest 关掉（180 s 内不会被触发，不影响现有用例）。 */
+        const float TouchIdleWaitSec = 180f;
         // 破衣：UI_Home.ClickMainPic 真值 —— 3 秒窗口内每 5 次 +1 档，clamp 1..3。
         const int BreakClothPerLevel = 5;
         /* 台词气泡收尾计时（UI_SpineChar.NextInteract @0x244af00 的真值常量）：
@@ -107,8 +120,9 @@ namespace TkfmPlayer
         List<TouchLine> nowLines;              // 当前 group 的句子
         int nowLineIdx;                        // 下一句
         bool interactActive;                   // 一段正在播（单句也保持 = 停在末句）
-        float lineTimer = -1f;                 // <0 = 不自动推进（单句/等语音完）
-        bool lineWaitingVoice;
+        float lineTimer = -1f;                 // 媒体估计剩余（<0 = 不自动推进）
+        bool lineWaitingVoice;                 // 本句语音还没播完（完播检测）
+        bool lineTailStarted;                  // 已进入 0.5 s 收尾（避免重复加尾）
         int nowTouchID = -1;
         // 连点（破衣）
         int breakClickCount;
@@ -175,6 +189,45 @@ namespace TkfmPlayer
         Button voiceDiffBtn;                   // 10176 差分套开关（其余角色隐藏）
         bool voiceDiffMode;                    // mDiff==2 等价（10176 的 +51 套）
         int voicePlayingIdx = -1;
+        /* ---------------------------------------------------------------- 双人「触摸组」浏览器
+         * 【2026-12-03 双人逆向】touch.json 里 twins==1 的是**组合块**（12001/12014/12017/12020/
+         * 13001）：游戏里没有双人语音页（UI_ChaInfo 只吃 TPlayerChar），双人的语音/文本唯一入口
+         * 就是触摸系统 —— 每次点击按 touchID 取池后**随机一组**、组内逐句（每句 talker+text+se）。
+         * 所以这里的语音页按真值改成分区 → 组 → 句三层：
+         *   · 组行 = 一次点击的单位（点击 = 整组顺序播，音长 + 0.5 s，与 NextInteract 同口径）；
+         *   · 句行 = 该句的 se<voiceID>（点击 = 单句播 + 展开全文）；
+         *   · 说话人 = GetCharName(talkerID)（SpeakerNameOf，双人一定是成员本名）。
+         * 22 槽页只留给单人/可拥有角色（tc.twins==0）。 */
+        class VoiceTouchGroupRow
+        {
+            public Button btn;
+            public Image bg, icon;
+            public Text label;
+            public GameObject accent;
+            public int touchID, gi;
+            public TouchGroup group;
+        }
+        class VoiceTouchLineRow
+        {
+            public Button btn;
+            public Image bg, icon;
+            public Text label, detail;
+            public GameObject accent;
+            public TouchLine line;
+            public int groupRow;
+            public bool hasAudio;
+        }
+        readonly List<VoiceTouchGroupRow> voiceTouchGroups = new List<VoiceTouchGroupRow>();
+        readonly List<VoiceTouchLineRow> voiceTouchLines = new List<VoiceTouchLineRow>();
+        bool voiceIsTouchBrowser;              // 当前页 = 双人触摸组模式（冒烟/诊断）
+        int voiceTouchGroupPlaying = -1;       // 当前整组播的组行
+        int voiceTouchLinePlaying = -1;        // 当前单句播的句行
+        List<TouchLine> voiceGroupQueue;       // 整组播放队列（只收 voice>0 的句）
+        int voiceGroupQueueIdx;
+        int voiceGroupQueueRow = -1;
+        int voiceGroupQueueLineRow = -1;
+        bool voiceGroupVoicePending;           // 当前句的语音还没播完（完播检测，同触摸 TickInteract）
+        bool voiceGroupTailStarted;            // 已进入整组单句的 0.5 s 收尾
         // 语音包预载（消除首次点击的整包解码卡顿）
         readonly Queue<string> voicePreloadQ = new Queue<string>();      // bundle 包名
         readonly Queue<string> voiceWarmQ = new Queue<string>();         // 散文件语音名（se<id>）
@@ -467,13 +520,22 @@ namespace TkfmPlayer
             var tc = TouchCharOf(SelectedId);
             return tc != null && tc.pools.TryGetValue(touchID, out var l) ? l.Count : 0;
         }
-        /// <summary>当前角色 22 槽里可播（本地有音频）的条数。</summary>
+        /// <summary>当前角色可播（本地有音频）的条数：单人 = 22 槽；双人 = 触摸组里的有声句。</summary>
         public int VoicePagePlayableCount
         {
             get
             {
                 var tc = TouchCharOf(SelectedId);
                 if (tc == null) return 0;
+                if (tc.twins == 1)
+                {
+                    int nv = 0;
+                    foreach (var pool in tc.pools.Values)
+                        foreach (var g in pool)
+                            foreach (var l in g.lines)
+                                if (l.voice > 0 && data.ResolveVoice("se" + l.voice) != null) nv++;
+                    return nv;
+                }
                 int n = 0;
                 for (int i = 0; i < tc.voicePageOk.Count; i++) if (tc.voicePageOk[i]) n++;
                 return n;
@@ -736,6 +798,7 @@ namespace TkfmPlayer
             interactActive = false;
             lineTimer = -1f;
             lineWaitingVoice = false;
+            lineTailStarted = false;
             nowTouchID = -1;
             breakClickCount = 0;
             breakWindowStart = 0;
@@ -774,13 +837,12 @@ namespace TkfmPlayer
             if (zone < 0) return false;
             // 原作 PlayInteract：多句段正在播时不打断
             if (interactActive && nowLines != null && nowLines.Count > 1) return false;
-            // 连点（破衣）只在命中 brk=1 时计数 —— 原作按"命中行"判断，这里按分区预判：
-            // touchID=1 的池全是 brk=1（494/494），其余池 brk=0，等价。
-            // 【2026-12-02 #5】没有触摸数据的角色一条 brk 行都没有 → 不计数（否则敌人/换装
-            // 立绘连点 5 次会被 ApplyBreakClothIfDue 换掉皮肤，游戏里没有这个行为）。
-            var tchar = TouchCharOf(SelectedId);
-            bool hasTouch = tchar != null && tchar.pools.Count > 0;
-            if (hasTouch && zone == 1 && currentDiff > 0)
+            var grp = PlayInteract(zone);
+            /* 连点（破衣）真值 = UI_Home.ClickMainPic @0x2324F34：
+             *   `GetInteractData(nowCharID, touchID)` 后取 **interactList[0].isBreakCloth** 判定，
+             *   不是按分区号猜（旧实现写死 zone==1；双人块 zone1 的池 brk=0 会被误计数）。
+             *   命中组首行 brk!=0 才进 3 秒窗口/5 次升档；没有组/没有 brk 行 → 不计数。 */
+            if (grp != null && grp.lines.Count > 0 && grp.lines[0].brk != 0 && currentDiff > 0)
             {
                 // 窗口起点初始化：touchClock 可能已很大（edit-mode 冒烟泵过上千帧），
                 // 不能拿 0 当起点，否则每次点击都判超时把计数清零。
@@ -792,14 +854,14 @@ namespace TkfmPlayer
                 }
                 breakClickCount++;
                 touchHitCount = breakClickCount;
+                ApplyBreakClothIfDue();
             }
-            PlayInteract(zone);
-            if (hasTouch) ApplyBreakClothIfDue();
             return true;
         }
 
-        /// <summary>按分区抽一条 group 起播（GData.GetInteractData + NextInteract）。</summary>
-        void PlayInteract(int touchID)
+        /// <summary>按分区抽一条 group 起播（GData.GetInteractData + NextInteract）。
+        /// 返回实际起播的组（破衣判定要用首行 brk；无触摸数据/无池/静默返回 null）。</summary>
+        TouchGroup PlayInteract(int touchID)
         {
             var tc = TouchCharOf(SelectedId);
             if (tc == null || tc.pools.Count == 0)
@@ -809,28 +871,28 @@ namespace TkfmPlayer
                  * 数据驱动版在这里直接 return → 点击完全静默；而 11-22 那版对所有角色兜底播
                  * AVG_Hit，所以这批角色"点一下有受击"。这里把受击入口恢复回来。 */
                 PlayBaseHit();
-                return;
+                return null;
             }
             if (!tc.pools.TryGetValue(touchID, out var pool) || pool.Count == 0)
             {
-                /* 【2026-12-03 实机反馈 #4b】有触摸数据、但这个分区没池：游戏 PlayInteract 返回
-                 * false（不做任何事）。但 prefab 的细分热区（cb12020 的 Touch_03..07：屏幕/胸/
-                 * 罐/手套/私处/腿）在 Interactive 表里本来就没有行，照抄会让"点身上大部分位置
-                 * 没反应"。用户要求所有 spine 纹理层都可点 → zone>=3 回退普通池（touchID=0），
-                 * pool 0 也没有才静默。1（胸）/2（头）/98/99/100 语义不变。 */
+                /* 有触摸数据、但这个分区没池：原作 PlayInteract 返回 false（不做任何事）。
+                 * 【2026-12-03 双人逆向后】pools 已按 prefab 真实分区保留（12020 0..23、
+                 * 12017 0..7、12014 0..6、10133/10203 等 6~9 区角色），这条回退只剩
+                 * 「prefab 有 Touch_NN 但表里没有对应行」的兜底（用户要求所有纹理层可点）。 */
                 if (IsSubBodyZone(touchID) && tc.pools.TryGetValue(0, out var fallback) && fallback.Count > 0)
                 {
                     Debug.Log($"[TKFM] [touch] {SelectedId} 无 touchID={touchID} 池 → 回退普通池 0");
                     var fg = fallback[UnityEngine.Random.Range(0, fallback.Count)];
                     StartGroup(fg, 0);
-                    return;
+                    return fg;
                 }
                 // 有触摸数据、但这个分区没池：原作 PlayInteract 返回 false（不做任何事），照抄。
                 Debug.Log($"[TKFM] [touch] {SelectedId} 无 touchID={touchID} 数据（静默）");
-                return;
+                return null;
             }
             var g = pool[UnityEngine.Random.Range(0, pool.Count)];
             StartGroup(g, touchID);
+            return g;
         }
 
         /* 【2026-12-02 #5】无触摸数据角色的「点击 → 受击」。
@@ -851,6 +913,7 @@ namespace TkfmPlayer
             nowTouchID = -1;
             lineTimer = -1f;
             lineWaitingVoice = false;
+            lineTailStarted = false;
             lastHitSfx = "";
 
             /* 【2026-12-03 实机反馈 #4a】受击音效（真值 se133）。
@@ -1065,8 +1128,10 @@ namespace TkfmPlayer
             }
             lastReactZone = nowTouchID;
             lineWaitingVoice = false;
+            lineTailStarted = false;
             lineTimer = -1f;
             float voiceDur = 0f;
+            bool voiceStarted = false;
             if (line.voice > 0)
             {
                 var sys = boot != null ? boot.Audio : null;
@@ -1077,7 +1142,8 @@ namespace TkfmPlayer
                     sys.PlayVoice(name);
                     lastVoiceRel = rel;
                     lineWaitingVoice = true;
-                    voiceDur = AudioDurationOf(rel);
+                    voiceStarted = true;
+                    voiceDur = AudioDurationOf(rel);   // 0 = 名表还没时长，靠 VoicePlayingNow 等
                 }
             }
             /* 【2026-12-02 实机反馈 #5】气泡自动消失的计时（逐指令对齐 NextInteract）：
@@ -1087,9 +1153,13 @@ namespace TkfmPlayer
              * 到点后单句走 InteractEnd（那里 SetActive(false) 收气泡），多句走 NextInteract。
              * 旧实现只在语音在播时递减计时（lineWaitingVoice=false 时直接跳过递减），
              * 且单句无语音给 3 s 但第一帧就 EndInteract —— 计时形同虚设；EndInteract 又
-             * 不收气泡，于是"气泡永远不消失"。 */
-            float hold = Mathf.Max(voiceDur, animDur);
-            lineTimer = hold > 0f ? hold + TouchLineTailSec : TouchLineNoMediaSec;
+             * 不收气泡，于是"气泡永远不消失"。
+             * 【2026-12-03】判定从 `hold > 0` 改成 `hasMedia`：语音起播但时长未知（bundle 名表
+             * 装载前 = 0）也是媒体句，不能落到 3 s 无媒体分支；真正的完播由 TickInteract 轮询。 */
+            bool hasMedia = voiceStarted || animDur > 0.01f;
+            // ① 媒体估计（max(音长, 动作时长)）；0.5 s 收尾由 TickInteract 的 lineTailStarted 只加一次
+            lineTimer = hasMedia ? Mathf.Max(voiceDur, animDur) : TouchLineNoMediaSec;
+            lineTailStarted = !hasMedia;     // 无媒体句：3.0 s 直接推进，不再加尾巴
         }
 
         /* aniID → 动画名（2026-12-01 按 NextInteract + PlayAni 逐指令定稿；2026-12-02 修正字面量）：
@@ -1134,20 +1204,48 @@ namespace TkfmPlayer
                  : (data.FindAnimation("Idle") != null ? "Idle" : null);
         }
 
-        float AudioDurationOf(string rel)
+        /* 语音时长（回退 0 = 未知）：bundle 名表条目在装载前 DurationOf 恒 0，
+         * 不能再用 1.5 s 之类的短兜底当推进门（那会让下一句在语音播完前就起播）。
+         * 时长未知时由 TickInteract 的 IsVoicePlaying 完播检测接管。 */
+        float AudioDurationOf(string rel) => data.DurationOf(rel);
+
+        /// <summary>本句语音是否还在播（真值 SoundBox.mIsPlaying||mIsLoading @0x21621fc）。</summary>
+        bool VoicePlayingNow()
         {
-            float d = data.DurationOf(rel);
-            return d > 0f ? d : 1.5f;          // 兜底（时长未知时给个短窗）
+            var sys = boot != null ? boot.Audio : null;
+            return sys != null && sys.IsVoicePlaying;
         }
 
-        // 逐句推进（UpdateInteract 等价）：计时到点再推进（语音/动作时长已折进 lineTimer）
+        /* 逐句推进（UpdateInteract 等价）：媒体估计时间到 + **语音真的播完** + 0.5 s 收尾 才推进。
+         * 【2026-12-03 实机反馈】上一版只用「时长 + 0.5 s」当门：双人块 se12020xx 来自 bundle，
+         * 名表时长装载前为 0（旧兜底 1.5 s），异步装载/长语音就会"上一句没播完就跳下一句"。
+         * 真值 UI_SpineChar.UpdateInteract @0x2447964 是轮询 SoundBox 的
+         * IsPlaying(0x28)/IsLoading(0x5D)，播完才把 mCounter 归零、再走 0.5 s 收尾。
+         * 落地分三段：① lineTimer = max(音长, 动作时长) 倒计时；② 到点后语音还在播就停在 0 等；
+         * ③ 语音结束（或本来就无语音）→ 进入一次性的 0.5 s 尾巴 → 下一句。 */
         void TickInteract(float dt)
         {
             if (!interactActive || nowLines == null) return;
             if (lineTimer < 0f) return;          // 无计时（防御）
-            lineTimer -= dt;
-            if (lineTimer > 0f) return;
-            lineWaitingVoice = false;
+            if (lineTimer > 0f)
+            {
+                lineTimer -= dt;
+                if (lineTimer > 0f) return;
+            }
+            // ② 媒体估计已到：语音还在播/还在装载 → 计时停在 0，等它真的播完
+            if (lineWaitingVoice)
+            {
+                if (VoicePlayingNow()) { lineTimer = 0f; return; }
+                lineWaitingVoice = false;
+            }
+            // ③ 一次性 0.5 s 收尾（真值 PlaySoundEnd/PlayAniEnd 把 mCounter 归零后的 mCountEnd）
+            if (!lineTailStarted)
+            {
+                lineTailStarted = true;
+                lineTimer = TouchLineTailSec;
+                return;
+            }
+            lineTimer = 0f;
             if (nowLines.Count > 1) PlayNextLine();
             else EndInteract();
         }
@@ -1159,6 +1257,7 @@ namespace TkfmPlayer
             nowLineIdx = 0;
             lineTimer = -1f;
             lineWaitingVoice = false;
+            lineTailStarted = false;
             /* 【真值】UI_SpineChar.InteractEnd @0x244a188-0x244a1b4：先对
              * mSpineObjDic[mInteractingID] 做无参虚调用（vtable 0x188 → ResetEmo）。
              * GSpineCharObj.ResetEmo @0x2861088：nowEmoID != 0 → ChangeEmo(0,false)；
@@ -1554,6 +1653,13 @@ namespace TkfmPlayer
             if (i >= 0) return chars[i].name;
             string n = grid != null ? grid.NameOfSpine(npcID) : null;
             if (!string.IsNullOrEmpty(n)) return n;
+            // 双人成员若不在 chars[]（gallery.chars 只收有 CG 的 214 人）→ 用 GData.GetCharName
+            // 等价表（charnames_<lang>）。抚摸行的 talkerID 是成员 id，这里必须给出本名而不是数字。
+            if (data != null)
+            {
+                n = data.GetCharName(npcID);
+                if (!string.IsNullOrEmpty(n) && n != npcID.ToString()) return n;
+            }
             return npcID.ToString();
         }
 
@@ -1712,6 +1818,7 @@ namespace TkfmPlayer
             nowLines = null;
             lineTimer = -1f;
             lineWaitingVoice = false;
+            lineTailStarted = false;
             idleCounter = -TouchIdleCooldownSec;
             if (boot?.Audio != null) boot.Audio.StopVoiceBox();
             EnsureVoicePanel();
@@ -1726,6 +1833,11 @@ namespace TkfmPlayer
             voicePlayingIdx = -1;
             voiceExtraPlaying = -1;
             voicePlayLeft = 0f;
+            // 双人触摸组：整组队列/高亮一并清掉，避免关页后继续换句播
+            voiceGroupQueue = null; voiceGroupQueueIdx = 0;
+            voiceGroupQueueRow = -1; voiceGroupQueueLineRow = -1;
+            voiceGroupVoicePending = false; voiceGroupTailStarted = false;
+            voiceTouchGroupPlaying = -1; voiceTouchLinePlaying = -1;
             if (boot?.Audio != null) boot.Audio.StopVoiceBox();
             idleCounter = -TouchIdleCooldownSec;      // 关页后待机重新从冷却开始计
         }
@@ -1878,30 +1990,68 @@ namespace TkfmPlayer
             voiceSlotBgs.Clear(); voiceSlotIcons.Clear(); voiceSlotAccents.Clear(); voiceSlotHasAudio.Clear();
             voiceSlotDetails.Clear(); voiceSlotIds.Clear(); voiceTextMap.Clear();
             voiceExtraRows.Clear();
+            // 双人触摸组浏览器（twins==1）的列表与播放队列
+            voiceIsTouchBrowser = tc.twins == 1;
+            voiceTouchGroups.Clear(); voiceTouchLines.Clear();
+            voiceTouchGroupPlaying = -1; voiceTouchLinePlaying = -1;
+            voiceGroupQueue = null; voiceGroupQueueIdx = 0;
+            voiceGroupQueueRow = -1; voiceGroupQueueLineRow = -1;
+            voiceGroupVoicePending = false; voiceGroupTailStarted = false;
             BuildVoiceTextMap(tc);
             voicePlayingIdx = -1;
             voiceExtraPlaying = -1;
             voicePlayLeft = 0f;
-            // 全角色可用语音计数（22 槽 + extra），0 时列表顶部给空态提示。
+            // 全角色可用语音计数（22 槽 + extra / 双人 = 本地有音频的有声句数）；
+            // 双人空态按「表里有没有有声句」判，不按本地音频（编辑器数据根可能没导出语音文件，
+            // 行仍应列出、图标压暗，与 22 槽缺音频的口径一致）。
             voicePagePlayableTotal = 0;
-            for (int i = 0; i < 22; i++)
+            int twinVoicedLines = 0;
+            if (voiceIsTouchBrowser)
             {
-                int v = i < tc.voicePage.Count ? tc.voicePage[i] : 0;
-                if (voiceDiffMode && SelectedId == 10176) v += 51;
-                if (v > 0 && data.ResolveVoice("se" + v) != null) voicePagePlayableTotal++;
+                foreach (var pool in tc.pools.Values)
+                    foreach (var g in pool)
+                        foreach (var l in g.lines)
+                            if (l.voice > 0)
+                            {
+                                twinVoicedLines++;
+                                if (data.ResolveVoice("se" + l.voice) != null)
+                                    voicePagePlayableTotal++;
+                            }
             }
-            for (int i = 0; i < tc.voiceExtra.Count; i++)
-                if (tc.voiceExtra[i] > 0 && data.ResolveVoice("se" + tc.voiceExtra[i]) != null)
-                    voicePagePlayableTotal++;
-            if (voicePagePlayableTotal == 0) AddVoiceEmptyState();
+            else
+            {
+                for (int i = 0; i < 22; i++)
+                {
+                    int v = i < tc.voicePage.Count ? tc.voicePage[i] : 0;
+                    if (voiceDiffMode && SelectedId == 10176) v += 51;
+                    if (v > 0 && data.ResolveVoice("se" + v) != null) voicePagePlayableTotal++;
+                }
+                for (int i = 0; i < tc.voiceExtra.Count; i++)
+                    if (tc.voiceExtra[i] > 0 && data.ResolveVoice("se" + tc.voiceExtra[i]) != null)
+                        voicePagePlayableTotal++;
+            }
+            if (voiceIsTouchBrowser ? twinVoicedLines == 0 : voicePagePlayableTotal == 0)
+                AddVoiceEmptyState();
             if (voiceRowSpriteNormal == null)
                 voiceRowSpriteNormal = GradientSprite("dlg_soft", VoiceRowGradLeft, VoiceRowGradRight,
                                                       new Vector4(23, 23, 23, 23));
             if (voiceRowSpriteActive == null)
                 voiceRowSpriteActive = GradientSprite("dlg_soft", VoiceRowGradLeftOn, VoiceRowGradRightOn,
                                                       new Vector4(23, 23, 23, 23));
-            if (voiceDiffBtn != null) voiceDiffBtn.gameObject.SetActive(SelectedId == 10176);
-            voiceDiffMode = voiceDiffMode && SelectedId == 10176;
+            if (voiceDiffBtn != null) voiceDiffBtn.gameObject.SetActive(!voiceIsTouchBrowser && SelectedId == 10176);
+            voiceDiffMode = voiceDiffMode && !voiceIsTouchBrowser && SelectedId == 10176;
+
+            /* 双人组合块到此分流：没有 22 槽（游戏真值就没有），改「分区 → 组 → 句」浏览器。
+             * 有声句 > 0 就建行（本地缺音频只压暗图标，不隐藏行）。 */
+            if (voiceIsTouchBrowser)
+            {
+                if (twinVoicedLines > 0) BuildTouchVoiceBrowser(tc);
+                ApplyVoiceSlotHighlight();
+                ApplyVoiceExtraHighlight();
+                ApplyVoiceTouchHighlight();
+                VoiceUnlockedCount = 0;
+                return;
+            }
 
             /* 【2026-12-01 用户要求：去掉羁绊锁，22 槽默认全部显示、全部可点】
              * 旧实现照抄游戏的三条显隐规则（14..17 需 rare!=0；18..22 需 kizuna >= n-17，
@@ -2101,6 +2251,414 @@ namespace TkfmPlayer
             });
         }
 
+        /* ================================================================ 双人「触摸组」浏览器
+         * 真值（work/out/双人模式全量逆向_2026-12-03.md）：
+         *   · UI_ChaInfo 只吃 TPlayerChar，组合 id 不是玩家角色 → 游戏没有双人 22 槽语音页；
+         *   · 双人的语音/文本唯一入口 = 触摸组：每次点击按 touchID 在该池内 Random 取一组
+         *     （GData.GetInteractData @0x255E928），组内逐句 NextInteract（文本→emo→动作→se）；
+         *   · 每句的 actorID 决定动作/表情落哪副骨，talkerID 决定气泡/列表里的说话人名。
+         * 所以本页按 分区 → 组 → 句 呈现：组行 = 一次点击（可整组顺序播），句行 = 单句 se。
+         * 22 槽页只留给单人（twins==0），两条路径互不影响（VoiceIsTouchBrowser 分流）。 */
+
+        static string TouchZoneLabel(int touchID)
+        {
+            switch (touchID)
+            {
+                case 0: return "全身";
+                case 1: return "胸";
+                case 2: return "头";
+                case 98: return "胜利";
+                case 99: return "败北";
+                case 100: return "待机";
+                default: return "部位" + touchID;
+            }
+        }
+
+        void AddVoiceTouchHeader(string text)
+        {
+            var t = NewText("VoiceTouchHeader", voiceListRoot, font, 24, VoiceExtraHeaderColor, TextAnchor.MiddleLeft);
+            t.text = text;
+            t.raycastTarget = false;
+            ((RectTransform)t.transform).sizeDelta = new Vector2(0f, 42f);
+        }
+
+        /// <summary>双人页主体：按 touchID 升序（0/1/2/…/100）列分区，再列该池的每个组。</summary>
+        void BuildTouchVoiceBrowser(TouchChar tc)
+        {
+            AddVoiceTouchHeader("触摸对白（分区 → 组 → 句）");
+            var hint = NewText("VoiceTouchHint", voiceListRoot, font, 22, VoiceExtraHeaderColor, TextAnchor.UpperLeft);
+            string members = "";
+            var mem = SelectedTwinsMembers;
+            if (mem != null && mem.Length > 0)
+            {
+                var names = new List<string>();
+                foreach (var m in mem) names.Add(SpeakerNameOf(m));
+                members = " · 成员 " + string.Join(" / ", names);
+            }
+            hint.text = "组合 " + SelectedId + members + "\n一次点击 = 随机一组；组内逐句（文本/表情/动作/语音）";
+            hint.horizontalOverflow = HorizontalWrapMode.Wrap;
+            hint.verticalOverflow = VerticalWrapMode.Truncate;
+            hint.raycastTarget = false;
+            ((RectTransform)hint.transform).sizeDelta = new Vector2(0f, 58f);
+
+            var tids = new List<int>(tc.pools.Keys);
+            tids.Sort();
+            foreach (int tid in tids)
+            {
+                var pool = tc.pools[tid];
+                bool anyVoiced = false;
+                foreach (var g in pool)
+                    foreach (var l in g.lines)
+                        if (l.voice > 0) { anyVoiced = true; break; }
+                if (!anyVoiced) continue;
+                AddVoiceTouchHeader($"分区 {tid} · {TouchZoneLabel(tid)}");
+                for (int gi = 0; gi < pool.Count; gi++)
+                {
+                    int voiced = 0;
+                    foreach (var l in pool[gi].lines) if (l.voice > 0) voiced++;
+                    if (voiced == 0) continue;
+                    AddVoiceTouchGroupRow(tid, gi, pool[gi], voiced);
+                    int groupRow = voiceTouchGroups.Count - 1;
+                    for (int li = 0; li < pool[gi].lines.Count; li++)
+                    {
+                        var line = pool[gi].lines[li];
+                        if (line.voice <= 0) continue;
+                        AddVoiceTouchLineRow(line, groupRow, li);
+                    }
+                }
+            }
+        }
+
+        void AddVoiceTouchGroupRow(int tid, int gi, TouchGroup g, int voiced)
+        {
+            int idx = voiceTouchGroups.Count;
+            var rowGo = new GameObject($"VoiceTouchGroup{tid}_{gi}",
+                                       typeof(RectTransform), typeof(Image), typeof(Button));
+            rowGo.transform.SetParent(voiceListRoot, false);
+            var rowRt = (RectTransform)rowGo.transform;
+            rowRt.sizeDelta = new Vector2(0f, VoiceRowH);
+            rowRt.pivot = new Vector2(0.5f, 1f);
+            var rowImg = rowGo.GetComponent<Image>();
+            if (voiceRowSpriteNormal != null)
+            {
+                rowImg.sprite = voiceRowSpriteNormal;
+                rowImg.type = Image.Type.Sliced;
+                rowImg.pixelsPerUnitMultiplier = UiSliceMul;
+            }
+            rowImg.color = Color.white;
+            var rowBtn = rowGo.GetComponent<Button>();
+            rowBtn.targetGraphic = rowImg;
+            rowBtn.transition = Selectable.Transition.None;
+            rowBtn.onClick.AddListener(() => PlayVoiceTouchGroup(idx));
+
+            var accent = new GameObject("Accent", typeof(RectTransform), typeof(Image));
+            accent.transform.SetParent(rowGo.transform, false);
+            var art = (RectTransform)accent.transform;
+            art.anchorMin = new Vector2(0f, 0f); art.anchorMax = new Vector2(0f, 1f);
+            art.pivot = new Vector2(0f, 0.5f);
+            art.sizeDelta = new Vector2(5f, -8f);
+            art.anchoredPosition = new Vector2(3f, 0f);
+            var aimg = accent.GetComponent<Image>();
+            aimg.color = VoiceRowAccent;
+            aimg.raycastTarget = false;
+            accent.SetActive(false);
+
+            var pi = UiIcon("Icon", rowGo.transform, "gallery/ui/voice_play.png", new Vector2(40f, 40f));
+            Anchor((RectTransform)pi.transform,
+                   new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(0f, 0.5f),
+                   new Vector2(40f, 40f), new Vector2(22f, -VoiceRowH * 0.5f));
+            pi.preserveAspect = true;
+
+            var label = NewText("Text", rowGo.transform, font, 26, Color.white, TextAnchor.MiddleLeft);
+            string first = g.lines.Count > 0 && g.lines[0].talker > 0 ? SpeakerNameOf(g.lines[0].talker) : "";
+            label.text = $"第{gi + 1}组 · {voiced}句" + (first.Length > 0 ? " · " + first : "");
+            Anchor((RectTransform)label.transform,
+                   new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(0f, 0.5f),
+                   new Vector2(-96f, 44f), new Vector2(72f, -VoiceRowH * 0.5f));
+
+            voiceTouchGroups.Add(new VoiceTouchGroupRow
+            {
+                btn = rowBtn, bg = rowImg, icon = pi, label = label, accent = accent,
+                touchID = tid, gi = gi, group = g,
+            });
+        }
+
+        void AddVoiceTouchLineRow(TouchLine line, int groupRow, int lineIdx)
+        {
+            int idx = voiceTouchLines.Count;
+            var rowGo = new GameObject($"VoiceTouchLine{groupRow}_{lineIdx}",
+                                       typeof(RectTransform), typeof(Image), typeof(Button));
+            rowGo.transform.SetParent(voiceListRoot, false);
+            var rowRt = (RectTransform)rowGo.transform;
+            rowRt.sizeDelta = new Vector2(0f, VoiceRowH);
+            rowRt.pivot = new Vector2(0.5f, 1f);
+            var rowImg = rowGo.GetComponent<Image>();
+            if (voiceRowSpriteNormal != null)
+            {
+                rowImg.sprite = voiceRowSpriteNormal;
+                rowImg.type = Image.Type.Sliced;
+                rowImg.pixelsPerUnitMultiplier = UiSliceMul;
+            }
+            rowImg.color = Color.white;
+            var rowBtn = rowGo.GetComponent<Button>();
+            rowBtn.targetGraphic = rowImg;
+            rowBtn.transition = Selectable.Transition.None;
+            rowBtn.onClick.AddListener(() => PlayVoiceTouchLine(idx));
+
+            var accent = new GameObject("Accent", typeof(RectTransform), typeof(Image));
+            accent.transform.SetParent(rowGo.transform, false);
+            var art = (RectTransform)accent.transform;
+            art.anchorMin = new Vector2(0f, 0f); art.anchorMax = new Vector2(1f, 1f);
+            art.pivot = new Vector2(0f, 0.5f);
+            art.sizeDelta = new Vector2(5f, -8f);
+            art.anchoredPosition = new Vector2(3f, 0f);
+            var aimg = accent.GetComponent<Image>();
+            aimg.color = VoiceRowAccent;
+            aimg.raycastTarget = false;
+            accent.SetActive(false);
+
+            var pi = UiIcon("Icon", rowGo.transform, "gallery/ui/voice_play.png", new Vector2(32f, 32f));
+            Anchor((RectTransform)pi.transform,
+                   new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(0f, 0.5f),
+                   new Vector2(32f, 32f), new Vector2(46f, -VoiceRowH * 0.5f));
+            pi.preserveAspect = true;
+            bool hasAudio = line.voice > 0 && data.ResolveVoice("se" + line.voice) != null;
+            if (!hasAudio) pi.color = new Color(1f, 1f, 1f, 0.45f);
+
+            var label = NewText("Text", rowGo.transform, font, 24, Color.white, TextAnchor.MiddleLeft);
+            string name = line.talker > 0 ? SpeakerNameOf(line.talker) : "";
+            string text = string.IsNullOrEmpty(line.text) ? "（无文本）" : line.text;
+            label.text = (name.Length > 0 ? "【" + name + "】" : "") + text;
+            // 行内只显示一行：横向换行 + 纵向 Truncate（行高固定 71，超出部分裁掉；
+            // 完整台词在点击后的 Detail 里给出）。
+            label.horizontalOverflow = HorizontalWrapMode.Wrap;
+            label.verticalOverflow = VerticalWrapMode.Truncate;
+            Anchor((RectTransform)label.transform,
+                   new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(0f, 0.5f),
+                   new Vector2(-104f, 48f), new Vector2(88f, -VoiceRowH * 0.5f));
+
+            // 点击展开全文（行标签会被截断；详情同时给出 se 编号，便于核对音频）
+            var detail = NewText("Detail", rowGo.transform, font, VoiceDetailFontSize,
+                                 VoiceDetailColor, TextAnchor.UpperLeft);
+            detail.horizontalOverflow = HorizontalWrapMode.Wrap;
+            detail.verticalOverflow = VerticalWrapMode.Truncate;
+            detail.raycastTarget = false;
+            var drt = (RectTransform)detail.transform;
+            drt.anchorMin = new Vector2(0f, 0f); drt.anchorMax = new Vector2(1f, 0f);
+            drt.pivot = new Vector2(0.5f, 0f);
+            drt.sizeDelta = new Vector2(-VoiceDetailPadR - 88f, 0f);
+            drt.anchoredPosition = new Vector2((88f - VoiceDetailPadR) * 0.5f, 8f);
+            detail.gameObject.SetActive(false);
+
+            voiceTouchLines.Add(new VoiceTouchLineRow
+            {
+                btn = rowBtn, bg = rowImg, icon = pi, label = label, detail = detail, accent = accent,
+                line = line, groupRow = groupRow, hasAudio = hasAudio,
+            });
+        }
+
+        /// <summary>组内第 k 条有声句对应的句行（播放高亮用）。</summary>
+        int FindVoiceTouchLineRow(int groupRow, int k)
+        {
+            int seen = 0;
+            for (int i = 0; i < voiceTouchLines.Count; i++)
+            {
+                if (voiceTouchLines[i].groupRow != groupRow) continue;
+                if (seen == k) return i;
+                seen++;
+            }
+            return -1;
+        }
+
+        /// <summary>整组顺序播（= 一次点击的完整音频序列；句间 0.5 s，与 NextInteract 同口径）。</summary>
+        public void PlayVoiceTouchGroup(int i)
+        {
+            if (i < 0 || i >= voiceTouchGroups.Count) return;
+            var row = voiceTouchGroups[i];
+            voiceGroupQueue = new List<TouchLine>();
+            foreach (var l in row.group.lines) if (l.voice > 0) voiceGroupQueue.Add(l);
+            voiceGroupQueueIdx = 0;
+            voiceGroupQueueRow = i;
+            voiceGroupQueueLineRow = -1;
+            voiceTouchGroupPlaying = i;
+            voiceTouchLinePlaying = -1;
+            voicePlayingIdx = -1;
+            voiceExtraPlaying = -1;
+            voicePlayLeft = 0f;
+            ApplyVoiceSlotHighlight();
+            ApplyVoiceExtraHighlight();
+            if (voiceGroupQueue.Count == 0)
+            {
+                voiceGroupQueue = null;
+                voiceTouchGroupPlaying = -1;
+                ApplyVoiceTouchHighlight();
+                return;
+            }
+            PlayNextVoiceGroupLine();
+        }
+
+        /// <summary>单句播（只放这一句的 se，不改变组队列）。</summary>
+        public void PlayVoiceTouchLine(int i)
+        {
+            if (i < 0 || i >= voiceTouchLines.Count) return;
+            voiceGroupQueue = null; voiceGroupQueueIdx = 0; voiceGroupQueueRow = -1;
+            voiceGroupVoicePending = false; voiceGroupTailStarted = false;
+            voiceTouchGroupPlaying = -1;
+            voiceTouchLinePlaying = i;
+            voicePlayingIdx = -1;
+            voiceExtraPlaying = -1;
+            PlayVoiceClip(voiceTouchLines[i].line.voice);
+            ApplyVoiceSlotHighlight();
+            ApplyVoiceExtraHighlight();
+            ApplyVoiceTouchHighlight();
+        }
+
+        void PlayNextVoiceGroupLine()
+        {
+            if (voiceGroupQueue == null || voiceGroupQueueIdx >= voiceGroupQueue.Count)
+            {
+                voiceGroupQueue = null; voiceGroupQueueIdx = 0;
+                voiceGroupQueueRow = -1; voiceGroupQueueLineRow = -1;
+                voiceGroupVoicePending = false;
+                voiceGroupTailStarted = false;
+                voiceTouchGroupPlaying = -1; voiceTouchLinePlaying = -1;
+                voicePlayLeft = 0f;
+                ApplyVoiceTouchHighlight();
+                return;
+            }
+            var line = voiceGroupQueue[voiceGroupQueueIdx];
+            int li = FindVoiceTouchLineRow(voiceGroupQueueRow, voiceGroupQueueIdx);
+            voiceGroupQueueIdx++;
+            voiceGroupQueueLineRow = li;
+            voiceTouchLinePlaying = li;
+            ApplyVoiceTouchHighlight();
+            PlayVoiceClip(line.voice);
+        }
+
+        /// <summary>播一条 se（时长未知时交给 IsVoicePlaying 完播检测，播完再 0.5 s 收尾）。
+        /// 无音频也走 1.5 s + 0.5 s 的短计时，保证整组不卡死。</summary>
+        void PlayVoiceClip(int vid)
+        {
+            var sys = boot != null ? boot.Audio : null;
+            string name = "se" + vid;
+            string rel = data.ResolveVoice(name);
+            lastVoiceRel = rel ?? "";
+            if (rel == null || sys == null)
+            {
+                Debug.Log($"[TKFM] [voice] {name} 无音频");
+                voicePlayLeft = 1.5f + TouchLineTailSec;
+                voiceGroupVoicePending = false;
+                voiceGroupTailStarted = true;     // 无音频：直接走短计时，不再加尾巴
+                return;
+            }
+            sys.StopVoiceBox();
+            sys.PlayVoice(name);
+            float d = data.DurationOf(rel);
+            voicePlayLeft = d > 0.05f ? d : 0f;   // 0 = 未知，由 TickVoicePlayback 轮询完播
+            voiceGroupVoicePending = true;
+            voiceGroupTailStarted = false;
+        }
+
+        void ApplyVoiceTouchHighlight()
+        {
+            for (int i = 0; i < voiceTouchGroups.Count; i++)
+            {
+                var r = voiceTouchGroups[i];
+                bool on = i == voiceTouchGroupPlaying;
+                if (r.bg != null && voiceRowSpriteActive != null && voiceRowSpriteNormal != null)
+                    r.bg.sprite = on ? voiceRowSpriteActive : voiceRowSpriteNormal;
+                if (r.accent != null) r.accent.SetActive(on);
+                if (r.icon != null)
+                {
+                    r.icon.color = on ? Color.white : new Color(1f, 1f, 1f, 0.85f);
+                    r.icon.rectTransform.localScale = on ? new Vector3(1.18f, 1.18f, 1f) : Vector3.one;
+                }
+                if (r.label != null) r.label.color = on ? VoiceLabelOn : Color.white;
+            }
+            for (int i = 0; i < voiceTouchLines.Count; i++)
+            {
+                var r = voiceTouchLines[i];
+                bool on = i == voiceTouchLinePlaying;
+                if (r.bg != null && voiceRowSpriteActive != null && voiceRowSpriteNormal != null)
+                    r.bg.sprite = on ? voiceRowSpriteActive : voiceRowSpriteNormal;
+                if (r.accent != null) r.accent.SetActive(on);
+                if (r.icon != null)
+                {
+                    r.icon.color = on ? Color.white : new Color(1f, 1f, 1f, r.hasAudio ? 0.85f : 0.45f);
+                    r.icon.rectTransform.localScale = on ? new Vector3(1.18f, 1.18f, 1f) : Vector3.one;
+                }
+                if (r.label != null) r.label.color = on ? VoiceLabelOn : Color.white;
+                ApplyVoiceTouchDetail(i, on);
+            }
+        }
+
+        void ApplyVoiceTouchDetail(int i, bool on)
+        {
+            if (i < 0 || i >= voiceTouchLines.Count) return;
+            var row = voiceTouchLines[i];
+            if (row.detail == null || row.bg == null) return;
+            var rowRt = (RectTransform)row.bg.transform;
+            if (!on)
+            {
+                if (row.detail.gameObject.activeSelf) row.detail.gameObject.SetActive(false);
+                rowRt.sizeDelta = new Vector2(rowRt.sizeDelta.x, VoiceRowH);
+                return;
+            }
+            string text = row.line.text;
+            string meta = "se" + row.line.voice + " · 分区 " + voiceTouchGroups[row.groupRow].touchID;
+            row.detail.text = (string.IsNullOrEmpty(text) ? "（无文本）" : text) + "\n" + meta;
+            float w = ((RectTransform)voiceListRoot).rect.width - 88f - VoiceDetailPadR;
+            if (w < 200f) w = VoiceListInnerW - 88f - VoiceDetailPadR;
+            float h = Mathf.Clamp(PreferredTextHeight(row.detail, row.detail.text, w) + 10f, 32f, 128f);
+            var drt = (RectTransform)row.detail.transform;
+            drt.sizeDelta = new Vector2(-VoiceDetailPadR - 88f, h - 8f);
+            row.detail.gameObject.SetActive(true);
+            rowRt.sizeDelta = new Vector2(rowRt.sizeDelta.x, VoiceRowH + h);
+        }
+
+        // ---- 双人触摸组：冒烟/诊断钩子 ----
+        public bool VoiceIsTouchBrowser => voiceIsTouchBrowser;
+        public int VoiceTouchGroupCount => voiceTouchGroups.Count;
+        public int VoiceTouchLineCount => voiceTouchLines.Count;
+        public int VoiceTouchPlayingGroup => voiceTouchGroupPlaying;
+        public int VoiceTouchPlayingLine => voiceTouchLinePlaying;
+        public int VoiceTouchGroupLineCount(int i)
+        {
+            if (i < 0 || i >= voiceTouchGroups.Count) return 0;
+            int n = 0;
+            foreach (var l in voiceTouchGroups[i].group.lines) if (l.voice > 0) n++;
+            return n;
+        }
+        public string VoiceTouchGroupLabel(int i)
+            => i >= 0 && i < voiceTouchGroups.Count && voiceTouchGroups[i].label != null
+               ? voiceTouchGroups[i].label.text : "";
+        public string VoiceTouchLineLabel(int i)
+            => i >= 0 && i < voiceTouchLines.Count && voiceTouchLines[i].label != null
+               ? voiceTouchLines[i].label.text : "";
+        public string VoiceTouchLineDetailText(int i)
+            => i >= 0 && i < voiceTouchLines.Count && voiceTouchLines[i].detail != null
+               && voiceTouchLines[i].detail.gameObject.activeSelf
+               ? voiceTouchLines[i].detail.text : "";
+        public bool VoiceTouchGroupHighlighted(int i)
+            => i >= 0 && i < voiceTouchGroups.Count && i == voiceTouchGroupPlaying
+               && voiceTouchGroups[i].accent != null && voiceTouchGroups[i].accent.activeSelf;
+        public bool VoiceTouchLineHighlighted(int i)
+            => i >= 0 && i < voiceTouchLines.Count && i == voiceTouchLinePlaying
+               && voiceTouchLines[i].accent != null && voiceTouchLines[i].accent.activeSelf;
+        public int[] VoiceTouchGroupTouchIds
+        {
+            get
+            {
+                var ids = new List<int>();
+                foreach (var g in voiceTouchGroups) if (!ids.Contains(g.touchID)) ids.Add(g.touchID);
+                return ids.ToArray();
+            }
+        }
+        public void PlayVoiceTouchGroupForTest(int i) => PlayVoiceTouchGroup(i);
+        public void PlayVoiceTouchLineForTest(int i) => PlayVoiceTouchLine(i);
+        /// <summary>冒烟驱动：edit-mode 里 Time.unscaledDeltaTime 不可控，用手泵推进语音计时。</summary>
+        public void PumpVoiceForTest(float dt) => TickVoicePlaybackInternal(dt);
+
         public void PlayVoiceExtra(int idx)
         {
             if (idx < 0 || idx >= voiceExtraRows.Count) return;
@@ -2109,6 +2667,11 @@ namespace TkfmPlayer
             string rel = data.ResolveVoice(name);
             voicePlayingIdx = -1;
             voiceExtraPlaying = idx;
+            // 双人组浏览器与 22 槽/extra 互斥：清掉组队列与句行高亮
+            voiceGroupQueue = null; voiceGroupQueueIdx = 0;
+            voiceGroupQueueRow = -1; voiceGroupQueueLineRow = -1;
+            voiceGroupVoicePending = false; voiceGroupTailStarted = false;
+            voiceTouchGroupPlaying = -1; voiceTouchLinePlaying = -1;
             voicePlayLeft = 0f;
             lastVoiceRel = rel ?? "";
             ApplyVoiceSlotHighlight();
@@ -2197,6 +2760,11 @@ namespace TkfmPlayer
             string rel = data.ResolveVoice(name);
             voicePlayingIdx = idx;          // 先记播放槽（edit-mode 无 Audio 也保留观测值）
             voiceExtraPlaying = -1;
+            // 双人组浏览器与 22 槽/extra 互斥：清掉组队列与句行高亮
+            voiceGroupQueue = null; voiceGroupQueueIdx = 0;
+            voiceGroupQueueRow = -1; voiceGroupQueueLineRow = -1;
+            voiceGroupVoicePending = false; voiceGroupTailStarted = false;
+            voiceTouchGroupPlaying = -1; voiceTouchLinePlaying = -1;
             voicePlayLeft = 0f;
             lastVoiceRel = rel ?? "";
             if (rel == null || sys == null)
@@ -2301,18 +2869,58 @@ namespace TkfmPlayer
             rowRt.sizeDelta = new Vector2(rowRt.sizeDelta.x, VoiceRowH + h);
         }
 
-        // 语音播放态刷新：到点清高亮（AudioSys 无 IsVoicePlaying 公开接口，按时长计）
-        void TickVoicePlayback()
+        // 语音播放态刷新：到点清高亮；整组队列到点换下一句
+        void TickVoicePlayback() => TickVoicePlaybackInternal(Time.unscaledDeltaTime);
+
+        void TickVoicePlaybackInternal(float dt)
         {
-            if ((voicePlayingIdx < 0 && voiceExtraPlaying < 0) || voicePlayLeft <= 0f) return;
-            voicePlayLeft -= Time.unscaledDeltaTime;
+            /* 双人整组队列：voicePlayLeft = 音长（0 = 时长未知）+ 0.5 s 收尾。
+             * 【2026-12-03】与触摸 TickInteract 同口径：语音还在播/还在装载（IsVoicePlaying）
+             * 就不换句，播完再走 0.5 s；无音频的句子用 PlayVoiceClip 的 1.5 s 兜底计时。 */
+            if (voiceGroupQueue != null && voiceGroupQueueRow >= 0)
+            {
+                if (voicePlayLeft > 0f)
+                {
+                    voicePlayLeft -= dt;
+                    if (voicePlayLeft > 0f) return;
+                }
+                if (voiceGroupVoicePending)
+                {
+                    if (VoicePlayingNow()) { voicePlayLeft = 0f; return; }   // 没播完 → 计时停在 0
+                    voiceGroupVoicePending = false;
+                }
+                if (!voiceGroupTailStarted)
+                {
+                    voiceGroupTailStarted = true;
+                    voicePlayLeft = TouchLineTailSec;   // 一次性 0.5 s 收尾
+                    return;
+                }
+                voicePlayLeft = 0f;
+                PlayNextVoiceGroupLine();
+                return;
+            }
+            bool any = voicePlayingIdx >= 0 || voiceExtraPlaying >= 0 || voiceTouchLinePlaying >= 0;
+            if (!any || voicePlayLeft <= 0f) return;
+            voicePlayLeft -= dt;
             if (voicePlayLeft > 0f) return;
+            // 单条试听：时长表没值/装载慢时高亮也别提前熄（真值 IsVoicePlaying 口径）
+            if (VoicePlayingNow())
+            {
+                voicePlayLeft = 0.2f;
+                return;
+            }
             voicePlayLeft = 0f;
-            if (!VoicePageVisible) { voicePlayingIdx = -1; voiceExtraPlaying = -1; return; }
+            if (!VoicePageVisible)
+            {
+                voicePlayingIdx = -1; voiceExtraPlaying = -1; voiceTouchLinePlaying = -1;
+                return;
+            }
             voicePlayingIdx = -1;
             voiceExtraPlaying = -1;
+            voiceTouchLinePlaying = -1;
             ApplyVoiceSlotHighlight();
             ApplyVoiceExtraHighlight();
+            ApplyVoiceTouchHighlight();
         }
 
         // ================================================================ 几何常量（游戏真值 × 换算）
@@ -2337,9 +2945,11 @@ namespace TkfmPlayer
         // 语音行渐变（BtnPlay 的 UIEffect.GradientColor 真值：左深紫 → 右亮紫，横向）
         static readonly Color VoiceRowGradLeft = new Color(0.173f, 0.102f, 0.263f, 1f);
         static readonly Color VoiceRowGradRight = new Color(0.376f, 0.318f, 0.678f, 1f);
-        // 选中态（播放器侧新增，无游戏真值）：同色系提亮一档 + 左侧白强调条 + 字色提亮
-        static readonly Color VoiceRowGradLeftOn = new Color(0.263f, 0.157f, 0.392f, 1f);
-        static readonly Color VoiceRowGradRightOn = new Color(0.541f, 0.463f, 0.949f, 1f);
+        // 选中态（播放器侧新增，无游戏真值）：**压暗**一档 + 左侧金强调条 + 图标放大/字色提亮。
+        // 【2026-12-03 实机反馈】旧值比常态更亮（右端 #8A76F2），展开的台词（#E7E1F8）压在上面
+        // 看不清；改成同色系压暗（左 #25173A → 右 #493A79），浅色文字对比 ≈7:1。
+        static readonly Color VoiceRowGradLeftOn = new Color(0.145f, 0.086f, 0.227f, 1f);
+        static readonly Color VoiceRowGradRightOn = new Color(0.286f, 0.227f, 0.475f, 1f);
         static readonly Color VoiceRowAccent = new Color(1f, 0.914f, 0.659f, 1f);   // #FFE9A8
         static readonly Color VoiceLabelOn = new Color(1f, 0.949f, 0.816f, 1f);     // #FFF2D0
 
