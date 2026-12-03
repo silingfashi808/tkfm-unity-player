@@ -106,6 +106,7 @@ public static class CgDevicePipelineSmoke
             ReconcileGallery(Check);
             ReconcileManifest(Check);
             ReconcileAudioNames(Check);   // 【P4②审查收口】名表新旧两路径逐包集合相等
+            ReconcileVoiceExtras(Check);  // 2026-12-03 #7：设备 touch.json 的 voicePage/extra 与音频名表对齐
             PillBackfillCase(Check);      // 【P7 修订回归】锚 JSON 在但缺 pill 的老数据根要自动补齐
         }
         catch (Exception e)
@@ -194,7 +195,10 @@ public static class CgDevicePipelineSmoke
                 if (!name.EndsWith(".bundle", StringComparison.OrdinalIgnoreCase)) continue;
                 if (name.StartsWith("avgdata") || name.StartsWith("stringdata") || name.StartsWith("maindata") ||
                     name.StartsWith("cgpack") || name.StartsWith("charpics") || name.StartsWith("avgbg") ||
-                    name.StartsWith("bgm") || name.StartsWith("uis") || name.StartsWith("sound19_"))
+                    name.StartsWith("bgm") || name.StartsWith("uis") || name.StartsWith("sound19_") ||
+                    // 【2026-12-03 #7】语音页额外音频断言用：10179（单人）/12020（双人）
+                    name.StartsWith("sound10179") || name.StartsWith("sound12020") ||
+                    name.StartsWith("sound10935"))
                     take.Add(e.FullName);
                 else if (Regex.IsMatch(name, @"^cg\d{5}_assets_all_") &&
                          (name.StartsWith("cg10011_") || name.StartsWith("cg10091_") || name.StartsWith("cg11961_")))
@@ -517,5 +521,30 @@ public static class CgDevicePipelineSmoke
         }
         check("audio-names-equal", compared >= 10 && mismatched == 0,
               $"{compared}/{bundles.Count} 包两路径集合相等，不一致首例={firstMismatch}");
+    }
+
+    /* 【2026-12-03 #7/#8】设备 touch.json：
+     *   · 12020（双人）voiceExtra 来自 sound12020xx 包，应有 23..51；
+     *   · 10179（单人）voiceExtra 来自 sound10179xx 包；
+     *   · 10925（无 Interactive/无音频）也应有 spines 空条目（语音页可开、pools 空走受击）。 */
+    static void ReconcileVoiceExtras(Action<string, bool, object> check)
+    {
+        string p = Path.Combine(DataRoot, "touch.json");
+        if (!File.Exists(p)) { check("touch.exists", false, p); return; }
+        var root = JObject.Parse(File.ReadAllText(p));
+        var chars = root["chars"] as JObject;
+        JObject Char(int id) => chars?[id.ToString()] as JObject;
+        int ExtraCount(int id) => (Char(id)?["voiceExtra"] as JArray)?.Count ?? 0;
+        int PageOk(int id)
+        {
+            int n = 0;
+            foreach (var t in Char(id)?["voicePage"] as JArray ?? new JArray())
+                if ((bool?)((JObject)t)["ok"] == true) n++;
+            return n;
+        }
+        check("touch.12020-extra", ExtraCount(12020) >= 20 && PageOk(12020) >= 20,
+              $"extra={ExtraCount(12020)} pageOk={PageOk(12020)}");
+        check("touch.10179-extra", ExtraCount(10179) >= 5 && PageOk(10179) >= 20,
+              $"extra={ExtraCount(10179)} pageOk={PageOk(10179)}");
     }
 }

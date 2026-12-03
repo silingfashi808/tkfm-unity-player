@@ -982,7 +982,8 @@ namespace TkfmPlayer
          * 目标骨架由调用方给（主骨 / 双人副骨），槽表也随骨给 —— 副骨三表是 altEmoSlot 等。 */
         void ApplyEmoGroup(SkeletonAnimation sa, Dictionary<int, int> emoSlot,
                            Dictionary<int, int> blushSlot, Dictionary<int, List<int>> emoExtra,
-                           int oldEmo, int emoID, bool closeBlush, ref int off, ref int on)
+                           int oldEmo, int emoID, bool closeBlush, ref int off, ref int on,
+                           bool forceReattachBase = false)
         {
             if (sa?.skeleton == null) return;
             var slots = sa.skeleton.Slots;
@@ -993,7 +994,7 @@ namespace TkfmPlayer
                 foreach (var k in oex) { slots.Items[k].A = 0f; off++; }
             // 4) 新组点亮：base=1、blush=closeBlush?0:1、extra 全 1
             int nb = emoSlot[emoID];
-            if (slots.Items[nb].Attachment == null) SetupAttachmentOn(sa, nb);
+            if (forceReattachBase || slots.Items[nb].Attachment == null) SetupAttachmentOn(sa, nb);
             slots.Items[nb].A = 1f; on++;
             if (blushSlot.TryGetValue(emoID, out int nbl))
             {
@@ -1158,6 +1159,55 @@ namespace TkfmPlayer
             ApplyEmoGroup(sa, emo, blush, extra, oldEmo, emoID, false, ref off, ref on);
             if (alt) a.twinNowEmo[npcID] = emoID; else a.nowEmoID = emoID;
             return true;
+        }
+
+        /* 【2026-12-02 实机反馈 #2b】触摸结束后回「待机默认表情」。
+         * 真值 UI_SpineChar.InteractEnd @0x244a1ac 里有一条容易漏掉的调用：对
+         * mSpineObjDic[mInteractingID] 做无参虚调用（`ldr x9,[x8,#0x188]; blr x9`）——
+         * 那就是让角色回默认表情；旧实现只把后面两条 talkGrp.SetActive(false) 抄了，
+         * 于是触摸后表情一直停在最后一句的 emo 上，回不到待机脸。
+         * 默认表情 = emo 0：GSpineCharObj 的 emo 槽附件按「皮肤键 Emo_00」取，
+         * 各破衣档位（Lv1/Lv2/Lv3）皮肤里这个键对应的附件对象是不同的脸
+         * （10057 实测：Lv1→Emo_01、Lv2→Emo_05、Lv3→Emo_06），所以"不同破衣状态
+         * 对应不同待机表情"是皮肤自带的结果，不需要另做映射表。
+         * forceReattachBase：换肤后槽里的附件对象还是旧档位的，必须按当前皮肤重取一次。 */
+        public void ResetEmoToIdle(int actorIdx, int npcID)
+        {
+            var a = InRange(actorIdx);
+            if (a?.SAnim?.skeleton == null) return;
+            var sa = a.SAnim;
+            var emo = a.emoSlot;
+            var blush = a.blushSlot;
+            var extra = a.emoExtra;
+            int oldEmo = a.nowEmoID;
+            bool alt = npcID > 0 && a.twinSkel.TryGetValue(npcID, out var altSa)
+                       && altSa != null && altSa != a.SAnim;
+            if (alt)
+            {
+                sa = a.twinSkel[npcID];
+                emo = a.altEmoSlot; blush = a.altBlushSlot; extra = a.altEmoExtra;
+                a.twinNowEmo.TryGetValue(npcID, out oldEmo);
+            }
+            // 真值 ResetEmo @0x2861088：nowEmoID == 0 → 直接 return
+            if (oldEmo == 0) return;
+            if (emo == null || !emo.ContainsKey(0)) return;    // 该骨架没有 emo 0（防御）
+            int off = 0, on = 0;
+            ApplyEmoGroup(sa, emo, blush, extra, oldEmo, 0, false, ref off, ref on, true);
+            if (alt) a.twinNowEmo[npcID] = 0; else a.nowEmoID = 0;
+            LogFn($"[op3] {(alt ? "副骨" : a.assetName)} 回待机表情 emo=0（旧组灭 {off} 新组亮 {on}）");
+        }
+
+        /// <summary>触摸段结束回待机表情（真值 UI_SpineChar.InteractEnd 里对 spine 对象的
+        /// 无参虚调用 → GSpineCharObj/GTwinsSpineCharObj.ResetEmo）。双人两副骨各自判断
+        /// nowEmoID/nowEmoID_L 是否非 0，分别 ChangeEmo(0)。</summary>
+        public void ResetEmoToIdleAll(int actorIdx)
+        {
+            var a = InRange(actorIdx);
+            if (a?.SAnim?.skeleton == null) return;
+            ResetEmoToIdle(actorIdx, 0);                    // 主骨（charidRight）
+            if (a.twinSkel.Count == 0) return;
+            var npcs = new List<int>(a.twinSkel.Keys);
+            foreach (int npc in npcs) ResetEmoToIdle(actorIdx, npc);
         }
 
         /// <summary>鉴赏页触摸的动作入口：按 npcID 选骨（双人副骨 / 主骨）。

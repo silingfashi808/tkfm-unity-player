@@ -353,6 +353,14 @@
    "h": 48,
    "pathId": 7067030058587988022
   },
+  "talk_bubble_name": {
+   "file": "talk_bubble_name.png",
+   "name": "UIbak_048a",
+   "atlas": "UI_Bak_O_rgb",
+   "w": 436,
+   "h": 200,
+   "pathId": 8434845900476375183
+  },
   "screen_cum": {
    "file": "screen_cum.png",
    "name": "EF_ScreenCum_001",
@@ -360,6 +368,24 @@
    "w": 1024,
    "h": 1024,
    "pathId": 112758700447253329,
+   "texture": true
+  },
+  "screen_water": {
+   "file": "screen_water.png",
+   "name": "EF_ScreenWater_001",
+   "atlas": "EF_ScreenWater_001_rgb",
+   "w": 1024,
+   "h": 1024,
+   "pathId": -3536041902015638476,
+   "texture": true
+  },
+  "screen_smoke": {
+   "file": "screen_smoke.png",
+   "name": "EF_ScreenSmoke_001",
+   "atlas": "EF_ScreenSmoke_001_rgb",
+   "w": 1024,
+   "h": 1024,
+   "pathId": -3136915540868714613,
    "texture": true
   }
  },
@@ -628,7 +654,25 @@
    23,
    23
   ],
+  "talk_bubble_name": [
+   218,
+   128,
+   215,
+   71
+  ],
   "screen_cum": [
+   0,
+   0,
+   0,
+   0
+  ],
+  "screen_water": [
+   0,
+   0,
+   0,
+   0
+  ],
+  "screen_smoke": [
    0,
    0,
    0,

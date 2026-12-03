@@ -874,6 +874,24 @@ public static class CgCharaViewerSmoke
             Check("t-voice-slot-highlight", viewer.VoiceSlotHighlighted(0)
                   && !viewer.VoiceSlotHighlighted(1) && !viewer.VoiceSlotHighlighted(21),
                   $"slot0={viewer.VoiceSlotHighlighted(0)} slot1={viewer.VoiceSlotHighlighted(1)}");
+            /* 【2026-12-03 #7】22 槽之后追加「其他音频」（n>=23；10001 有 23/24/25/26/27/30）。
+             * 分类行/额外行不改变 22 槽语义；点击额外行只亮 extra 强调条。 */
+            Check("t-voice-extra-count", viewer.VoiceExtraSlotCount >= 6
+                  && viewer.VoiceExtraPlayableCount >= 1,
+                  $"extra={viewer.VoiceExtraSlotCount} playable={viewer.VoiceExtraPlayableCount}");
+            var cats = viewer.VoiceExtraCategories;
+            Check("t-voice-extra-categories",
+                  Array.IndexOf(cats, "胜利") >= 0 && Array.IndexOf(cats, "败北") >= 0
+                  && Array.IndexOf(cats, "剧情") >= 0,
+                  string.Join("/", cats));
+            viewer.PlayVoiceExtra(0);
+            Check("t-voice-extra-play",
+                  viewer.VoiceExtraLastPlayed == 0 && viewer.VoiceLastPlayedIndex == -1
+                  && viewer.VoiceSlotExtraHighlighted(0) && !viewer.VoiceSlotHighlighted(0)
+                  && !string.IsNullOrEmpty(viewer.VoiceExtraDetailText(0))
+                  && viewer.VoiceExtraHeight(0) > 75f,
+                  $"extraIdx={viewer.VoiceExtraLastPlayed} mainIdx={viewer.VoiceLastPlayedIndex} "
+                  + $"detail='{viewer.VoiceExtraDetailText(0)}' h={viewer.VoiceExtraHeight(0):F1}");
             /* 行底九宫格口径（2026-12-01）：上屏边框 = sprite.border ÷ multiplier，
              * 要还原设计稿比例必须 mult = 1242/720 = 1.725（默认 1 会让斜切角放大 1.7 倍）。 */
             var rowInfo = viewer.VoiceSlotBgInfo(0);
@@ -962,27 +980,33 @@ public static class CgCharaViewerSmoke
                 Check("v2-twins-speaker-name", !string.IsNullOrEmpty(viewer.TouchBubbleSpeaker),
                       $"speaker='{viewer.TouchBubbleSpeaker}'");
                 /* 【2026-12-02 实机反馈 #3】名条必须是**独立牌子**（UIbak_039 + 横向渐变），
-                 * 贴气泡左上外侧：328×64 设计、底边在气泡顶上方（y>0）、左缘内缩 55 设计。
-                 * 旧实现是气泡内 18 号紫灰字（随正文排版），这里一并钉住。 */
+                 * prefab 真值：328×64 设计、左缘相对气泡左缘内缩 60、底边在气泡顶边下方 26
+                 *（与顶边重叠）；双人气泡用 UIBak_048a、y=-216 设计。 */
                 Check("v2-twins-nameplate-sprite", viewer.NamePlateSpriteKey == "name_plate",
                       $"sprite='{viewer.NamePlateSpriteKey}'（UIbak_039）");
                 var nps = viewer.TouchBubbleNamePlateSize;
                 Check("v2-twins-nameplate-geometry",
                       Mathf.Abs(nps.y - 64f * 1600f / 2688f) < 1.5f
                       && nps.x >= 328f * 720f / 1242f - 1f
-                      && viewer.TouchBubbleNamePlateY > 0f,
-                      $"size={nps.x:F1}x{nps.y:F1}（真值 ≥190.1×38.1） y={viewer.TouchBubbleNamePlateY:F1}（>0 = 在气泡上方）");
+                      && Mathf.Abs(viewer.TouchBubbleNamePlateY - (-26f * 1600f / 2688f)) < 1.5f,
+                      $"size={nps.x:F1}x{nps.y:F1}（真值 ≥190.1×38.1） "
+                      + $"y={viewer.TouchBubbleNamePlateY:F1}（prefab -15.5 = 与气泡顶重叠 26 设计px）");
+                Check("v2-twins-bubble-multi-sprite", viewer.TalkBubbleSpriteKey == "talk_bubble_name",
+                      viewer.TalkBubbleSpriteKey + "（UI_Main/Top/TalkName/Talk = UIBak_048a）");
+                Check("v2-twins-bubble-multi-y",
+                      Mathf.Abs(viewer.TalkBubbleAnchoredPos.y - (-216f * 1600f / 2688f)) < 2.0f,
+                      $"y={viewer.TalkBubbleAnchoredPos.y:F1}（prefab UI_Main y=-216 → -128.6）");
                 Check("v2-twins-nameplate-textwidth", viewer.TouchBubbleNameTextWidth > 1f,
                       $"preferredWidth={viewer.TouchBubbleNameTextWidth:F1}（>0 才能按 CSF 向右扩）");
-                /* 【2026-12-02 实机反馈 #4】气泡正文：原版 Noto Medium、有效字号 36×1.2，
-                 * 两行文本高度应落在 118..132（截图反推 123）。旧实现是雅黑 21 号。 */
+                /* 【2026-12-03 #6】气泡正文：prefab Noto Medium 36×1.2（有效 25）、行距 1；
+                 * 上下内边距按 prefab 40/90 设计px（T23.8/B53.6 画布），两行高度约 150。 */
                 Check("t-talk-font-noto", viewer.TouchBubbleFontName.Contains("NotoSansCJK"),
                       $"font='{viewer.TouchBubbleFontName}'");
                 Check("t-talk-font-size", viewer.TouchBubbleFontSize == 25,
                       $"size={viewer.TouchBubbleFontSize}");
                 Check("t-talk-two-line-height",
-                      viewer.TouchBubbleHeight > 116f && viewer.TouchBubbleHeight < 134f,
-                      $"h={viewer.TouchBubbleHeight:F1}（两行；min 119，文字 66.7）");
+                      viewer.TouchBubbleHeight > 140f && viewer.TouchBubbleHeight < 165f,
+                      $"h={viewer.TouchBubbleHeight:F1}（两行；min 118.4，prefab T40/B90）");
                 var twinTalkShot = "D:/Unity/exp/out/chara_smoke/chara_talk_twins.png";
                 Check("v2-twins-nameplate-capture",
                       viewer.CapturePng(twinTalkShot) && File.Exists(twinTalkShot), twinTalkShot);
@@ -996,10 +1020,12 @@ public static class CgCharaViewerSmoke
                       && viewer.TwinEmoOf(10035) > 0,
                       $"npc={viewer.LastEmoNpc} emoR={viewer.TwinEmoOf(10035)} frames={guard}");
             }
-            /* ---- 13d) 2026-12-02 用户实机反馈 #6：双人动作 → 回待机的**相位对齐**
-             * 动作只打触发那副骨（真值 GTwinsSpineCharObj.PlayAni 的路由），另一副骨继续跑
-             * AVG_Idle；若直接立刻回待机，两姐妹的待机相位会随每次动作漂移（"一个动一个等"）。
-             * 现在把回待机延后到另一副骨 idle 绕回同相：等待期间停在动作末帧，之后一起动。 */
+            /* ---- 13d) 2026-12-02 用户实机反馈 #6 → 2026-12-03 反馈 #3：双人动作 → 回待机。
+             * 12-02 的实验版把回待机延后到另一副骨 idle 绕回同相；实机反馈"相位等待有问题，
+             * 需要临时禁用"，且反汇编（GTwinsSpineCharObj.PlayAni @0x2862C64）证实游戏只对
+             * 触发的骨架 AddAnimation(0, "AVG_Idle", loop:1, delay:0.0f)，另一副骨继续跑自己的
+             * idle —— 没有相位同步逻辑。现在默认 TwinPhaseWaitEnabled=false：
+             * 动作完整播到「时长 − mix」才换轨，回待机 delay 恒 0，两副骨各跑各的 idle。 */
             if (viewer.IsTwinsMode && viewer.TwinsSkeletonCount >= 2)
             {
                 viewer.SetIdleEnabledForTest(false);
@@ -1011,17 +1037,92 @@ public static class CgCharaViewerSmoke
                 { viewer.PumpTouchFrame(1f / 60f); g4++; }
                 Check("v4-twins-act-started", acted && viewer.LastReactAnimation.StartsWith("Act_"),
                       $"acted={acted} act='{viewer.LastReactAnimation}' frames={g4}");
-                Check("v4-twins-idle-delay", viewer.LastIdleQueued && viewer.LastIdleDelay > 0.05f,
+                Check("v4-twins-phase-wait-off", !viewer.TwinPhaseWaitEnabled,
+                      $"enabled={viewer.TwinPhaseWaitEnabled}（默认关：游戏 PlayAni 只 AddAnimation(...,0)）");
+                Check("v4-twins-idle-delay-zero", viewer.LastIdleQueued && viewer.LastIdleDelay == 0f,
                       $"queued={viewer.LastIdleQueued} delay={viewer.LastIdleDelay:F2}s"
-                      + "（等另一副骨的 idle 相位绕回 0）");
+                      + "（0 = Spine 默认「上一条时长 − mix」，不额外等）");
+                /* 动作完整播完：Act_13 的 TrackTime 必须跑到「时长 − idle mix」才换轨。
+                 * 上下界都钉：低于 = 被 idle 提前顶掉（12-02 修过的 bug）；高于 = 还在额外等相位。 */
+                var sk34 = viewer.SkelOfNpc(10034);
+                float actDur = sk34?.skeleton?.Data?.FindAnimation("Act_13")?.Duration ?? -1f;
+                float idleMix = Mathf.Max(0f, viewer.LastIdleMix);
                 int f = 0;
-                while (f < 900 && viewer.TwinAnimationOf(10034) == "Act_13") { viewer.PumpTouchFrame(1f / 60f); f++; }
-                float t34 = viewer.TwinTrackTimeOf(10034), t35 = viewer.TwinTrackTimeOf(10035);
-                float ph35 = Mathf.Repeat(t35, 1.8f);
-                Check("v4-twins-phase-locked",
-                      t34 >= 0f && t34 < 0.15f && (ph35 < 0.15f || ph35 > 1.65f),
-                      $"t34={t34:F2}s（她自己的待机从 0 起） 妹妹相位={ph35:F2}/1.8s frames={f}");
+                float maxT = 0f;
+                while (f < 1200 && viewer.TwinAnimationOf(10034) == "Act_13")
+                {
+                    maxT = Mathf.Max(maxT, viewer.TwinTrackTimeOf(10034));
+                    viewer.PumpTouchFrame(1f / 60f);
+                    f++;
+                }
+                float switchAt = actDur - idleMix;
+                Check("v4-twins-act-complete",
+                      actDur > 0f && maxT >= switchAt - 0.05f && maxT <= switchAt + 0.05f,
+                      $"actDur={actDur:F2} mix={idleMix:F2} 换轨时刻={maxT:F2}（期望 {switchAt:F2}）frames={f}");
+                /* 本行 idleID=14 → 10034 的队列是 Act_14（该骨架有这条；IdleNameOf 的 >9 分支），
+                 * 另一副骨 10035 继续自己的 AVG_Idle。「各自 idle」= 各自回到本骨的待机循环，
+                 * 不是两副骨都被钉到同一相位。 */
+                string exp34 = sk34?.skeleton?.Data?.FindAnimation("Act_14") != null ? "Act_14" : "AVG_Idle";
+                Check("v4-twins-each-idle",
+                      viewer.TwinAnimationOf(10034) == exp34
+                      && viewer.TwinAnimationOf(10035) == "AVG_Idle",
+                      $"34='{viewer.TwinAnimationOf(10034)}'（期望 {exp34}：本行 idleID=14）"
+                      + $" 35='{viewer.TwinAnimationOf(10035)}'（另一副骨自己跑 idle）");
             }
+            /* ---- 13e) 【2026-12-03 实机反馈 #4b】cb12020（白衣天使 露露 & 护士 优璃）热区。
+             * prefab 真值：每个换装变体 8 个 PolygonCollider2D（_0 = Touch_00..07 =
+             * 头/头/屏幕/胸/罐/手套/私处/腿，全 active/enabled/非 trigger）。旧实现只收 0..2，
+             * 点屏幕/胸/道具/私处都没反应。现在全收；Interactive 表对 10179/10180 只有
+             * touchID 0/1/2/98/99/100 → zone>=3 回退普通池 0。 */
+            viewer.SetIdleEnabledForTest(false);
+            viewer.SelectTwins(12020);
+            Check("v5-zones12020-loaded", viewer.SpineLoaded && viewer.SelectedId == 12020,
+                  $"{viewer.SelectedId}/{viewer.SpineLoaded}");
+            Check("v5-zones12020-count", viewer.TouchZoneCount > 2
+                  && Array.IndexOf(viewer.TouchZoneIds, 3) >= 0,
+                  $"count={viewer.TouchZoneCount} ids=[{string.Join(",", viewer.TouchZoneIds)}]"
+                  + "（_0 变体应有 Touch_00..07）");
+            int zBody = -1;
+            Vector2 zBodyPt = Vector2.zero;
+            bool foundBody = TryFindAnyZonePoint(viewer, 3, out zBody, out zBodyPt);
+            Check("v5-zones12020-body-hit", foundBody,
+                  foundBody ? $"zone={zBody} at ({zBodyPt.x:F0},{zBodyPt.y:F0})" : "没有 zone>=3 的命中点");
+            int routed = foundBody ? viewer.TouchZoneRoutingOf(zBody) : -1;
+            Check("v5-zones12020-route-pool0", foundBody && routed == 0,
+                  $"zone={zBody} → pool {routed}（细分热区回退普通池 0）");
+            if (foundBody)
+            {
+                bool clicked2 = viewer.TouchAt(zBodyPt.x, zBodyPt.y);
+                Check("v5-zones12020-click-pool0",
+                      clicked2 && viewer.InteractActive && viewer.LastReactZone == 0
+                      && !string.IsNullOrEmpty(viewer.LastTouchText),
+                      $"clicked={clicked2} active={viewer.InteractActive} zone={viewer.LastReactZone}"
+                      + $" text='{viewer.LastTouchText}'");
+            }
+            /* #8：双人 12020 语音页可开，且「其他音频」来自 12020xx（23..51）。 */
+            viewer.OpenVoicePage();
+            Check("v5-voice-12020-extra",
+                  viewer.VoicePageVisible && viewer.VoiceSlotCount == 22
+                  && viewer.VoiceExtraSlotCount >= 20
+                  && Array.IndexOf(viewer.VoiceExtraCategories, "胜利") >= 0,
+                  $"extra={viewer.VoiceExtraSlotCount} playable={viewer.VoiceExtraPlayableCount} "
+                  + $"cats=[{string.Join(",", viewer.VoiceExtraCategories)}]");
+            viewer.CloseVoicePage();
+            /* cb12001 回归：双人合并 prefab 仍只有 Touch_00/01/02，三个分区分别命中、
+             * 路由仍是各自的池（不能被「全收」改坏）。 */
+            viewer.SelectTwins(12001);
+            var pz0 = FindZonePoint(viewer, 0);
+            var pz1 = FindZonePoint(viewer, 1);
+            var pz2 = FindZonePoint(viewer, 2);
+            Check("v5-zones12001-regression",
+                  pz0.HasValue && pz1.HasValue && pz2.HasValue
+                  && viewer.TouchZoneRoutingOf(0) == 0
+                  && viewer.TouchZoneRoutingOf(1) == 1
+                  && viewer.TouchZoneRoutingOf(2) == 2,
+                  $"hit 0/1/2={pz0.HasValue}/{pz1.HasValue}/{pz2.HasValue}"
+                  + $" route={viewer.TouchZoneRoutingOf(0)}/{viewer.TouchZoneRoutingOf(1)}"
+                  + $"/{viewer.TouchZoneRoutingOf(2)} count={viewer.TouchZoneCount}");
+
             /* ---- 13c) 2026-12-02 用户实机反馈 #5：无触摸数据角色的「点击 → 受击」入口
              * touch.json 只覆盖 265 个角色：「敌人/换装」63 条里 52 条、「未归类」3/3 条没有行。
              * 数据驱动版 PlayInteract 取不到池就直接 return → 实机"点了没反应"；11-22 那版对所有
@@ -1053,7 +1154,26 @@ public static class CgCharaViewerSmoke
                 string afterHit = viewer.SpineSAnim?.state?.GetCurrent(0)?.Animation?.Name ?? "";
                 Check("v3-hit-fallback-return-idle", afterHit == "AVG_Idle",
                       $"anim={afterHit} frames={guard3}（受击播完必须回待机，不能停在末帧）");
+                /* 【2026-12-03 实机反馈 #4a】受击音效 = se133（UI_Home.ClickMainPic 的
+                 * AudioSys.PlaySound(0x85)；GetSoundFileName 对 <100000 返回 "se{id}"）。
+                 * 资源层：export_voice.py --ids 133 --bundles ^sound1_assets_all 已导出
+                 * public/audio/voice/se133.mp3 + manifest。edit-mode 无 Audio 系统（boot.Audio
+                 * 在 Start 里才建）→ 只验证资源可解析 + 钩子存在，运行期由实机听感验收。 */
+                Check("v3-hit-fallback-sfx-asset", data != null && data.ResolveSfx("se133") != null,
+                      data?.ResolveSfx("se133") ?? "null（缺 voice/se133.mp3 / manifest 条目）");
+                Check("v3-hit-fallback-sfx-hook", viewer.LastHitSfx == "",
+                      $"hitSfx='{viewer.LastHitSfx}'（edit-mode 无 Audio → 静默；运行期应为 se133）");
             }
+            /* 【2026-12-03 #8】非单人/无 Interactive 的敌人（10925）也必须能开语音页：
+             * 没有 touch.json 条目时由 VoiceCharOf 合成 22 槽（全 dim）；有音频的条目
+             * 由 touch.json/设备管线补 voiceExtra。 */
+            viewer.OpenVoicePage();
+            Check("v3-voice-page-enemy-open",
+                  viewer.VoicePageVisible && viewer.VoiceSlotCount == 22
+                  && viewer.VoicePagePlayableTotal == 0,
+                  $"visible={viewer.VoicePageVisible} slots={viewer.VoiceSlotCount} "
+                  + $"playable={viewer.VoicePagePlayableTotal}");
+            viewer.CloseVoicePage();
             /* 无触摸数据 → 不参与破衣：一条 brk 行都没有的角色连点胸区 6 次也不许换皮肤
              * （游戏里 brk 只来自 Interactive 行；敌人立绘若被 ApplyBreakClothIfDue 升档，
              * 观感上是"点两下衣服没了"）。 */
@@ -1426,6 +1546,33 @@ public static class CgCharaViewerSmoke
                 if (viewer.TouchZoneAt(x, y) == zone) return new Vector2(x, y);
             }
         return null;
+    }
+
+    // 扫描立绘渲染 bounds，返回第一个命中 zone >= minZone 的点（画布坐标）。
+    // 【2026-12-03 #4b】cb12020 的细分热区（Touch_03..）不固定是哪一块，只要"命中了任意
+    // 身体细分区"即可断言；具体 id 由 out zone 带回。
+    static bool TryFindAnyZonePoint(CgCharaViewerUi viewer, int minZone, out int zone, out Vector2 pt)
+    {
+        zone = -1;
+        pt = Vector2.zero;
+        var b = UnionBoundsOf(viewer.SpineRoot);
+        if (!b.HasValue) return false;
+        var bb = b.Value;
+        const int NX = 48, NY = 64;
+        for (int iy = 1; iy < NY; iy++)
+            for (int ix = 1; ix < NX; ix++)
+            {
+                float x = Mathf.Lerp(bb.min.x, bb.max.x, ix / (float)NX);
+                float y = Mathf.Lerp(bb.min.y, bb.max.y, iy / (float)NY);
+                int z = viewer.TouchZoneAt(x, y);
+                if (z >= minZone)
+                {
+                    zone = z;
+                    pt = new Vector2(x, y);
+                    return true;
+                }
+            }
+        return false;
     }
 
     // 按名字取 viewer 钮底板 Image 的 alpha（§18 真值断言：UIbtn_007 底板序列化 alpha=0）。

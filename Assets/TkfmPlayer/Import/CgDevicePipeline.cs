@@ -262,11 +262,13 @@ namespace TkfmPlayer
                 report.Portraits = plan.PortraitIds.Count;
                 report.PageScripts = op16.ByPage.Count;
 
-                // ---- S6b P4b 触摸/语音数据（2026-11-30）：Interactive + InteractiveStr + CommonStr → touch.json
-                yield return StageTouchJson(dataRoot, mainTables.Interact, textTables, report, log);
-
                 // ---- S7 P6 音频名表（主线程逐包 GetAllAssetNames）
                 yield return StageAudio(dataRoot, bundlesDir, fams, opt, report, state, log);
+
+                // ---- S6b P4b 触摸/语音数据（2026-11-30；2026-12-03 移到音频名表之后）：
+                // Interactive + InteractiveStr + CommonStr → touch.json；#7 需要 manifest.audio
+                // 判断 voicePage/voiceExtra 的真实可播条目。
+                yield return StageTouchJson(dataRoot, mainTables.Interact, textTables, report, log);
 
                 // ---- S8 manifest 合并（P2 page_scripts + scripts 清单 + P8 avgbg 名表）
                 ManifestMerge(dataRoot, scripts, op16, pageKeys, plan.Avgbg.Keys.ToList(), report, log);
@@ -1328,9 +1330,10 @@ namespace TkfmPlayer
         /// <summary>
         /// maindata/Interactive + stringdata/InteractiveStr_{sc,jp} + CommonStr_{sc,jp}
         /// → dataRoot/touch.json（结构 = PC work/tools/build_touch.py 产物，逐字段同构）。
-        /// 语音页 ok 标志：设备端没有 PC 导出的 mp3 清单，这里的 ok = 音频名表（manifest.audio）
-        /// 里存在对应 se<id>_jp 键（P6 阶段之后才写 manifest，所以本阶段先按 catalog 无判，
-        /// ok 恒 true 由播放器 ResolveVoice 再做最终裁决；PC 端 ok 仅用于界面"缺音频"提示）。
+        /// 【2026-12-03 #7/#8】本阶段已移到 StageAudio 之后：voicePage.ok/pack 与 voiceExtra
+        /// 都按 manifest.audio 里实际存在的 se&lt;voiceID&gt;_jp 键生成；gallery.spines 里没有
+        /// Interactive 行的角色（敌人/换装/双人/未归类）也补空 pools 条目，语音页可开、
+        /// 触摸仍由播放器 PlayBaseHit 兜底。
         /// </summary>
         static IEnumerator StageTouchJson(string dataRoot, CgPacketTables.InteractTable interact,
                                           TextTables text, CgPipelineReport report, Action<string> log)
@@ -1360,6 +1363,44 @@ namespace TkfmPlayer
             var titles = new JArray();
             foreach (var id in interact.TitleCharIds) titles.Add(id);
             root["titleVoiceChars"] = titles;
+
+            /* 【2026-12-03 #7/#8】真实可播音频集合：StageTouchJson 已移到 StageAudio 之后，
+             * manifest.audio 的键经 AudioKeyOf 归一为 se<voiceID>_jp（bundle 名表或 PC mp3 条目）。
+             * voicePage.ok/pack 与 voiceExtra 都从这里算，播放器再按 ResolveVoice 裁决。 */
+            var voiceKeys = new HashSet<string>(StringComparer.Ordinal);
+            string manPath = Path.Combine(dataRoot, "manifest.json");
+            if (File.Exists(manPath))
+            {
+                var man = JObject.Parse(File.ReadAllText(manPath));
+                if (man["audio"] is JObject au)
+                    foreach (var p in au.Properties())
+                    {
+                        string k = CgData.AudioKeyOf(p.Name);
+                        if (k.StartsWith("se", StringComparison.Ordinal) && k.EndsWith("_jp", StringComparison.Ordinal))
+                            voiceKeys.Add(k);
+                    }
+            }
+            bool HasVoice(int cid, int n) => voiceKeys.Contains("se" + (cid * 100 + n) + "_jp");
+            JArray BuildVoicePage(int cid)
+            {
+                var a = new JArray();
+                for (int n = 1; n <= 22; n++)
+                {
+                    bool has = HasVoice(cid, n);
+                    a.Add(new JObject { ["n"] = n, ["id"] = cid * 100 + n, ["ok"] = has, ["pack"] = has });
+                }
+                return a;
+            }
+            JArray BuildVoiceExtra(int cid)
+            {
+                var a = new JArray();
+                for (int n = 23; n <= 99; n++)
+                {
+                    if (!HasVoice(cid, n)) continue;
+                    a.Add(new JObject { ["n"] = n, ["id"] = cid * 100 + n, ["ok"] = true, ["pack"] = true });
+                }
+                return a;
+            }
 
             var charsJo = new JObject();
             foreach (var kv in interact.Chars)
@@ -1407,24 +1448,63 @@ namespace TkfmPlayer
                     foreach (var g in pv.Value) arr.Add(g);
                     pools[pv.Key.ToString()] = arr;
                 }
-                // 语音页 22 槽：设备端无本地 mp3 清单 → ok 先按 true（播放器 ResolveVoice 裁决）
-                var page = new JArray();
-                for (int n = 1; n <= 22; n++)
-                    page.Add(new JObject { ["n"] = n, ["id"] = cid * 100 + n, ["ok"] = true, ["pack"] = true });
-                var extra = new JArray();
                 charsJo[cid.ToString()] = new JObject
                 {
                     ["twins"] = interact.TwinsBase.TryGetValue(cid, out var tw) ? tw : 0,
                     ["pools"] = pools,
-                    ["voicePage"] = page,
-                    ["voiceExtra"] = extra,
+                    ["voicePage"] = BuildVoicePage(cid),
+                    ["voiceExtra"] = BuildVoiceExtra(cid),
                     ["unreachable"] = unreachable,
+                };
+            }
+
+            /* #8：gallery.spines 里没有 Interactive 行的角色（敌人/换装/双人/未归类）也补条目，
+             * pools 为空 → 语音页可开（有音频则能播）、触摸仍走 PlayBaseHit 兜底受击。 */
+            string galleryPath = Path.Combine(dataRoot, "gallery.json");
+            if (File.Exists(galleryPath))
+            {
+                try
+                {
+                    var g = JObject.Parse(File.ReadAllText(galleryPath));
+                    foreach (var s in g["spines"] as JArray ?? new JArray())
+                    {
+                        int cb = (int?)s["cb"] ?? 0;
+                        if (cb <= 0 || charsJo[cb.ToString()] != null) continue;
+                        charsJo[cb.ToString()] = new JObject
+                        {
+                            ["twins"] = 0,
+                            ["pools"] = new JObject(),
+                            ["voicePage"] = BuildVoicePage(cb),
+                            ["voiceExtra"] = BuildVoiceExtra(cb),
+                            ["unreachable"] = 0,
+                        };
+                    }
+                }
+                catch (Exception e) { report.Warnings.Add("touch.json 补 spines 条目失败: " + e.Message); }
+            }
+            /* #8 再兜底：manifest.audio 里有 voice 但既不在 Interactive 也不在 gallery.spines
+             * 的角色（换装/特殊 NPC）也补条目；voiceID=cid*100+n，cid>=9000 才算角色池。
+             * se<textID>_jp（cid<9000 的老台词号段）不在此列。 */
+            foreach (var k in voiceKeys)
+            {
+                if (!k.StartsWith("se", StringComparison.Ordinal) || !k.EndsWith("_jp", StringComparison.Ordinal))
+                    continue;
+                if (!int.TryParse(k.Substring(2, k.Length - 5), out int vid)) continue;
+                int cid = vid / 100, n = vid % 100;
+                if (cid < 9000 || n < 1 || charsJo[cid.ToString()] != null) continue;
+                charsJo[cid.ToString()] = new JObject
+                {
+                    ["twins"] = 0,
+                    ["pools"] = new JObject(),
+                    ["voicePage"] = BuildVoicePage(cid),
+                    ["voiceExtra"] = BuildVoiceExtra(cid),
+                    ["unreachable"] = 0,
                 };
             }
             root["chars"] = charsJo;
             File.WriteAllText(Path.Combine(dataRoot, "touch.json"),
                 root.ToString(Formatting.None), new UTF8Encoding(false));
-            log($"{TAG} touch.json：{interact.Chars.Count} 角色 / 标签 22 个");
+            log($"{TAG} touch.json：{charsJo.Count} 角色 / 标签 22 个 / 音频键 {voiceKeys.Count} 个");
         }
 
         // ============================================================ S8 manifest 合并
