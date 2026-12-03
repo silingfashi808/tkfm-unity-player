@@ -1,9 +1,9 @@
-// 设置页「导入/更新游戏包数据」编排层（2026-11-14）。
+// 设置页「导入/更新游戏包数据」编排层（2026-11-14；2026-12-03 加目录源）。
 //
 // 入口：CgHomeUi 设置子页「游戏数据包」行 → Run(data, log)。
-// 流程：系统文件选择器选一个 zip（Android=SAF，TkfmTreePickerActivity 的 zip 模式；
-//       编辑器=EditorUtility.OpenFilePanel）→ Java 流式复制到内部 update_incoming.zip
-//       → 按包内容分派两条路：
+// 流程：引导页二选一（zip / 文件夹）→
+//   zip（Android=SAF，TkfmTreePickerActivity 的 zip 模式；编辑器=OpenFilePanel）→
+//       Java 流式复制到内部 update_incoming.zip → 按包内容分派两条路：
 //   完整数据包（zip 里有 manifest.json，根级或单一顶层目录下）= 导入：
 //       解压到 <同目录>/playerdata.importing → 校验 manifest.json →
 //       备份换入数据目录（target.bak → Move → 删备份；换入失败自动回滚）。
@@ -11,6 +11,13 @@
 //       CgUpdateUnpacker.Plan/Apply(landExtras) 合并进 ResolveDataRoot() 当前生效的数据根
 //       （bundles 差集 + 旧 hash 引用改写 + scripts/text/audio 等附加文件），
 //       再 CgUpdateIndexer.AddMissingPages 补页索引（必须主线程，AssetBundle）。
+//   文件夹（2026-12-03，实机反馈 #1：不想先打 zip）：
+//       Java tree 模式按内容分流 —— 根级 manifest.json = playerdata（playerdata.importing →
+//       playerdata，KIND=playerdata）；否则有 *.bundle = 游戏原始数据（rawdata.importing →
+//       rawdata，KIND=raw）；都不是则报错。C# 侧 RunFolderInner：
+//       · playerdata → 已在目标目录（Android）则直接跑管线，编辑器路径整目录复制换入后跑管线；
+//       · raw        → CgUpdateUnpacker.PlanFromDir/ApplyFromDir（与 zip 同一份差集/落地规则）
+//                      + 设备端管线（空数据根 = bootstrap，首装即播）。
 //   → 结果页（重启生效提示）→ 清理暂存 zip（Android；PC 上是用户自己的文件，不删）。
 //
 // 线程模型：Java 复制本来就异步；解包/解压（25s~分钟级）放工作线程防主线程冻结触发
@@ -32,9 +39,12 @@ namespace TkfmPlayer
         public const string TAG = "[pkgimport]";
         const string IntroText =
             "导入 / 更新游戏数据包\n\n"
-            + "点击下面按钮，在系统文件选择器里选一个 zip 文件：\n"
+            + "选 zip 数据包：\n"
             + "· 更新包（bundle/剧本等改动文件）→ 合并进现有数据\n"
-            + "· 完整数据包（含 manifest.json 的 playerdata 目录 zip）→ 替换现有数据\n\n"
+            + "· 完整数据包（含 manifest.json 的 playerdata 目录 zip）→ 替换现有数据\n"
+            + "选文件夹：\n"
+            + "· playerdata 目录（含 manifest.json）→ 替换现有数据\n"
+            + "· 游戏原始数据目录（files/data 等含 *.bundle）→ app 自己解析生成\n\n"
             + "Esc 取消。";
 
         // ---- 工作线程进度快照（主线程只读）。long 不能标 volatile（CS0677），读侧用 Volatile.Read
@@ -60,6 +70,25 @@ namespace TkfmPlayer
             }
         }
 
+        /// <summary>
+        /// 目录源入口（2026-12-03）：首次启动 Java 暂存的 rawdata、设置页选的文件夹、
+        /// 编辑器冒烟都走这里。根级有 manifest.json = playerdata；否则按游戏原始数据
+        /// （*.bundle）处理。onDone 在所有终态后回调一次。
+        /// </summary>
+        public static IEnumerator RunFolder(string srcDir, Action<string> log, Action onDone = null,
+                                            bool continueBoot = false)
+        {
+            try
+            {
+                yield return RunFolderInner(srcDir, log, continueBoot);
+            }
+            finally
+            {
+                AndroidImportUi.Hide();
+                onDone?.Invoke();
+            }
+        }
+
         static IEnumerator RunInner(CgData data, Action<string> log, bool skipIntro, bool continueBoot)
         {
             // 安全网：意外异常/协程被外部停止时也要撤掉覆盖层（正常终态各分支已自行 Hide，
@@ -79,15 +108,66 @@ namespace TkfmPlayer
             bool isAndroid = Application.platform == RuntimePlatform.Android;
             continueBootHint = continueBoot;   // 结果页文案（FinishPage）用
 
-            // 1) 引导页（Esc = 取消整个流程）
+            // 1) 引导页二选一：zip 数据包 / 文件夹（playerdata 或游戏原始数据）
+            bool folderMode = false;
             if (!skipIntro)
             {
-                yield return AndroidImportUi.WaitForIntro(IntroText, "选择数据包", log);
+                yield return AndroidImportUi.WaitForChoice(IntroText, "选择 zip 数据包", "选择文件夹", log);
                 if (AndroidImportUi.LastCancelled)
                 {
                     AndroidImportUi.Hide();
                     yield break;
                 }
+                folderMode = AndroidImportUi.LastChoice == "secondary";
+            }
+
+            // 1b) 文件夹源（2026-12-03）：playerdata 目录 / 游戏原始数据目录，后续共用设备端管线
+            if (folderMode)
+            {
+                string srcDir = null;
+                string srcErr = null;
+                if (isAndroid)
+                {
+                    AndroidImportUi.SetBusy(true);   // 复制目录期间按钮无效
+                    AndroidDataImporter.StartSystemPicker();
+                    if (string.IsNullOrEmpty(AndroidDataImporter.Error))
+                        yield return AndroidDataImporter.WaitForResult(log, AndroidImportUi.SetStatus);
+                    AndroidImportUi.SetBusy(false);
+                    if (!string.IsNullOrEmpty(AndroidDataImporter.Error)
+                        || AndroidDataImporter.LastState == "error")
+                    {
+                        yield return FinishPage("导入失败\n\n" + AndroidDataImporter.Error, log, null, false);
+                        yield break;
+                    }
+                    if (AndroidDataImporter.LastState != "done")
+                    {
+                        AndroidImportUi.Hide();      // 用户取消选择：静默收尾
+                        yield break;
+                    }
+                    bool raw = AndroidDataImporter.LastKind == "raw";
+                    try { srcDir = raw ? AndroidDataImporter.StagedRawDir : FullImportTarget(); }
+                    catch (Exception e) { srcErr = e.Message; }   // 迭代器 catch 里不能 yield
+                    log(TAG + " folder kind=" + (AndroidDataImporter.LastKind ?? "(unknown)") + " dir=" + srcDir);
+                }
+                else
+                {
+#if UNITY_EDITOR
+                    AndroidImportUi.SetStatus("请在弹出的窗口里选择文件夹…");
+                    srcDir = UnityEditor.EditorUtility.OpenFolderPanel(
+                        "选择 playerdata 或游戏原始数据文件夹", "", "");
+                    if (string.IsNullOrEmpty(srcDir)) { AndroidImportUi.Hide(); yield break; }
+#else
+                    AndroidImportUi.Hide();
+                    yield break;
+#endif
+                }
+                if (srcErr != null)
+                {
+                    yield return FinishPage("导入失败\n\n" + srcErr, log, null, false);
+                    yield break;
+                }
+                yield return RunFolderInner(srcDir, log, continueBoot);
+                yield break;
             }
 
             // 2) 选 zip。Android 走 SAF（Java 复制到内部暂存），编辑器走 OpenFilePanel（用原文件）
@@ -245,6 +325,168 @@ namespace TkfmPlayer
             yield return FinishPage(UpdateSummary(result, pipeReport), log, zipPath, isAndroid);
         }
 
+        /// <summary>
+        /// 目录源导入主体（Android 暂存目录 / 编辑器手选目录）：
+        ///   · playerdata（根级 manifest.json）→ 已在目标目录（Android 的 Java 换入）就直接跑
+        ///     管线补齐；编辑器路径整目录复制换入（DoFullImportFromDir）后跑管线；
+        ///   · 原始数据（*.bundle）→ PlanFromDir/ApplyFromDir（与 zip 共用同一份差集/落地规则）
+        ///     + 设备端管线。空数据根 = bootstrap（StagePages 建 manifest 骨架 → 全量索引/解析），
+        ///     与 zip 首次导入走的是同一条管线，不另写一套。
+        /// </summary>
+        static IEnumerator RunFolderInner(string srcDir, Action<string> log, bool continueBoot)
+        {
+            continueBootHint = continueBoot;
+            if (string.IsNullOrEmpty(srcDir) || !Directory.Exists(srcDir))
+            {
+                yield return FinishPage("导入失败\n\n文件夹不存在：" + (srcDir ?? "(空)"), log, null, false);
+                yield break;
+            }
+
+            string target = null;
+            string targetErr = null;
+            try { target = FullImportTarget(); } catch (Exception e) { targetErr = e.Message; }
+            if (targetErr != null)
+            {
+                yield return FinishPage("导入失败\n\n" + targetErr, log, null, false);
+                yield break;
+            }
+
+            bool sameDir = SamePath(srcDir, target);
+            bool hasManifest = File.Exists(Path.Combine(srcDir, "manifest.json"));
+            log(TAG + " folder src=" + srcDir + " target=" + target
+                + " playerdata=" + hasManifest + " same=" + sameDir);
+
+            // ---------------- playerdata 目录 ----------------
+            if (hasManifest)
+            {
+                if (!sameDir)
+                {
+                    // 编辑器 / 非暂存目录：整目录复制换入（与 zip 完整包同一套 staging/备份语义）
+                    yield return RunWorker(() => DoFullImportFromDir(srcDir, target),
+                        () => "正在导入 playerdata 文件夹\n\n目标 " + target + "\n\n" + ProgressLine("复制中"));
+                    if (workerError != null)
+                    {
+                        yield return FinishPage("导入失败\n\n" + FirstLine(workerError.Message)
+                            + "\n\n旧数据已保留。", log, null, false);
+                        yield break;
+                    }
+                }
+                CgPipelineReport fullReport = null;
+                yield return RunPipeline(target, log, v => fullReport = v);
+                yield return FinishPage("完整数据导入完成\n\n" + target
+                    + "\n" + (fullReport?.SummaryLine() ?? "")
+                    + "\n\n请重启播放器后生效", log, null, false);
+                yield break;
+            }
+
+            // ---------------- 游戏原始数据目录 ----------------
+            bool anyBundle = false;
+            string scanErr = null;
+            try
+            {
+                foreach (var f in Directory.GetFiles(srcDir, "*", SearchOption.AllDirectories))
+                    if (f.EndsWith(".bundle", StringComparison.OrdinalIgnoreCase)) { anyBundle = true; break; }
+            }
+            catch (Exception e) { scanErr = e.Message; }
+            if (scanErr != null)
+            {
+                yield return FinishPage("导入失败\n\n无法读取所选文件夹：" + scanErr, log, null, false);
+                yield break;
+            }
+            if (!anyBundle)
+            {
+                yield return FinishPage("导入失败\n\n所选文件夹既不是 playerdata（根目录没有 manifest.json），"
+                    + "也不是游戏原始数据（找不到 *.bundle）。\n\n"
+                    + "请选择：① 解压出来的 playerdata 文件夹本身；"
+                    + "② 游戏原始数据目录（游戏 files/data，或其上层 files / 游戏根目录）。",
+                    log, null, false);
+                yield break;
+            }
+
+            string dirErr = null;
+            try { Directory.CreateDirectory(target); } catch (Exception e) { dirErr = e.Message; }
+            if (dirErr != null)
+            {
+                yield return FinishPage("导入失败\n\n无法创建数据目录：" + dirErr, log, null, false);
+                yield break;
+            }
+
+            // Android 内部暂存的 rawdata 是副本：落地时删源文件，8GB 级导入不额外占一份空间；
+            // 用户自己的目录（编辑器手选）绝不删。
+            bool staged = AndroidDataImporter.IsStagedRaw(srcDir);
+
+            CgUpdatePlan plan = null;
+            yield return RunWorker(
+                () => plan = CgUpdateUnpacker.PlanFromDir(srcDir, target),
+                () => "正在解析原始数据\n\n" + (plan != null
+                    ? "新增 " + plan.Add.Count + " · 替换 " + plan.Delete.Count + " · 保留 " + plan.Keep.Count
+                    : "…"));
+            if (workerError != null)
+            {
+                yield return FinishPage("导入失败\n\n解析原始数据出错：\n" + FirstLine(workerError.Message),
+                    log, null, false);
+                yield break;
+            }
+            log(TAG + " raw plan add=" + plan.Add.Count + " del=" + plan.Delete.Count
+                + " keep=" + plan.Keep.Count + " missing=" + plan.Missing.Count);
+
+            CgUpdateResult result = null;
+            yield return RunWorker(
+                () => result = CgUpdateUnpacker.ApplyFromDir(srcDir, target, plan,
+                             s => { lastLog = s; log(s); }, landExtras: true, deleteLanded: staged),
+                () => "正在落地原始数据\n\n" + (result != null
+                    ? "已落地 " + result.Added + " / " + plan.Add.Count + " · 替换 " + result.Deleted
+                    : "…")
+                    + "\n\n" + LastLine(lastLog));
+            if (workerError != null || result == null || !result.Ok)
+            {
+                string err = workerError != null ? FirstLine(workerError.Message)
+                                                 : FirstLine(result?.Error ?? "未知错误");
+                yield return FinishPage("导入失败\n\n" + err + "\n\n详见 update_report.json / logcat",
+                    log, null, false);
+                yield break;
+            }
+
+            CgPipelineReport pipeReport = null;
+            yield return RunPipeline(target, log, v => pipeReport = v);
+
+            // 暂存副本清理放 worker：同版本重导时 plan.Add=0，rawdata 里仍是 8GB 全量，
+            // 主线程 Directory.Delete 会卡结果页。
+            if (staged)
+                yield return RunWorker(() => DeleteStagedRawDir(log), () => "正在清理暂存原始数据…");
+
+            yield return FinishPage("原始数据导入完成\n\n" + target
+                + "\n\n新增 " + result.Added + " · 替换 " + result.Deleted + " · 保留 " + result.Kept
+                + "\n" + (pipeReport?.SummaryLine() ?? "")
+                + "\n\n请重启播放器后生效", log, null, false);
+        }
+
+        static bool SamePath(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+            try
+            {
+                return string.Equals(
+                    Path.GetFullPath(a).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                    Path.GetFullPath(b).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                    StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        /// <summary>导入成功后清掉 Android 内部暂存的 rawdata（原始数据副本，8GB 级）。</summary>
+        static void DeleteStagedRawDir(Action<string> log)
+        {
+            string dir = AndroidDataImporter.StagedRawDir;
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+            try
+            {
+                Directory.Delete(dir, true);
+                log?.Invoke(TAG + " 已清理暂存原始数据目录 " + dir);
+            }
+            catch (Exception e) { log?.Invoke(TAG + " 暂存原始数据目录清理失败（可手动删除）: " + e.Message); }
+        }
+
         /// <summary>设备端解析管线 + 进度 UI。log 全量，状态栏只显示 [pipeline] 短行。</summary>
         static IEnumerator RunPipeline(string dataRoot, Action<string> log, Action<CgPipelineReport> gotReport = null)
         {
@@ -340,10 +582,7 @@ namespace TkfmPlayer
         /// </summary>
         public static void DoFullImport(string zipPath, string prefix, string target)
         {
-            string parent = Path.GetDirectoryName(Path.GetFullPath(target));
-            if (string.IsNullOrEmpty(parent)) throw new Exception("数据目录路径无效: " + target);
-            string staging = Path.Combine(parent, "playerdata.importing");
-            string backup = Path.Combine(parent, "playerdata.bak");
+            string staging = StagingPathFor(target);
 
             phase = "解压中";
             progressDone = 0;
@@ -382,6 +621,60 @@ namespace TkfmPlayer
 
             if (!File.Exists(Path.Combine(staging, "manifest.json")))
                 throw new Exception("数据包里没有 manifest.json（应打包 playerdata 目录本身）");
+
+            SwapInDirectory(staging, target);
+        }
+
+        /// <summary>
+        /// 目录版完整导入（2026-12-03，编辑器/非暂存路径）：把用户选的 playerdata 目录
+        /// 整树复制到 staging（跳过点开头/__MACOSX 垃圾）→ 校验 manifest.json →
+        /// 与 zip 完整包共用 SwapInDirectory 的备份换入语义。
+        /// </summary>
+        public static void DoFullImportFromDir(string sourceDir, string target)
+        {
+            string staging = StagingPathFor(target);
+
+            phase = "复制中";
+            progressDone = 0;
+            progressTotal = 0;
+            progressLanded = 0;
+            if (Directory.Exists(staging)) Directory.Delete(staging, true);
+            Directory.CreateDirectory(staging);
+
+            var files = Directory.GetFiles(sourceDir, "*", SearchOption.AllDirectories);
+            progressTotal = files.Length;
+            foreach (var src in files)
+            {
+                string rel = Path.GetRelativePath(sourceDir, src).Replace('\\', '/');
+                var segs = rel.Split('/');
+                if (segs.Any(s => s.Length == 0 || s.StartsWith(".") || s.StartsWith("__MACOSX")))
+                    continue;
+                string dst = Path.Combine(staging, rel.Replace('/', Path.DirectorySeparatorChar));
+                Directory.CreateDirectory(Path.GetDirectoryName(dst));
+                File.Copy(src, dst, true);
+                progressDone++;
+                progressLanded++;
+            }
+
+            if (!File.Exists(Path.Combine(staging, "manifest.json")))
+                throw new Exception("所选文件夹根级没有 manifest.json（应选 playerdata 目录本身）");
+
+            SwapInDirectory(staging, target);
+        }
+
+        static string StagingPathFor(string target)
+        {
+            string parent = Path.GetDirectoryName(Path.GetFullPath(target));
+            if (string.IsNullOrEmpty(parent)) throw new Exception("数据目录路径无效: " + target);
+            return Path.Combine(parent, "playerdata.importing");
+        }
+
+        /// <summary>备份换入（zip 完整包 / 目录完整包共用）：target→target.bak→staging→target，
+        /// 换入失败自动回滚备份。</summary>
+        static void SwapInDirectory(string staging, string target)
+        {
+            string parent = Path.GetDirectoryName(Path.GetFullPath(target));
+            string backup = Path.Combine(parent, "playerdata.bak");
 
             phase = "换入数据目录";
             progressDone = progressTotal;

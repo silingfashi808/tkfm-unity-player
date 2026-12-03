@@ -301,7 +301,7 @@ namespace TkfmPlayer
 
             while (true)
             {
-                // 1) 选择页：原始数据包 zip（app 自己解析生成数据）或已解压的 playerdata 文件夹
+                // 1) 选择页：原始数据包 zip / 文件夹（playerdata 或游戏原始数据目录 files/data）
                 yield return AndroidImportUi.WaitForPick(Log);
                 if (AndroidImportUi.LastCancelled) continue;   // 没有数据就启动不了，回选择页
 
@@ -322,14 +322,33 @@ namespace TkfmPlayer
                     continue;
                 }
 
-                // 2b) playerdata 文件夹：系统选择器选目录 → Java 侧 ContentResolver 复制到内部私有目录。
+                // 2b) 文件夹：系统选择器选目录 → Java 侧 ContentResolver 复制到内部私有目录。
+                // 【2026-12-03】Java 按内容分流：含 manifest.json = playerdata（旧行为，
+                // 直接可用）；否则含 *.bundle = 游戏原始数据（rawdata），交给 CgUpdateImportFlow
+                // 的目录源入口跑 L1 落地 + 设备端管线，完成后 DataRootReady() 才继续启动。
                 AndroidDataImporter.StartSystemPicker();
                 if (!string.IsNullOrEmpty(AndroidDataImporter.Error)) yield break;
                 AndroidImportUi.SetBusy(true);      // 复制目录期间按钮无效（2026-12-01）
                 yield return AndroidDataImporter.WaitForResult(Log, AndroidImportUi.SetStatus);
                 AndroidImportUi.SetBusy(false);
 
-                if (AndroidDataImporter.LastState == "done") { AndroidImportUi.Hide(); yield break; }
+                if (AndroidDataImporter.LastState == "done")
+                {
+                    if (AndroidDataImporter.LastKind == "raw")
+                    {
+                        yield return CgUpdateImportFlow.RunFolder(
+                            AndroidDataImporter.StagedRawDir, Log, null, continueBoot: true);
+                        if (DataRootReady())
+                        {
+                            AndroidDataImporter.SetError(null);
+                            AndroidImportUi.Hide();
+                            yield break;
+                        }
+                        AndroidDataImporter.SetError(null);
+                        continue;   // 失败原因结果页已给过，回选择页让用户重选
+                    }
+                    AndroidImportUi.Hide(); yield break;   // playerdata：旧行为
+                }
                 if (AndroidDataImporter.LastState == "error") yield break;
 
                 // 用户取消选择：回到选择页重来，不锁死。

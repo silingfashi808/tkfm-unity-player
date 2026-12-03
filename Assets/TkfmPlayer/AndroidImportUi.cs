@@ -430,7 +430,8 @@ namespace TkfmPlayer
 
         // ================================================================
         /// <summary>
-        /// 首次启动：两条路——原始数据包 zip（app 自己解析生成播放数据）/ 已解压的 playerdata 文件夹。
+        /// 首次启动：两条路——原始数据包 zip（app 自己解析生成播放数据）/ 文件夹
+        /// （已解压的 playerdata，或游戏原始数据目录 files/data 等）。
         /// 结果在 LastChoice（"primary"=zip，"secondary"=文件夹）；Esc 取消时 LastCancelled=true。
         /// </summary>
         public static IEnumerator WaitForPick(Action<string> log)
@@ -439,9 +440,10 @@ namespace TkfmPlayer
                 "首次启动需要导入游戏数据\n\n"
                 + "· 数据包 zip：游戏原始数据（files/data 里的 *.bundle）打成的 zip，"
                 + "app 自己解析生成剧本/图鉴/文本。推荐。\n"
-                + "· playerdata 文件夹：已经解压好、含 manifest.json 的完整数据目录。\n\n"
+                + "· 文件夹：已解压的 playerdata（含 manifest.json），或游戏原始数据目录"
+                + "（files/data 等含 *.bundle，app 自己解析生成）。\n\n"
                 + "不需要输入路径，也不需要额外权限。",
-                "选择数据包 zip", "选择 playerdata 文件夹", log);
+                "选择数据包 zip", "选择文件夹", log);
         }
 
         /// <summary>二选一引导页：主按钮 + 次按钮，等点击或 Esc（结果写 LastChoice / LastCancelled）。</summary>

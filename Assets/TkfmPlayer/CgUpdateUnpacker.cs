@@ -155,9 +155,6 @@ namespace TkfmPlayer
         /// <summary>只算差集，不落地、不解压任何 bundle。用于预览与自动化测试。</summary>
         public static CgUpdatePlan Plan(string zipPath, string dataRoot)
         {
-            var p = new CgUpdatePlan { ZipPath = zipPath, DataRoot = dataRoot };
-            var bundlesDir = Path.Combine(dataRoot, "bundles");
-
             using (var fs = File.OpenRead(zipPath))
             using (var zip = new ZipArchive(fs, ZipArchiveMode.Read))
             {
@@ -167,65 +164,111 @@ namespace TkfmPlayer
                 // 注：不读 ZipArchiveEntry.Crc32（.NET 6+ 才有，Unity 2022 的
                 // .NET Standard 2.1 无此属性）；落地时自行算 CRC32 写进报告。
 
+                string newFileListText = null;
                 var flEntry = FindFileListEntryName(zip);
-                List<string> newList = null;
                 if (flEntry != null)
                 {
                     using (var s = zip.GetEntry(flEntry).Open())
+                    using (var sr = new StreamReader(s, Encoding.UTF8, true))
+                        newFileListText = sr.ReadToEnd();
+                }
+                return BuildPlan(dataRoot, zipPath, zipBundles, newFileListText);
+            }
+        }
+
+        /// <summary>
+        /// 目录源（游戏原始 files/data 目录 / 解压后的树）→ 差集计划。
+        /// 与 zip 版共用 BuildPlan：差集、逻辑名改名、缺项口径完全同一份规则。
+        /// 只认 *.bundle（递归），同名取第一个；filelistdata.txt 取第一个命中作新基线。
+        /// </summary>
+        public static CgUpdatePlan PlanFromDir(string sourceDir, string dataRoot)
+        {
+            var all = ListAllFiles(sourceDir);
+            var bundles = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var f in all)
+            {
+                string n = Path.GetFileName(f);
+                if (!n.EndsWith(".bundle", StringComparison.OrdinalIgnoreCase)) continue;
+                if (seen.Add(n)) bundles.Add(n);
+            }
+            string fl = all.FirstOrDefault(
+                f => Path.GetFileName(f).Equals(FILE_LIST, StringComparison.OrdinalIgnoreCase));
+            string text = fl != null ? File.ReadAllText(fl) : null;
+            return BuildPlan(dataRoot, sourceDir, bundles, text);
+        }
+
+        static List<string> ListAllFiles(string dir)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+                throw new DirectoryNotFoundException("数据目录不存在: " + dir);
+            return Directory.GetFiles(dir, "*", SearchOption.AllDirectories).ToList();
+        }
+
+        /// <summary>zip / 目录两种源共用的差集规则（本文件的唯一一份）。</summary>
+        static CgUpdatePlan BuildPlan(string dataRoot, string sourceLabel,
+                                      List<string> sourceBundles, string newFileListText)
+        {
+            var p = new CgUpdatePlan
+            {
+                ZipPath = sourceLabel,
+                DataRoot = dataRoot,
+                NewFileListText = newFileListText,
+            };
+            var bundlesDir = Path.Combine(dataRoot, "bundles");
+
+            List<string> newList = null;
+            if (newFileListText != null)
+            {
+                newList = newFileListText.Split('\n')
+                    .Select(x => x.Trim().TrimStart('\uFEFF')).Where(x => x.Length > 0).ToList();
+            }
+
+            var local = Directory.Exists(bundlesDir)
+                ? Directory.GetFiles(bundlesDir, "*.bundle").Select(Path.GetFileName).ToList()
+                : new List<string>();
+            var localSet = new HashSet<string>(local);
+            var sourceSet = new HashSet<string>(sourceBundles);
+
+            p.Add = sourceBundles.Where(n => !localSet.Contains(n)).ToList();
+            var addLogical = new HashSet<string>(p.Add.Select(Logical));
+            var newByLogical = sourceBundles.GroupBy(Logical)
+                .ToDictionary(g => g.Key, g => g.First());
+            p.Delete = local.Where(n => addLogical.Contains(Logical(n)) && !sourceSet.Contains(n)).ToList();
+            foreach (var old in p.Delete)
+            {
+                p.RenameFrom.Add(old);
+                p.RenameTo.Add(newByLogical[Logical(old)]);
+            }
+            p.Keep = local.Where(n => !p.Delete.Contains(n)).ToList();
+
+            // 缺项：有旧清单时只比较「本次新增项」（精确）；没有旧清单时退化为全量清单差集，
+            // 并按「逻辑名是否在播放器子集内 / 是否与源内资源同族」区分影响面。
+            var oldPath = Path.Combine(dataRoot, FILE_LIST);
+            List<string> oldList = null;
+            if (File.Exists(oldPath))
+            {
+                using (var ofs = File.OpenRead(oldPath)) oldList = ReadList(ofs);
+            }
+            p.HasOldBaseline = oldList != null;
+
+            if (newList != null)
+            {
+                var candidates = oldList != null
+                    ? newList.Where(n => !new HashSet<string>(oldList).Contains(n)).ToList()
+                    : newList;
+                var localLogical = new HashSet<string>(local.Select(Logical));
+                var sourceFamily = new HashSet<string>(sourceBundles.Select(n => Family(Logical(n))));
+                foreach (var n in candidates)
+                {
+                    if (sourceSet.Contains(n) || localSet.Contains(n)) continue;
+                    var lg = Logical(n);
+                    if (localLogical.Contains(lg) || p.HasOldBaseline || sourceFamily.Contains(Family(lg)))
+                        p.Missing.Add(n);
+                    else
                     {
-                        var sr = new StreamReader(s, Encoding.UTF8, true);
-                        p.NewFileListText = sr.ReadToEnd();
-                    }
-                    newList = p.NewFileListText.Split('\n')
-                        .Select(x => x.Trim().TrimStart('\uFEFF')).Where(x => x.Length > 0).ToList();
-                }
-
-                var local = Directory.Exists(bundlesDir)
-                    ? Directory.GetFiles(bundlesDir, "*.bundle").Select(Path.GetFileName).ToList()
-                    : new List<string>();
-                var localSet = new HashSet<string>(local);
-                var zipSet = new HashSet<string>(zipBundles);
-
-                p.Add = zipBundles.Where(n => !localSet.Contains(n)).ToList();
-                var addLogical = new HashSet<string>(p.Add.Select(Logical));
-                var newByLogical = zipBundles.GroupBy(Logical)
-                    .ToDictionary(g => g.Key, g => g.First());
-                p.Delete = local.Where(n => addLogical.Contains(Logical(n)) && !zipSet.Contains(n)).ToList();
-                foreach (var old in p.Delete)
-                {
-                    p.RenameFrom.Add(old);
-                    p.RenameTo.Add(newByLogical[Logical(old)]);
-                }
-                p.Keep = local.Where(n => !p.Delete.Contains(n)).ToList();
-
-                // 缺项：有旧清单时只比较「本次新增项」（精确）；没有旧清单时退化为全量清单差集，
-                // 并按「逻辑名是否在播放器子集内 / 是否与 zip 内资源同族」区分影响面。
-                var oldPath = Path.Combine(dataRoot, FILE_LIST);
-                List<string> oldList = null;
-                if (File.Exists(oldPath))
-                {
-                    using (var ofs = File.OpenRead(oldPath)) oldList = ReadList(ofs);
-                }
-                p.HasOldBaseline = oldList != null;
-
-                if (newList != null)
-                {
-                    var candidates = oldList != null
-                        ? newList.Where(n => !new HashSet<string>(oldList).Contains(n)).ToList()
-                        : newList;
-                    var localLogical = new HashSet<string>(local.Select(Logical));
-                    var zipFamily = new HashSet<string>(zipBundles.Select(n => Family(Logical(n))));
-                    foreach (var n in candidates)
-                    {
-                        if (zipSet.Contains(n) || localSet.Contains(n)) continue;
-                        var lg = Logical(n);
-                        if (localLogical.Contains(lg) || p.HasOldBaseline || zipFamily.Contains(Family(lg)))
-                            p.Missing.Add(n);
-                        else
-                        {
-                            p.MissingOutOfScopeTotal++;
-                            if (p.MissingOutOfScope.Count < 20) p.MissingOutOfScope.Add(n);
-                        }
+                        p.MissingOutOfScopeTotal++;
+                        if (p.MissingOutOfScope.Count < 20) p.MissingOutOfScope.Add(n);
                     }
                 }
             }
@@ -271,48 +314,13 @@ namespace TkfmPlayer
                             s.CopyTo(ms);
                             bytes = ms.ToArray();
                         }
-                        if (!LooksLikeBundle(bytes))
-                            throw new InvalidDataException("bundle 头不是 UnityFS(+1 字节前缀): " + name);
-                        File.WriteAllBytes(Path.Combine(bundlesDir, name), bytes);
-                        r.LandedCrc32.Add(name + ":" + Crc32(bytes));
-                        r.Added++;
-                        log?.Invoke("[update] + " + name);
+                        LandBundle(name, bytes, bundlesDir, r, log);
                     }
 
                     if (landExtras) LandExtraFiles(zip, dataRoot, r, log);
                 }
 
-                foreach (var old in plan.Delete)
-                {
-                    var path = Path.Combine(bundlesDir, old);
-                    if (File.Exists(path)) { File.Delete(path); r.Deleted++; log?.Invoke("[update] - " + old); }
-                }
-                r.Kept = plan.Keep.Count;
-
-                var rename = plan.RenameMap();
-                r.ManifestPagesFixed = PatchManifest(Path.Combine(dataRoot, "manifest.json"), rename);
-                r.BundleIndexKeysFixed = PatchBundleIndex(Path.Combine(dataRoot, "bundle_index.json"), rename);
-
-                if (plan.NewFileListText != null)
-                    File.WriteAllText(Path.Combine(dataRoot, FILE_LIST), plan.NewFileListText, new UTF8Encoding(false));
-
-                r.ReportPath = Path.Combine(dataRoot, REPORT);
-                File.WriteAllText(r.ReportPath, JObject.FromObject(new
-                {
-                    generated = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
-                    zip = zipPath,
-                    hasOldBaseline = plan.HasOldBaseline,
-                    added = r.Added, deleted = r.Deleted, kept = r.Kept,
-                    rename = plan.RenameFrom.Select((x, i) => x + " -> " + plan.RenameTo[i]).ToList(),
-                    manifestPagesFixed = r.ManifestPagesFixed,
-                    bundleIndexKeysFixed = r.BundleIndexKeysFixed,
-                    missing = r.Missing,
-                    missingOutOfScopeTotal = plan.MissingOutOfScopeTotal,
-                    landedCrc32 = r.LandedCrc32,
-                    extrasLanded = r.ExtrasLanded,
-                    extras = r.Extras.Take(50).ToList(),
-                    note = "L1 只做解包合并与旧 hash 引用修复；L2 索引重建 / L3 图鉴图片见方案文档"
-                }).ToString(Newtonsoft.Json.Formatting.Indented));
+                FinishApply(zipPath, dataRoot, plan, r, log);
             }
             catch (Exception e)
             {
@@ -323,15 +331,145 @@ namespace TkfmPlayer
             return r;
         }
 
+        /// <summary>
+        /// 目录源落地（游戏原始 files/data 目录 / Android 暂存的 rawdata）：
+        /// 与 zip 版共用 LandBundle / LandExtrasCore / FinishApply —— 剥前缀（保留 1 字节）、
+        /// 差集、逻辑名改名、报告口径全部同一份规则，不复制落地逻辑。
+        /// deleteLanded=true 时每落地一个 bundle 就删源文件：**只给 Android 内部暂存副本用**
+        /// （8GB 级原始数据边落边释放），用户自己的目录绝不传 true。
+        /// </summary>
+        public static CgUpdateResult ApplyFromDir(string sourceDir, string dataRoot, CgUpdatePlan plan = null,
+                                                  Action<string> log = null, bool landExtras = false,
+                                                  bool deleteLanded = false)
+        {
+            var r = new CgUpdateResult { Ok = true };
+            try
+            {
+                plan = plan ?? PlanFromDir(sourceDir, dataRoot);
+                var bundlesDir = Path.Combine(dataRoot, "bundles");
+                Directory.CreateDirectory(bundlesDir);
+                r.Missing.AddRange(plan.Missing);
+
+                var all = ListAllFiles(sourceDir);
+                var index = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var f in all)
+                {
+                    string n = Path.GetFileName(f);
+                    if (!n.EndsWith(".bundle", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!index.ContainsKey(n)) index[n] = f;
+                    else log?.Invoke("[update] 同名 bundle 只取第一个: " + f);
+                }
+
+                foreach (var name in plan.Add)
+                {
+                    if (!index.TryGetValue(name, out var src)) { r.Missing.Add(name); continue; }
+                    var bytes = File.ReadAllBytes(src);
+                    LandBundle(name, bytes, bundlesDir, r, log);
+                    if (deleteLanded)
+                    {
+                        try { File.Delete(src); }
+                        catch (Exception e) { log?.Invoke("[update] 删除已落地源文件失败: " + src + " (" + e.Message + ")"); }
+                    }
+                }
+
+                if (landExtras) LandExtraFilesFromDir(sourceDir, all, dataRoot, r, log);
+
+                FinishApply(sourceDir, dataRoot, plan, r, log);
+            }
+            catch (Exception e)
+            {
+                r.Ok = false;
+                r.Error = e.ToString();
+                log?.Invoke("[update] ERROR " + e);
+            }
+            return r;
+        }
+
+        /// <summary>单个 bundle 的落地口径（zip / 目录共用）：校验 UnityFS+1 字节前缀 → 原样保留前缀写盘 → 记 CRC。</summary>
+        static void LandBundle(string name, byte[] bytes, string bundlesDir, CgUpdateResult r, Action<string> log)
+        {
+            if (!LooksLikeBundle(bytes))
+                throw new InvalidDataException("bundle 头不是 UnityFS(+1 字节前缀): " + name);
+            File.WriteAllBytes(Path.Combine(bundlesDir, name), bytes);
+            r.LandedCrc32.Add(name + ":" + Crc32(bytes));
+            r.Added++;
+            log?.Invoke("[update] + " + name);
+        }
+
+        /// <summary>落地后的公共收尾：删旧 hash → 修 manifest/bundle_index 引用 → 写基线 → 写报告。</summary>
+        static void FinishApply(string sourceLabel, string dataRoot, CgUpdatePlan plan,
+                                CgUpdateResult r, Action<string> log)
+        {
+            var bundlesDir = Path.Combine(dataRoot, "bundles");
+            foreach (var old in plan.Delete)
+            {
+                var path = Path.Combine(bundlesDir, old);
+                if (File.Exists(path)) { File.Delete(path); r.Deleted++; log?.Invoke("[update] - " + old); }
+            }
+            r.Kept = plan.Keep.Count;
+
+            var rename = plan.RenameMap();
+            r.ManifestPagesFixed = PatchManifest(Path.Combine(dataRoot, "manifest.json"), rename);
+            r.BundleIndexKeysFixed = PatchBundleIndex(Path.Combine(dataRoot, "bundle_index.json"), rename);
+
+            if (plan.NewFileListText != null)
+                File.WriteAllText(Path.Combine(dataRoot, FILE_LIST), plan.NewFileListText, new UTF8Encoding(false));
+
+            r.ReportPath = Path.Combine(dataRoot, REPORT);
+            File.WriteAllText(r.ReportPath, JObject.FromObject(new
+            {
+                generated = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                source = sourceLabel,
+                zip = sourceLabel,
+                hasOldBaseline = plan.HasOldBaseline,
+                added = r.Added, deleted = r.Deleted, kept = r.Kept,
+                rename = plan.RenameFrom.Select((x, i) => x + " -> " + plan.RenameTo[i]).ToList(),
+                manifestPagesFixed = r.ManifestPagesFixed,
+                bundleIndexKeysFixed = r.BundleIndexKeysFixed,
+                missing = r.Missing,
+                missingOutOfScopeTotal = plan.MissingOutOfScopeTotal,
+                landedCrc32 = r.LandedCrc32,
+                extrasLanded = r.ExtrasLanded,
+                extras = r.Extras.Take(50).ToList(),
+                note = "L1 只做解包合并与旧 hash 引用修复；L2 索引重建 / L3 图鉴图片见方案文档"
+            }).ToString(Newtonsoft.Json.Formatting.Indented));
+        }
+
         // 附加文件整树落地：相对路径去掉顶层前缀后，只认 playerdata 布局里的已知落点。
         // 覆盖语义（同逻辑名新包替换旧文件的镜像：整文件覆盖）。垃圾段（.DS_Store、
         // __MACOSX、点开头）一律跳过。
+        // zip / 目录两种源共用 LandExtrasCore（下面两个包装只负责"枚举 + 打开流"）。
+        sealed class SourceEntry
+        {
+            public string Rel;              // 相对路径（'/' 分隔）
+            public Func<Stream> Open;
+        }
+
         private static void LandExtraFiles(ZipArchive zip, string dataRoot, CgUpdateResult r, Action<string> log)
         {
-            string prefix = DetectTopPrefix(zip.Entries.Select(e => e.FullName));
-            foreach (var entry in zip.Entries)
+            var entries = zip.Entries
+                .Select(e => new SourceEntry { Rel = e.FullName, Open = e.Open })
+                .ToList();
+            LandExtrasCore(DetectTopPrefix(entries.Select(e => e.Rel)), entries, dataRoot, r, log);
+        }
+
+        private static void LandExtraFilesFromDir(string sourceDir, List<string> allFiles,
+                                                  string dataRoot, CgUpdateResult r, Action<string> log)
+        {
+            var entries = allFiles.Select(f => new SourceEntry
             {
-                string rel = NormalizeEntry(entry.FullName);
+                Rel = Path.GetRelativePath(sourceDir, f).Replace('\\', '/'),
+                Open = () => (Stream)File.OpenRead(f),
+            }).ToList();
+            LandExtrasCore(DetectTopPrefix(entries.Select(e => e.Rel)), entries, dataRoot, r, log);
+        }
+
+        private static void LandExtrasCore(string prefix, IEnumerable<SourceEntry> entries,
+                                           string dataRoot, CgUpdateResult r, Action<string> log)
+        {
+            foreach (var entry in entries)
+            {
+                string rel = NormalizeEntry(entry.Rel);
                 if (rel.EndsWith("/")) continue;                     // 目录占位条目
                 if (rel.Length <= prefix.Length) continue;
                 if (prefix.Length > 0)

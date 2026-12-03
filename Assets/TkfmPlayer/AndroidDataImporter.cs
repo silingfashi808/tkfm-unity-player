@@ -13,6 +13,13 @@
 // <filesDir>/update_incoming.zip（魔数校验、.part 原子改名），解析/落地在
 // CgUpdateImportFlow。DONE 的单位随模式变化：tree=文件数、zip=字节数。
 //
+// 【2026-12-03】tree 模式识别两种目录（实机反馈 #1：不想先打 zip）：
+//   有根级 manifest.json           → 旧行为：playerdata.importing → playerdata，KIND=playerdata
+//   没有 manifest 但找到 *.bundle  → 游戏原始数据：rawdata.importing → rawdata，KIND=raw
+//   两者都不是                     → 明确报错（列出支持的两类目录）
+// C# 侧读 LastKind 决定后续：playerdata 直接可用；raw 走 CgUpdateImportFlow 的目录源
+// 管线（空数据根 bootstrap + L1 全量落地 + 设备端解析管线）。
+//
 // 禁止引用 UnityEditor（要能打进 player）。
 using System;
 using System.Collections;
@@ -29,8 +36,14 @@ namespace TkfmPlayer
         public static string Error { get; private set; }
         public static string LastState { get; private set; }
 
-        /// <summary>当前/上次拉起的选择器模式："tree"（目录，首次导入）或 "zip"（数据包）。</summary>
+        /// <summary>当前/上次拉起的选择器模式："tree"（目录）或 "zip"（数据包）。</summary>
         public static string Mode { get; private set; }
+
+        /// <summary>
+        /// tree 模式下 Java 侧的目录识别结果："playerdata" / "raw"。
+        /// 只在 LastState=="done" 时有意义；旧 Java 端/读取失败时为 null（按 playerdata 处理）。
+        /// </summary>
+        public static string LastKind { get; private set; }
 
         /// <summary>
         /// zip 模式下 Java 侧复制完成后的暂存包路径（&lt;filesDir&gt;/update_incoming.zip）。
@@ -43,6 +56,29 @@ namespace TkfmPlayer
                 string f = CgData.AndroidFilesDir();
                 return string.IsNullOrEmpty(f) ? null : Path.Combine(f, "update_incoming.zip");
             }
+        }
+
+        /// <summary>
+        /// tree 模式识别为原始游戏数据时的暂存目录（&lt;filesDir&gt;/rawdata）。
+        /// Java 已把用户选的整棵树复制到这里；C# 用 CgUpdateUnpacker.PlanFromDir/ApplyFromDir 落地。
+        /// </summary>
+        public static string StagedRawDir
+        {
+            get
+            {
+                string f = CgData.AndroidFilesDir();
+                return string.IsNullOrEmpty(f) ? null : Path.Combine(f, "rawdata");
+            }
+        }
+
+        /// <summary>该目录是否就是 Java 暂存的 rawdata 副本（决定落地时能否删源文件释放空间）。</summary>
+        public static bool IsStagedRaw(string dir)
+        {
+            string r = StagedRawDir;
+            if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(r)) return false;
+            return string.Equals(Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                                 Path.GetFullPath(r).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                                 StringComparison.OrdinalIgnoreCase);
         }
 
         public static void SetError(string msg) { Error = msg; }
@@ -74,10 +110,11 @@ namespace TkfmPlayer
         {
             Error = null;
             LastState = null;
+            LastKind = null;
             Mode = mode;
             try
             {
-                // 先清掉上一轮的 STATE/DETAIL/DONE：startActivity 是异步的，透明 Activity
+                // 先清掉上一轮的 STATE/DETAIL/DONE/KIND：startActivity 是异步的，透明 Activity
                 // onCreate 里的重置来不及跑，轮询端（WaitForResult）可能立刻读到上一轮的
                 // done——实测 2026-11-15 真机第二轮导入把第一轮的 zip 当成了本轮结果。
                 using (var jc = new AndroidJavaClass(JavaClass))
@@ -85,6 +122,7 @@ namespace TkfmPlayer
                     jc.SetStatic("STATE", "idle");
                     jc.SetStatic("DETAIL", "");
                     jc.SetStatic("DONE", 0L);
+                    jc.SetStatic("KIND", "");
                 }
                 using (var up = new AndroidJavaClass("com.unity3d.player.UnityPlayer"))
                 using (var act = up.GetStatic<AndroidJavaObject>("currentActivity"))
@@ -114,6 +152,11 @@ namespace TkfmPlayer
             using (var c = new AndroidJavaClass(JavaClass)) return c.GetStatic<long>("DONE");
         }
 
+        static string ReadKind()
+        {
+            using (var c = new AndroidJavaClass(JavaClass)) return c.GetStatic<string>("KIND");
+        }
+
         /// <summary>
         /// 轮询 Java 侧复制状态。完成：LastState=done；出错：LastState=error 且 Error 有值；
         /// 用户取消选择：LastState=cancel（上层可重新显示选择按钮）。
@@ -123,6 +166,7 @@ namespace TkfmPlayer
         {
             Error = null;
             LastState = null;
+            LastKind = null;
             string last = "";
             bool zip = Mode == "zip";
             while (true)
@@ -144,7 +188,13 @@ namespace TkfmPlayer
                         : "正在从系统选中的文件夹复制数据\n\n已复制 " + done + " 个文件\n\n稍候，请勿关闭应用");
                 }
 
-                if (st == "done") { LastState = "done"; log(TAG + " " + detail); yield break; }
+                if (st == "done")
+                {
+                    LastState = "done";
+                    try { LastKind = ReadKind(); } catch { LastKind = null; }
+                    log(TAG + " " + detail + " kind=" + (LastKind ?? "(unknown)"));
+                    yield break;
+                }
                 if (st == "error") { LastState = "error"; Error = detail; yield break; }
                 if (st == "cancel") { LastState = "cancel"; log(TAG + " 用户取消选择"); yield break; }
 

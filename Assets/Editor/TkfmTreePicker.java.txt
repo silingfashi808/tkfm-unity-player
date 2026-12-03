@@ -18,9 +18,12 @@ import java.io.OutputStream;
 /**
  * 透明 Activity：两种系统文件选择模式，由启动 Intent 的 extra "mode" 决定。
  *
- * mode=tree（默认，首次数据导入）：
+ * mode=tree（默认，首次数据导入 / 设置页选文件夹）：
  *   ACTION_OPEN_DOCUMENT_TREE 拿到 tree URI 后用 ContentResolver 流式复制整棵文档树
- *   到 app 内部私有目录（playerdata.importing → 校验 manifest.json → playerdata）。
+ *   到 app 内部私有目录。2026-12-03 起按目录内容分流：
+ *     · 根级 manifest.json        → 已解压的 playerdata：playerdata.importing → playerdata
+ *     · 有 *.bundle（含 data/、files/data/ 等原始布局）→ 游戏原始数据：rawdata.importing → rawdata
+ *     · 两者都不是                → error（文案列出支持的两类目录）
  *   不依赖 MANAGE_EXTERNAL_STORAGE，也不需要把 content:// 转成文件系统路径。
  *
  * mode=zip（2026-11-14，设置页「导入/更新游戏包数据」）：
@@ -32,15 +35,21 @@ import java.io.OutputStream;
  *   STATE  idle | picking | copying | done | error | cancel
  *   DETAIL 进度 / 错误说明（zip 模式 = 文件名 + 已复制/总字节）
  *   DONE   tree 模式 = 已复制文件数；zip 模式 = 已复制字节数（long，7GB 包不会溢出）
+ *   KIND   tree 模式识别结果："playerdata" | "raw"（zip 模式 / 未完成时为空）
  */
 public class TkfmTreePickerActivity extends Activity {
 
     public static volatile String STATE = "idle";
     public static volatile String DETAIL = "";
     public static volatile long DONE = 0;
+    public static volatile String KIND = "";
 
     private static final int REQ_TREE = 7711;
     private static final int REQ_ZIP = 7712;
+
+    private static final int KIND_NONE = 0;
+    private static final int KIND_PLAYERDATA = 1;
+    private static final int KIND_RAW = 2;
 
     private boolean zipMode = false;
 
@@ -52,6 +61,7 @@ public class TkfmTreePickerActivity extends Activity {
         STATE = "picking";
         DETAIL = "";
         DONE = 0;
+        KIND = "";
         Intent i = new Intent();
         if (zipMode) {
             // 选单个 zip 文件。setType("*/*") 兜底：部分文档提供方把 zip 标成
@@ -221,12 +231,26 @@ public class TkfmTreePickerActivity extends Activity {
         return -1;
     }
 
-    // ------------------------------------------------------------ tree 模式：整目录复制（首次导入，原逻辑不动）
+    // ------------------------------------------------------------ tree 模式：整目录复制（playerdata / 原始数据分流）
 
     private static void doCopy(Context ctx, Uri tree) {
-        File tmp = new File(ctx.getFilesDir(), "playerdata.importing");
-        File target = new File(ctx.getFilesDir(), "playerdata");
+        File tmp = null;
         try {
+            // 先探测目录类型再决定落点：选错目录时不要白拷 8GB 再报错。
+            int kind = detectTreeKind(ctx, tree);
+            if (kind == KIND_NONE) {
+                STATE = "error";
+                DETAIL = "所选文件夹既不是 playerdata（根目录没有 manifest.json），"
+                        + "也不是游戏原始数据（找不到 *.bundle）。\n"
+                        + "请选择：① 解压出来的 playerdata 文件夹本身；"
+                        + "② 游戏原始数据目录（游戏 files/data，或其上层 files / 游戏根目录）。";
+                return;
+            }
+
+            boolean playerdata = kind == KIND_PLAYERDATA;
+            tmp = new File(ctx.getFilesDir(), playerdata ? "playerdata.importing" : "rawdata.importing");
+            File target = new File(ctx.getFilesDir(), playerdata ? "playerdata" : "rawdata");
+
             deleteRec(tmp);
             if (!tmp.mkdirs() && !tmp.isDirectory()) {
                 throw new Exception("无法创建内部临时目录");
@@ -236,23 +260,112 @@ public class TkfmTreePickerActivity extends Activity {
 
             // 关键：校验放到 app 自己的内部目录里做，File.exists 在这里必然可靠，
             // 不再依赖 System.IO 直接读共享存储路径。
-            if (!new File(tmp, "manifest.json").isFile()) {
+            if (playerdata) {
+                if (!new File(tmp, "manifest.json").isFile()) {
+                    deleteRec(tmp);
+                    STATE = "error";
+                    DETAIL = "所选文件夹里没有 manifest.json；请选解压出来的 playerdata 文件夹本身。";
+                    return;
+                }
+            } else if (countBundles(tmp) == 0) {
                 deleteRec(tmp);
                 STATE = "error";
-                DETAIL = "所选文件夹里没有 manifest.json；请选解压出来的 playerdata 文件夹本身。";
+                DETAIL = "所选文件夹里没有找到 *.bundle；请选游戏的 files/data 目录（或包含它的 files / 游戏根目录）。";
                 return;
             }
-            if (target.exists()) deleteRec(target);
-            if (!tmp.renameTo(target)) {
-                throw new Exception("重命名到 playerdata 失败");
+
+            // 换入：旧目标先改名备份，换入失败回滚（原实现是直接删，8GB 数据重导代价高）。
+            File backup = new File(ctx.getFilesDir(), target.getName() + ".bak");
+            deleteRec(backup);
+            if (target.exists() && !target.renameTo(backup)) {
+                deleteRec(target);      // 改名失败（极少见）：退回直接删
             }
+            if (!tmp.renameTo(target)) {
+                if (backup.exists()) backup.renameTo(target);
+                throw new Exception("重命名到 " + target.getName() + " 失败");
+            }
+            deleteRec(backup);
+
+            KIND = playerdata ? "playerdata" : "raw";
             STATE = "done";
-            DETAIL = "已复制 " + DONE + " 个文件";
+            DETAIL = "已复制 " + DONE + " 个文件（" + KIND + "）";
         } catch (Exception e) {
-            deleteRec(tmp);
+            if (tmp != null) deleteRec(tmp);
             STATE = "error";
             DETAIL = e.toString();
         }
+    }
+
+    /**
+     * 目录类型探测（只枚举少量层级，不做整树扫描）：
+     *   · 根级 manifest.json                      → playerdata
+     *   · 根级 *.bundle / data/ / bundles/ 目录   → raw（data 或 bundles 目录直接命中，不枚举内容）
+     *   · 根级 files/（游戏根或 files 的上层）    → 再探一层 files 的内容
+     *   · 其它                                    → NONE
+     */
+    private static int detectTreeKind(Context ctx, Uri tree) {
+        try {
+            String rootId = DocumentsContract.getTreeDocumentId(tree);
+            return probeKind(ctx, tree, rootId, 0);
+        } catch (Exception e) {
+            return KIND_NONE;
+        }
+    }
+
+    private static int probeKind(Context ctx, Uri tree, String docId, int depth) {
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
+        String[] proj = {
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        Cursor c = ctx.getContentResolver().query(children, proj, null, null, null);
+        if (c == null) return KIND_NONE;
+        String filesChildId = null;
+        boolean hasManifest = false, hasBundle = false, hasDataDir = false, hasBundlesDir = false;
+        try {
+            while (c.moveToNext()) {
+                String id = c.getString(0);
+                String name = c.getString(1);
+                String mime = c.getString(2);
+                if (name == null || name.length() == 0) continue;
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    // equalsIgnoreCase 而不是 toLowerCase()：土耳其语区 "I"→"ı" 会把 FILES 判错
+                    if (name.equalsIgnoreCase("data")) hasDataDir = true;
+                    else if (name.equalsIgnoreCase("bundles")) hasBundlesDir = true;
+                    else if (name.equalsIgnoreCase("files") && filesChildId == null) filesChildId = id;
+                } else {
+                    if (name.equalsIgnoreCase("manifest.json")) hasManifest = true;
+                    else if (name.toLowerCase(java.util.Locale.ROOT).endsWith(".bundle")) hasBundle = true;
+                }
+            }
+        } finally {
+            c.close();
+        }
+        // manifest.json 优先：playerdata 里万一有 data/ 之类同名目录也不能误判成原始数据
+        if (hasManifest) return KIND_PLAYERDATA;
+        if (hasBundle || hasDataDir || hasBundlesDir) return KIND_RAW;
+        // 用户选了「包含 files 的游戏根」：再探一层 files 的内容（files/data 等）
+        if (filesChildId != null && depth < 1) {
+            int k = probeKind(ctx, tree, filesChildId, depth + 1);
+            if (k != KIND_NONE) return k;
+        }
+        return KIND_NONE;
+    }
+
+    /** 复制完成后在内部目录里复核：递归数 *.bundle（raw 模式用）。 */
+    private static int countBundles(File dir) {
+        if (dir == null || !dir.exists()) return 0;
+        int n = 0;
+        if (dir.isDirectory()) {
+            File[] kids = dir.listFiles();
+            if (kids != null) {
+                for (File k : kids) n += countBundles(k);
+            }
+        } else if (dir.getName().toLowerCase().endsWith(".bundle")) {
+            n = 1;
+        }
+        return n;
     }
 
     private static void walk(Context ctx, Uri tree, String docId, File outDir) throws Exception {
