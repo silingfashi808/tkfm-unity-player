@@ -1066,15 +1066,16 @@ public static class CgCharaViewerSmoke
                 Check("v4-twins-act-complete",
                       actDur > 0f && maxT >= switchAt - 0.05f && maxT <= switchAt + 0.05f,
                       $"actDur={actDur:F2} mix={idleMix:F2} 换轨时刻={maxT:F2}（期望 {switchAt:F2}）frames={f}");
-                /* 本行 idleID=14 → 10034 的队列是 Act_14（该骨架有这条；IdleNameOf 的 >9 分支），
-                 * 另一副骨 10035 继续自己的 AVG_Idle。「各自 idle」= 各自回到本骨的待机循环，
-                 * 不是两副骨都被钉到同一相位。 */
-                string exp34 = sk34?.skeleton?.Data?.FindAnimation("Act_14") != null ? "Act_14" : "AVG_Idle";
+                /* 【2026-12-03 实机修复：双人动作播完不复原待机】
+                 * 双人块动作句的 idle 几乎恒等于 ani（本行 idleID=14 而 ani=13；12020 全等），
+                 * 旧实现按 idleID>9→Act_NN 排队 = 把动作自己再循环一次（探针实测 Act_19 在
+                 * 3.75s 处 t 跳回 0.27 无限重播）。现在双人（IsTwinsMode）动作后一律回 AVG_Idle，
+                 * 动作骨与另一副骨都回到各自的待机循环；单人的 idleID>9 彩蛋待机姿势不变。 */
                 Check("v4-twins-each-idle",
-                      viewer.TwinAnimationOf(10034) == exp34
+                      viewer.TwinAnimationOf(10034) == "AVG_Idle"
                       && viewer.TwinAnimationOf(10035) == "AVG_Idle",
-                      $"34='{viewer.TwinAnimationOf(10034)}'（期望 {exp34}：本行 idleID=14）"
-                      + $" 35='{viewer.TwinAnimationOf(10035)}'（另一副骨自己跑 idle）");
+                      $"34='{viewer.TwinAnimationOf(10034)}' 35='{viewer.TwinAnimationOf(10035)}'"
+                      + "（双人动作后都回 AVG_Idle，不再循环 Act）");
             }
             /* ---- 13e) 【2026-12-03 双人逆向】cb12020（白衣天使 露露 & 护士 优璃）热区 + 触摸组语音页。
              * prefab 真值：每个换装变体 8 个 PolygonCollider2D（_0 = Touch_00..07 =
@@ -1568,6 +1569,35 @@ public static class CgCharaViewerSmoke
             Check("p-pinch-pan-still-works", pdragP1.x - pdragP0.x > 30f && pdragP1.x - pdragP0.x < 40f
                   && Mathf.Abs(pdragP1.y - pdragP0.y) < 1e-3f,
                   $"({pdragP0.x:F1},{pdragP0.y:F1})->({pdragP1.x:F1},{pdragP1.y:F1})（pinch 后 DragSpineForTest 可用）");
+
+            /* ---- 13f) 【2026-12-03 实机修复】cb12020 动作（ani=idle=19）播完必须回 AVG_Idle。
+             * 探针实测旧实现会在 Act_19 结束处 t 跳回 0.27 无限重播（idleID 当 Act 排队），
+             * 表现为"动作播放完成后没有复原到待机动作"。这里用确定性组：touch 2 / 第 1 组
+             * = 2 句（首句 ani=19 有声、次句动作句），泵到动作结束断言语义。 */
+            {
+                viewer.SetIdleEnabledForTest(false);
+                viewer.SelectTwins(12020);
+                bool started = viewer.TouchGroupForTest(2, 0);
+                int f20 = 0;
+                while (f20 < 600 && viewer.TwinAnimationOf(12020) != "Act_19")
+                { viewer.PumpTouchFrame(1f / 60f); f20++; }
+                Check("v6-twins12020-act-started",
+                      started && viewer.TwinAnimationOf(12020) == "Act_19",
+                      $"started={started} anim='{viewer.TwinAnimationOf(12020)}' frames={f20}");
+                float actDur20 = viewer.SkelOfNpc(12020)?.skeleton?.Data?.FindAnimation("Act_19")?.Duration ?? -1f;
+                int f21 = 0;
+                while (f21 < 1200 && viewer.TwinAnimationOf(12020) == "Act_19")
+                { viewer.PumpTouchFrame(1f / 60f); f21++; }
+                Check("v6-twins12020-act-return-idle",
+                      actDur20 > 0f && viewer.TwinAnimationOf(12020) == "AVG_Idle",
+                      $"actDur={actDur20:F2} now='{viewer.TwinAnimationOf(12020)}' frames={f21}"
+                      + "（旧实现此处循环 Act_19）");
+                /* 再泵 3 秒：待机循环必须持续（不允许再次跳回 Act_19） */
+                for (int i = 0; i < 180; i++) viewer.PumpTouchFrame(1f / 60f);
+                Check("v6-twins12020-idle-stays",
+                      viewer.TwinAnimationOf(12020) == "AVG_Idle",
+                      $"anim='{viewer.TwinAnimationOf(12020)}'");
+            }
 
             if (fails.Count == 0) result["result"] = "PASS";
             else { result["result"] = "FAIL"; result["fails"] = fails; }

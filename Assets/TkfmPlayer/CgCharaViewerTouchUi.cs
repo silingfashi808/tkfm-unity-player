@@ -1099,7 +1099,8 @@ namespace TkfmPlayer
              * PlayAni 只对触发的骨架 AddAnimation(0, "AVG_Idle", true, 0.0f)，另一副骨继续跑
              * 自己的 idle）。现在默认 TwinPhaseWaitEnabled=false → delay 恒 0，回到 Spine 默认
              * 的「上一条时长 − mix」拼接口径（等价游戏那条 AddAnimation(...,0)）。 */
-                string idleName = IdleNameOf(line.idle, skel);
+                // 双人：动作后回 AVG_Idle（见 IdleNameOf 的 preferTrueIdle 注释）
+                string idleName = IdleNameOf(line.idle, skel, IsTwinsMode);
                 if (idleName != null)
                 {
                     float delay = TwinPhaseWaitEnabled
@@ -1191,11 +1192,16 @@ namespace TkfmPlayer
          * 即"任何动作之后都要排一条 AVG_Idle"，否则骨架停在动作末帧（受击只有一帧的观感）。
          * skel 用**路由后的那副骨**：双人两条 model_ 各有自己的 SkeletonData，
          * 彩蛋动作只存在于其中一套时不能拿主骨的动画表判断。*/
-        string IdleNameOf(int id, SkeletonAnimation skel)
+        string IdleNameOf(int id, SkeletonAnimation skel, bool preferTrueIdle = false)
         {
             var data = skel?.skeleton?.Data;
             if (data == null) return null;
-            if (id > 9)
+            /* preferTrueIdle（双人）：忽略 idleID>9 的 Act_NN，一律回骨架的 AVG_Idle。
+             * 【2026-12-03 实机反馈：双人动作播完不复原待机】双人块动作句的 idle 几乎恒等于
+             * ani（12014/12017/12020 全部相等，12001/13001 多为 ani+1），按 >9→Act_NN 排队
+             * 等于把动作自己再循环一次（探针实测 Act_19 在 3.75s 处 t 跳回 0.27 无限重播），
+             * 观感就是"动作没结束、没回待机"。单人保留 idleID>9→Act_NN（彩蛋待机姿势真值）。 */
+            if (!preferTrueIdle && id > 9)
             {
                 string act = string.Format("Act_{0:D2}", id);
                 if (data.FindAnimation(act) != null) return act;
