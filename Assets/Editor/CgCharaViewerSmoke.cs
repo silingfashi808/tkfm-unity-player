@@ -888,7 +888,7 @@ public static class CgCharaViewerSmoke
             var cats = viewer.VoiceExtraCategories;
             Check("t-voice-extra-categories",
                   Array.IndexOf(cats, "胜利") >= 0 && Array.IndexOf(cats, "败北") >= 0
-                  && Array.IndexOf(cats, "剧情") >= 0,
+                  && Array.IndexOf(cats, "CG循环声") >= 0,
                   string.Join("/", cats));
             viewer.PlayVoiceExtra(0);
             Check("t-voice-extra-play",
@@ -1187,7 +1187,42 @@ public static class CgCharaViewerSmoke
                   viewer.VoiceIsTouchBrowser && viewer.VoiceSlotCount == 0
                   && viewer.VoiceTouchGroupCount == 17 && viewer.VoiceTouchLineCount == 52,
                   $"groups={viewer.VoiceTouchGroupCount} lines={viewer.VoiceTouchLineCount}");
+            /* 【2026-12-04 实机反馈：双人语音鉴赏整行黄色高亮】
+             * 句行的左侧强调条在 AddVoiceTouchLineRow 里 anchorMax 误写 (1,1) → 跟随父宽拉伸，
+             * sizeDelta.x=5 变成「父宽+5」，整行被 #FFE9A8 铺满（它画在行底图之上、文字之下，
+             * 于是选中渐变被完全盖住，看起来"渐变改了也没用"）。22 槽页/其他音频/组行都是 (0,1)。
+             * 这里按几何断言钉死：每一句行的强调条宽度都必须 ≈5px。 */
+            int accentRows = viewer.VoiceLineRowCountForTest();
+            float accentMax = 0f;
+            for (int i = 0; i < accentRows; i++)
+                accentMax = Mathf.Max(accentMax, viewer.VoiceLineAccentWidthForTest(i));
+            Check("v5-voice-line-accent-width",
+                  accentRows > 0 && accentMax > 0f && accentMax <= 8f,
+                  $"句行 {accentRows} 条，最宽强调条 {accentMax:F1}px（应 5px；整行会是数百 px）");
             viewer.CloseVoicePage();
+
+            /* 【2026-12-04 实机反馈：剪裁之红姐妹双人动作不恢复待机】
+             * cb12001 grp12：10034/10035 各播 Act_11（伸手）→ Act_12（两手相碰保持循环），
+             * 第 4/5 行 ani=4 idle=4 在游戏里是「回 AVG_Idle」（手分开）。
+             * 旧实现把 ani==4 整行当"纯表情路"跳过（连 idle 都不排）→ 停在 Act_12 永不分开。
+             * 现在 ani==4 仍执行 idle → 两副骨都必须回到 AVG_Idle。 */
+            {
+                int gi12 = viewer.TouchGroupIndexForTest(0, 12);
+                Check("v5-redblue-grp12-found", gi12 >= 0, $"gi={gi12}");
+                if (gi12 >= 0 && viewer.TouchGroupForTest(0, gi12))
+                {
+                    int g12 = 0;
+                    while (g12 < 2400
+                           && !(viewer.TwinAnimationOf(10034) == "AVG_Idle"
+                                && viewer.TwinAnimationOf(10035) == "AVG_Idle"))
+                    { viewer.PumpTouchFrame(1f / 60f); g12++; }
+                    Check("v5-redblue-grp12-returns-idle",
+                          viewer.TwinAnimationOf(10034) == "AVG_Idle"
+                          && viewer.TwinAnimationOf(10035) == "AVG_Idle",
+                          $"34='{viewer.TwinAnimationOf(10034)}' 35='{viewer.TwinAnimationOf(10035)}'"
+                          + $" frames={g12}（ani=4 行必须把 Act_12 换回 AVG_Idle）");
+                }
+            }
 
             /* ---- 13c) 2026-12-02 用户实机反馈 #5：无触摸数据角色的「点击 → 受击」入口
              * touch.json 只覆盖 265 个角色：「敌人/换装」63 条里 52 条、「未归类」3/3 条没有行。

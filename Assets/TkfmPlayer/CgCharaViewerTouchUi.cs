@@ -598,6 +598,43 @@ namespace TkfmPlayer
             return true;
         }
 
+        /// <summary>按 grp 号找该池里的组索引（冒烟定位特定台词组，避免下标硬编码）。</summary>
+        public int TouchGroupIndexForTest(int touchID, int grp)
+        {
+            var tc = TouchCharOf(SelectedId);
+            if (tc == null || !tc.pools.TryGetValue(touchID, out var pool)) return -1;
+            for (int i = 0; i < pool.Count; i++)
+                if (pool[i].grp == grp) return i;
+            return -1;
+        }
+
+        /// <summary>语音页第 ordinal 个「句行」的左侧强调条宽度（应恒 5px；
+        /// 锚点写错时会变成父宽+5 → 整行黄色高亮）。</summary>
+        public float VoiceLineAccentWidthForTest(int ordinal)
+        {
+            if (voiceListRoot == null) return -1f;
+            int n = 0;
+            for (int i = 0; i < voiceListRoot.childCount; i++)
+            {
+                var c = voiceListRoot.GetChild(i);
+                if (!c.name.StartsWith("VoiceTouchLine", StringComparison.Ordinal)) continue;
+                if (n++ != ordinal) continue;
+                var acc = c.Find("Accent");
+                return acc != null ? ((RectTransform)acc).rect.width : -1f;
+            }
+            return -1f;
+        }
+
+        /// <summary>语音页「句行」总数（强调条宽度断言遍历用）。</summary>
+        public int VoiceLineRowCountForTest()
+        {
+            if (voiceListRoot == null) return 0;
+            int n = 0;
+            for (int i = 0; i < voiceListRoot.childCount; i++)
+                if (voiceListRoot.GetChild(i).name.StartsWith("VoiceTouchLine", StringComparison.Ordinal)) n++;
+            return n;
+        }
+
         /// <summary>池里第 gi 段首行的 aniID（冒烟找"彩蛋动作段"用）。</summary>
         public int TouchGroupAni(int touchID, int gi)
         {
@@ -1080,31 +1117,55 @@ namespace TkfmPlayer
              * 落地 = 完全照抄：ani==4 不动骨架；ani∈1..3 播 AVG_Hit（骨架无则退化到 "Hit"）；
              * ani>9 且该骨有 Act_NN 才播。idle 侧同理：≤9 恒 "AVG_Idle"、>9 才 Act_NN。 */
             var skel = actors.SkelForActor(10, actorNpc);
-            bool aniIsAvgIdle = line.ani == 4;                 // EAvgAniKind.AVG_Idle → 跳过
+            bool aniIsAvgIdle = line.ani == 4;                 // EAvgAniKind.AVG_Idle → 不播主动作
             string actName = aniIsAvgIdle ? null : AniNameOf(line.ani, skel);
             float animDur = 0f;
+            Spine.TrackEntry actEntry = null;
             if (actName != null && skel?.state != null)
             {
-                var e = skel.state.SetAnimation(0, actName, false);
-                if (e != null) e.TimeScale = 1f;
-                if (e?.Animation != null) animDur = e.Animation.Duration;
+                actEntry = skel.state.SetAnimation(0, actName, false);
+                if (actEntry != null) actEntry.TimeScale = 1f;
+                if (actEntry?.Animation != null) animDur = actEntry.Animation.Duration;
                 lastReactAnimation = actName;
-                lastAnimMix = e != null ? e.MixDuration : -1f;
-            /* 单次动作播完必须回待机（真值 PlayAni 之后紧跟 PlayIdle(idle, add:true)）。
-             * 【2026-12-02 实机反馈 #6 → 2026-12-03 实机反馈 #3 临时禁用相位等待】
-             * 双人不是"两副骨各播各的"：动作只打触发的那副骨（真值 GTwinsSpineCharObj.PlayAni
-             * 的路由），但回待机的**起播时刻要对齐另一副骨的待机循环**——延后到妹妹的 idle 相位
-             * 绕回 0 再一起起播，两姐妹才"等一拍、一起动"。这是 12-02 的实验补丁；实机反馈
-             * "相位等待有问题，需要临时禁用"，且反汇编证实游戏里 **没有**这段逻辑（GTwins 的
-             * PlayAni 只对触发的骨架 AddAnimation(0, "AVG_Idle", true, 0.0f)，另一副骨继续跑
-             * 自己的 idle）。现在默认 TwinPhaseWaitEnabled=false → delay 恒 0，回到 Spine 默认
-             * 的「上一条时长 − mix」拼接口径（等价游戏那条 AddAnimation(...,0)）。 */
-                // 双人：动作后回 AVG_Idle（见 IdleNameOf 的 preferTrueIdle 注释）
-                string idleName = IdleNameOf(line.idle, skel, IsTwinsMode);
-                if (idleName != null)
+                lastAnimMix = actEntry != null ? actEntry.MixDuration : -1f;
+            }
+            else
+            {
+                // ani==4（AVG_Idle）/ 该骨没有对应动画：不播主动作（真值 NextInteract 跳过 PlayAni），
+                // 但**idle 仍然要生效** —— 见下面 idle 段的注释。
+                lastReactAnimation = "";
+                lastAnimMix = -1f;
+            }
+
+            /* ---- idle：主动作播完排队回待机；没有主动作时直接切回待机
+             * 【2026-12-04 实机反馈：剪裁之红姐妹双人动作不恢复待机】
+             * 触摸表 grp12（10034/10035 双臂相碰）：
+             *   行1 actor=10034 ani=11 idle=12 → Act_11(伸手) 后排队 Act_12
+             *   行2 actor=10035 ani=11 idle=12 → 同上
+             *   行3 actor=10034 ani=12 idle=12 → Act_12
+             *   行4/5 ani=4 idle=4 → 游戏里=回 AVG_Idle（两手分开的默认待机）
+             * 旧实现把 ani==4 整行当"纯表情路"直接 return，idle 不执行 → 骨架停在上一句排的
+             * Act_12 循环（.skel 实测 Act_12 首尾同姿态 = "两手碰在一起"的保持循环）。
+             * 所以 ani==4 的分支必须继续走 idle：idle<=9 就是 AVG_Idle，双人由 IdleNameOf 的
+             * preferTrueIdle 恒选 AVG_Idle（不会再把 Act_NN 当待机姿势排队）。
+             * 注意只在"当前不在同名循环 idle"时 SetAnimation —— 80% 的触摸行是 ani=4/idle=4，
+             * 每句都重启动画会让待机呼吸出现跳变。 */
+            string idleName = skel?.state != null ? IdleNameOf(line.idle, skel, IsTwinsMode) : null;
+            if (idleName != null)
+            {
+                if (actEntry != null)
                 {
+                    /* 单次动作播完必须回待机（真值 PlayAni 之后紧跟 PlayIdle(idle, add:true)）。
+                     * 【2026-12-02 实机反馈 #6 → 2026-12-03 实机反馈 #3 临时禁用相位等待】
+                     * 双人不是"两副骨各播各的"：动作只打触发的那副骨（真值 GTwinsSpineCharObj.PlayAni
+                     * 的路由），但回待机的**起播时刻要对齐另一副骨的待机循环**——延后到妹妹的 idle 相位
+                     * 绕回 0 再一起起播，两姐妹才"等一拍、一起动"。这是 12-02 的实验补丁；实机反馈
+                     * "相位等待有问题，需要临时禁用"，且反汇编证实游戏里 **没有**这段逻辑（GTwins 的
+                     * PlayAni 只对触发的骨架 AddAnimation(0, "AVG_Idle", true, 0.0f)，另一副骨继续跑
+                     * 自己的 idle）。现在默认 TwinPhaseWaitEnabled=false → delay 恒 0，回到 Spine 默认
+                     * 的「上一条时长 − mix」拼接口径（等价游戏那条 AddAnimation(...,0)）。 */
                     float delay = TwinPhaseWaitEnabled
-                        ? TwinIdleSyncDelay(skel, e != null ? e.Animation.Duration : 0f)
+                        ? TwinIdleSyncDelay(skel, actEntry.Animation != null ? actEntry.Animation.Duration : 0f)
                         : 0f;
                     /* 【2026-12-02 修正】Spine 的 TrackEntry.Delay 语义是「距**上一条动画开始**
                      * 的时间」（AnimationState.cs:940-945），不是「动作结束后再等多久」。
@@ -1112,21 +1173,27 @@ namespace TkfmPlayer
                      * 因此上屏必须传 actDur + delay；传 delay 会让 idle 在动作开始 0.07s 后
                      * 就顶掉动作（12001 实测：Act_13 dur=2.8 只播了 6 帧）。
                      * delay==0 保持 0：走 Spine 的「上一条时长 − mix」默认口径（正常混合回待机）。 */
-                    float addDelay = delay > 0f && e?.Animation != null ? e.Animation.Duration + delay : 0f;
+                    float addDelay = delay > 0f && actEntry.Animation != null
+                        ? actEntry.Animation.Duration + delay : 0f;
                     var ie = skel.state.AddAnimation(0, idleName, true, addDelay);
                     if (ie != null) lastIdleMix = ie.MixDuration;
                     lastIdleDelay = delay;
-                    lastIdleQueued = true;
                 }
-                else { lastIdleQueued = false; lastIdleDelay = 0f; }
+                else
+                {
+                    // 无主动作：直接切回待机（已在同名循环待机上就不动，避免每句重启动画）
+                    var cur = skel.state.GetCurrent(0);
+                    bool alreadyIdle = cur?.Animation != null && cur.Animation.Name == idleName && cur.Loop;
+                    if (!alreadyIdle)
+                    {
+                        var ie = skel.state.SetAnimation(0, idleName, true);
+                        if (ie != null) lastIdleMix = ie.MixDuration;
+                    }
+                    lastIdleDelay = 0f;
+                }
+                lastIdleQueued = true;
             }
-            else
-            {
-                // 纯表情路（aniID==4 或该骨没有对应动画）：不动骨架、不排 idle
-                lastReactAnimation = "";
-                lastAnimMix = -1f;
-                lastIdleQueued = false;
-            }
+            else { lastIdleQueued = false; lastIdleDelay = 0f; }
             lastReactZone = nowTouchID;
             lineWaitingVoice = false;
             lineTailStarted = false;
@@ -1851,7 +1918,8 @@ namespace TkfmPlayer
         /* 语音页版式（UI_ChaInfo/Voice 序列化真值；设计稿 1242×2688 → 本页 720×1600）：
          *   Mask       全屏 UIBak_001 × 黑 a=0.502（点击 = 关闭）
          *   Background UIBak_045（250²，m_Border=123）→ 宽撑满、高 1300×0.595=774 的圆角卡片
-         *   TitleText  CommonStr 10408「声音鉴赏」，重字 72×0.595≈43，色 (0.30,0.28,0.52)
+         *   TitleText  CommonStr 10408「声音鉴赏」→ 2026-12-04 按用户要求显示「语音鉴赏」；
+         *              重字 72×0.595≈43，色 (0.30,0.28,0.52)
          *   Scroll View UIBak_039（软面板）+ 单列 BtnPlay（UIBak_039 底 + UIicon_031 播放图标
          *              + 标签 48×0.595≈29）；宽 1170×0.58=678、高 904×0.595=538、y=+40×0.595
          *   BtnOk      UIbtn_006（418×108 → 241×64），文案 CommonStr 11003「关闭」
@@ -1892,7 +1960,7 @@ namespace TkfmPlayer
 
             var title = NewText("TitleText", card.transform, LoadHeavyFont(), 43,
                                 new Color(0.30f, 0.28f, 0.52f, 1f), TextAnchor.MiddleCenter);
-            title.text = "声音鉴赏";        // CommonStr 10408（sc）
+            title.text = "语音鉴赏";        // 2026-12-04 用户指定改名（原 CommonStr 10408「声音鉴赏」）
             Anchor((RectTransform)title.transform,
                    new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(0.5f, 0.5f),
                    new Vector2(360f, 65f), new Vector2(0f, -51f));
@@ -2184,7 +2252,7 @@ namespace TkfmPlayer
                 int n = i < tc.voiceExtraN.Count ? tc.voiceExtraN[i] : 0;
                 int vid = tc.voiceExtra[i];
                 string cat = n == 23 ? "胜利" : n == 24 ? "败北"
-                           : (n >= 25 && n <= 27) ? "剧情" : "差分/其他";
+                           : (n >= 25 && n <= 27) ? "CG循环声" : "差分/其他";
                 if (cat != lastCat) { AddVoiceExtraHeader(cat); lastCat = cat; }
                 AddVoiceExtraRow(i, n, vid, cat);
             }
@@ -2414,7 +2482,12 @@ namespace TkfmPlayer
             var accent = new GameObject("Accent", typeof(RectTransform), typeof(Image));
             accent.transform.SetParent(rowGo.transform, false);
             var art = (RectTransform)accent.transform;
-            art.anchorMin = new Vector2(0f, 0f); art.anchorMax = new Vector2(1f, 1f);
+            /* 【2026-12-04】强调条是**左侧 5px 竖条**，横向必须锚在左边缘（0,1），
+             * 否则 anchorMax.x=1 会让它跟着父宽拉伸 → sizeDelta.x=5 变成「父宽+5」，
+             * 整行被 VoiceRowAccent(#FFE9A8) 铺满。它画在行底图之上、文字之下，
+             * 表现就是"双人语音页整行淡黄高亮"（选中渐变被它盖住，改了也看不出效果）。
+             * 其余三处（22 槽 / 其他音频 / 组行）本来就是 (0,1)，只有这里写错。 */
+            art.anchorMin = new Vector2(0f, 0f); art.anchorMax = new Vector2(0f, 1f);
             art.pivot = new Vector2(0f, 0.5f);
             art.sizeDelta = new Vector2(5f, -8f);
             art.anchoredPosition = new Vector2(3f, 0f);
