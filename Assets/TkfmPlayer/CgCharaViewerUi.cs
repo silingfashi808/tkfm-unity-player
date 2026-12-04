@@ -1770,9 +1770,16 @@ namespace TkfmPlayer
             try
             {
                 var jo = JObject.Parse(File.ReadAllText(p));
-                foreach (var key in new[] { "dlg_btn_dark", "dlg_rarebg" })
-                    if (jo["borders"]?[key] is JArray a && a.Count == 4)
-                        uiBorders[key] = new Vector4((float)a[0], (float)a[1], (float)a[2], (float)a[3]);
+                /* 【2026-12-04 气泡版式根因】旧实现只读 dlg_btn_dark / dlg_rarebg 两个 key，
+                 * 于是 talk_bubble / talk_bubble_name / name_plate 等全部落到 border=(0,0,0,0)：
+                 * Image.Type.Sliced 在无 border 时退化成「整图拉伸」—— 气泡被拉成扁六边形、
+                 * 两端尖角被横向拉长、尾巴被压扁（用户实机截图现象）。
+                 * ui.json 的 borders 本来就带全部 48 个 key（含 talk_bubble=[218,128,215,71]），
+                 * 这里改成整表读入；两个兜底 key 保留在前面，读到同名再覆盖。 */
+                if (jo["borders"] is JObject borders)
+                    foreach (var kv in borders)
+                        if (kv.Value is JArray a && a.Count == 4)
+                            uiBorders[kv.Key] = new Vector4((float)a[0], (float)a[1], (float)a[2], (float)a[3]);
             }
             catch (Exception e)
             {
