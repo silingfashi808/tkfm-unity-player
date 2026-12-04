@@ -86,10 +86,11 @@ namespace TkfmPlayer
     {
         // ---- 常量（版式以 720×1600 参考分辨率推导，锚点比例定位）----
         static readonly string[] TrackLabels = { "主音量", "BGM", "音效", "角色声" };   // = CgSettingsUi.TrackLabels[0..3]；环绕音效(4)不进首页
-        static readonly string[] HomeButtonNames = { "BtnGallery", "BtnSettings", "BtnChara" };
-        static readonly string[] HomeButtonLabels = { "CG鉴赏", "设置", "角色鉴赏" };
-        // 3 个大按钮中心的纵向锚点（首页白面板高度比例）
-        static readonly float[] BtnAnchorY = { 0.66f, 0.48f, 0.30f };
+        static readonly string[] HomeButtonNames = { "BtnGallery", "BtnSettings", "BtnChara", "BtnMemories" };
+        static readonly string[] HomeButtonLabels = { "CG鉴赏", "设置", "角色鉴赏", "回忆" };
+        // 4 个大按钮中心的纵向锚点（首页白面板高度比例；2026-12-03 新增「回忆」，
+        // 由 3 档 0.66/0.48/0.30 重排为 4 档，间距 0.145×920≈133 > 按钮高 128）
+        static readonly float[] BtnAnchorY = { 0.72f, 0.575f, 0.43f, 0.285f };
         // PlayerPrefs 键前缀：与 CgSettingsUi.PrefKey（private）字面量完全一致，两处需同步。
         const string PrefKey = "tkfm.cg.settings.v1";
         // ---- F3/F4/F5 播放配置（独立命名空间，与音量键 tkfm.cg.settings.v1.* 分开）：
@@ -198,6 +199,9 @@ namespace TkfmPlayer
         //      返回键弹窗由 Bootstrap.HandleForegroundInput 驱动，本类不读键盘、不改
         //      Visible / SettingsVisible 语义（Esc 在设置子页仍走 CancelSettings）。
         //      未来若首页加「退出」按钮，统一落点 = RequestQuit() → 此回调。
+        /// <summary>「回忆」入口（Bootstrap 挂 Home.Hide + Memories.Open；未注入只告警）。</summary>
+        public Action OnOpenMemories;
+
         /// <summary>「请求退出播放器」的注入点（Bootstrap 挂 QuitApp；冒烟可拦截）。</summary>
         public Action OnQuitRequested;
         /// <summary>退出请求的统一落点（按钮/未来入口共用），未注入回调时安全 no-op。</summary>
@@ -855,6 +859,13 @@ namespace TkfmPlayer
             OnOpenGallery();
         }
 
+        // 「回忆」入口（2026-12-03）：与 OpenGallery/OpenCharaViewer 同口径，回调未注入只告警
+        public void OpenMemories()
+        {
+            if (OnOpenMemories == null) { Debug.LogWarning("[TKFM] [home] OnOpenMemories 未注入"); return; }
+            OnOpenMemories();
+        }
+
         // 「角色鉴赏」入口：打开 CgCharaViewerUi demo（回调未注入只告警，同 OpenGallery 口径）
         public void OpenCharaViewer()
         {
@@ -870,6 +881,7 @@ namespace TkfmPlayer
                 case 0: OpenGallery(); break;
                 case 1: OpenSettingsPage(); break;
                 case 2: OpenCharaViewer(); break;
+                case 3: OpenMemories(); break;
             }
         }
 

@@ -83,14 +83,16 @@ public static class CgHomeSmoke
             Check("sorting-order-range", home.CanvasOrder > 1000 && home.CanvasOrder < 1200,
                   home.CanvasOrder + "（图鉴 1000 / 设置弹窗 1200）");
             Check("title", home.TitleLabel == "天下布魔 CG 播放器", home.TitleLabel);
-            Check("home-buttons", home.HomeButtonCount == 3
+            Check("home-buttons", home.HomeButtonCount == 4
                   && home.ButtonLabel(0) == "CG鉴赏"
                   && home.ButtonLabel(1) == "设置"
-                  && home.ButtonLabel(2) == "角色鉴赏",
-                  $"{home.HomeButtonCount}:{home.ButtonLabel(0)}/{home.ButtonLabel(1)}/{home.ButtonLabel(2)}");
+                  && home.ButtonLabel(2) == "角色鉴赏"
+                  && home.ButtonLabel(3) == "回忆",
+                  $"{home.HomeButtonCount}:{home.ButtonLabel(0)}/{home.ButtonLabel(1)}/{home.ButtonLabel(2)}/{home.ButtonLabel(3)}");
             Check("button-objects", GameObject.Find("BtnGallery") != null
-                  && GameObject.Find("BtnSettings") != null && GameObject.Find("BtnChara") != null,
-                  $"{GameObject.Find("BtnGallery") != null}/{GameObject.Find("BtnSettings") != null}/{GameObject.Find("BtnChara") != null}");
+                  && GameObject.Find("BtnSettings") != null && GameObject.Find("BtnChara") != null
+                  && GameObject.Find("BtnMemories") != null,
+                  $"{GameObject.Find("BtnGallery") != null}/{GameObject.Find("BtnSettings") != null}/{GameObject.Find("BtnChara") != null}/{GameObject.Find("BtnMemories") != null}");
             Check("visible-after-show", home.Visible && !home.SettingsVisible, $"{home.Visible}/{home.SettingsVisible}");
 
             // ---- 2) OpenGallery 回调 → Gallery.Visible 且 Home 隐藏

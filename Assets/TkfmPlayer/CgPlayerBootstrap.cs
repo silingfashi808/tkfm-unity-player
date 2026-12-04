@@ -39,6 +39,7 @@ namespace TkfmPlayer
         public CgGallery Gallery { get; private set; }
         public CgSettingsUi Settings { get; private set; }
         public CgHomeUi Home { get; private set; }   // 首页（OpenGalleryOnStart=false 时不建，恒为 null）
+        public CgMemoriesUi Memories { get; private set; }   // 回忆板块（2026-12-03）
         public CgCharaViewerUi CharaViewer { get; private set; }   // 角色鉴赏 demo（随首页建；同上恒 null 场景）
         public CgLoadingUi Loading { get; private set; }   // 原版 UI_Loading 底部旋转图标 + LOADING 提示
         public bool OpenGalleryOnStart = true;   // Play 模式先显示 CG 图鉴（编辑器菜单「播放指定剧本」会置 false）
@@ -224,6 +225,20 @@ namespace TkfmPlayer
                         CharaViewer.Close();
                         Home.Show();
                     };
+
+                    // 回忆板块：首页 ↔ memories 双向切换；详情页 Esc 由 HandleForegroundInput 转发。
+                    Memories = CgMemoriesUi.Create(this, Data, font);
+                    Home.OnOpenMemories = () =>
+                    {
+                        Home.Hide();
+                        Memories.Open();
+                    };
+                    Memories.OnCloseRequested = () =>
+                    {
+                        Memories.Close();
+                        Home.Show();
+                    };
+                    Memories.OnPlayRequested = PlayStoryPlaylist;
                     Home.Show();
 
                     // 首页「是否退出播放器」确认弹窗（任务3）：与 SKIP 确认复用同一个 CgConfirmPopup 类。
@@ -251,6 +266,33 @@ namespace TkfmPlayer
         /// （底部 loading → 分帧预载全部 CG 页 → 起播），保证资源装载只发生在进入 CG 之前。
         /// Headless 批跑保持直接起播，逐 pc 对账基线不变。
         /// </summary>
+        // ================================================================ 回忆板块播放队列
+        /* 回忆的一段剧情可能由 2 个 savg 组成（Stage_C 的 avgB/avgA；活动 sub 的 avgSID/avgEID）。
+         * 队列由本类持有：一段 natural/fade-do-stop 结束后先 PlayNextStory，空了才回回忆页；
+         * 跳过 = 清队列后 HandleScriptEnd 走 returnToMemories 分支回回忆页。 */
+        readonly List<string> storyQueue = new List<string>();
+        bool returnToMemories;
+
+        public void PlayStoryPlaylist(List<string> scripts)
+        {
+            if (scripts == null || scripts.Count == 0) return;
+            storyQueue.Clear();
+            storyQueue.AddRange(scripts);
+            returnToMemories = true;
+            if (Memories != null) Memories.Close();
+            PlayNextStory();
+        }
+
+        void PlayNextStory()
+        {
+            if (storyQueue.Count == 0) return;
+            string sid = storyQueue[0];
+            storyQueue.RemoveAt(0);
+            Log($"[memories] play savg{sid}（剩余 {storyQueue.Count}）");
+            if (Gallery != null) Gallery.PlayScript(sid);
+            else Runner.StartScript(sid, true);
+        }
+
         public void RequestScript(string sid)
         {
             if (Runner == null || string.IsNullOrEmpty(sid)) return;
@@ -543,7 +585,8 @@ namespace TkfmPlayer
             // 设置弹窗打开时由它自己管菜单键显隐
             if (!Headless && Settings != null && !Settings.Visible)
                 Settings.HideMenu((Gallery != null && Gallery.Visible) || (Home != null && Home.Visible)
-                                  || (CharaViewer != null && CharaViewer.Visible));
+                                  || (CharaViewer != null && CharaViewer.Visible)
+                                  || (Memories != null && Memories.Visible));
 
             // 交互输入
             if (!Headless) HandleInput(now);
@@ -629,6 +672,14 @@ namespace TkfmPlayer
             // ③ 预载窗口（点击预览图之后、进入 CG 之前）：loading 是全屏遮罩，
             //    期间不透传点击推进 / 快进 / 切剧本 / Esc，避免旧剧本误推进或并发预载。
             if (loadingVisible) { LastInputBranchForTest = "loading"; return true; }
+
+            // ③b 回忆板块在前台：输入整体不透传；Esc = 详情→列表→关闭回首页。
+            if (Memories != null && Memories.Visible)
+            {
+                if (escDown) Memories.PressBack();
+                LastInputBranchForTest = "memories";
+                return true;
+            }
 
             // ④ 角色鉴赏 viewer 在前台：输入整体不透传；Esc = 关闭回首页。
             if (CharaViewer != null && CharaViewer.Visible)
@@ -839,6 +890,7 @@ namespace TkfmPlayer
         public void SkipScript()
         {
             if (Runner == null || Headless) return;
+            storyQueue.Clear();                 // 跳过 = 整段剧情结束，不再续播后续剧本
             // 确认后的落点：AbortScript 登记 skipped 终态；消费后统一清场回图鉴。
             Runner.AbortScript();
             Runner.TryConsumeScriptEnd(out var kind);
@@ -940,6 +992,14 @@ namespace TkfmPlayer
             ScriptId = null;
             AudioListener.pause = false;
             Finished = false;
+            /* 回忆板块的多段播放：一段播完先接下一段；队列空才回回忆页。
+             * 跳过（SkipScript）会清空队列 → 直接回回忆页；图鉴入口不受影响。 */
+            if (returnToMemories)
+            {
+                if (storyQueue.Count > 0) { PlayNextStory(); return; }
+                returnToMemories = false;
+                if (Memories != null) { Memories.Open(reset: false); return; }
+            }
             if (Gallery != null) Gallery.Open();
         }
 

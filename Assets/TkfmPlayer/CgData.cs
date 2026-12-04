@@ -266,8 +266,17 @@ namespace TkfmPlayer
         }
 
         // 剧本的 particleAy / actorAy（无条目 = 真值空表）
-        public ScriptExtra GetScriptExtra(string sid) =>
-            scriptExtras.TryGetValue($"savg{sid}", out var se) ? se : null;
+        public ScriptExtra GetScriptExtra(string sid)
+        {
+            /* 【2026-12-03 回忆板块】脚本资产名是 5 位补零（savg00101），而 avgdata.json 的键
+             * 按 export_unity 口径归一成不补零（savg101）。旧实现只查 $"savg{sid}"：图鉴传
+             * "10011" 无前导零所以一直正常；回忆传 "00101" 时 initBg/initBgm/actorAy/
+             * particleAy 全部落空（实机表现为主线剧情黑背景、无角色、无粒子）。两种形态都查。 */
+            if (scriptExtras.TryGetValue($"savg{sid}", out var se)) return se;
+            int n;
+            if (int.TryParse(sid, out n) && scriptExtras.TryGetValue($"savg{n}", out se)) return se;
+            return null;
+        }
 
         // scripts/savg*.json 的全量剧本号，升序（抽检时 N 顺序翻、B 随机跳）。
         // manifest.page_scripts 只有图鉴关联的 419 个，覆盖不到全量 2262。

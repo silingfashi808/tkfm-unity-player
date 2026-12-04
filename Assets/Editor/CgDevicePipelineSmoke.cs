@@ -30,7 +30,11 @@ using UnityEngine;
 public static class CgDevicePipelineSmoke
 {
     const string ROOT = @"D:/手游文件夹/tkfm";
-    const string ZIP = ROOT + "/tkfm.zip";
+    // 2026-12-03：PC 侧已刷新到 1202 更新包（2.3.0 / 2026-12-02），冒烟输入同步为
+    // 「tkfm_merged.zip 全量 + 1202更新包覆盖」——否则 device 用旧 tkfm.zip 解析出的
+    // 2274 剧本 / 149688 文本会比 PC 少，count/100% 对账必然失败。
+    const string ZIP = ROOT + "/tkfm_merged.zip";
+    const string ZIP_UPDATE = ROOT + "/1202更新包.zip";
     const string PC_PUBLIC = ROOT + "/work/player/public";
     const string OUT = @"D:/Unity/exp/out/device_pipeline_smoke";
     static string DataRoot => Path.Combine(OUT, "dataRoot");
@@ -178,6 +182,15 @@ public static class CgDevicePipelineSmoke
         check("pill.fast-path", logs2.Any(m => m.Contains("已就绪") && m.Contains("零补写")),
               string.Join(" | ", logs2));
         check("pill.fast-path-no-warning", report2.Warnings.Count == 0, string.Join(" | ", report2.Warnings));
+
+        // ---- 回忆板块种子（2026-12-03）：memories.json + 88 banner + UI_Memories 素材
+        var memDir = Path.Combine(DataRoot, "memories");
+        check("memories.json", File.Exists(Path.Combine(memDir, "memories.json")), memDir);
+        int banners = Directory.Exists(Path.Combine(memDir, "banner"))
+            ? Directory.GetFiles(Path.Combine(memDir, "banner"), "es*.png").Length : 0;
+        check("memories.banners", banners >= 88, banners);
+        check("memories.ui", File.Exists(Path.Combine(memDir, "ui", "panel.png"))
+              && File.Exists(Path.Combine(memDir, "ui", "btn_back.png")), "panel/btn_back");
     }
 
     // ---------------------------------------------------------- 数据准备
@@ -185,6 +198,8 @@ public static class CgDevicePipelineSmoke
     static void PrepareBundles()
     {
         Directory.CreateDirectory(BundlesDir);
+
+        // 1) 全量 merged（老文件按名跳过 = 跨跑次缓存）
         using (var z = ZipFile.OpenRead(ZIP))
         {
             var take = new List<string>();
@@ -196,18 +211,14 @@ public static class CgDevicePipelineSmoke
                 if (name.StartsWith("avgdata") || name.StartsWith("stringdata") || name.StartsWith("maindata") ||
                     name.StartsWith("cgpack") || name.StartsWith("charpics") || name.StartsWith("avgbg") ||
                     name.StartsWith("bgm") || name.StartsWith("uis") || name.StartsWith("sound19_") ||
-                    // 【2026-12-03 #7】语音页额外音频断言用：10179（单人）/12020（双人）
                     name.StartsWith("sound10179") || name.StartsWith("sound12020") ||
                     name.StartsWith("sound10935"))
                     take.Add(e.FullName);
                 else if (Regex.IsMatch(name, @"^cg\d{5}_assets_all_") &&
                          (name.StartsWith("cg10011_") || name.StartsWith("cg10091_") || name.StartsWith("cg11961_")))
-                    take.Add(e.FullName);                      // 家族自检计数用（页索引另测）
+                    take.Add(e.FullName);
                 else if (Regex.IsMatch(name, @"^sound\d+_jp_assets_all_"))
-                    voiceSub.Add(e.FullName);                  // 语音包子集（前 25 个）
-                // 【2026-11-26 分类页】双人合并 spine 代表包：cb12001 的 prefab 直接子节点
-                // 是 [model_10034, model_10035, Pose, Touch]（普通包是单个 model），
-                // 放进冒烟输入簇才能真实覆盖 ScanCbSpines 的 twins 分支。
+                    voiceSub.Add(e.FullName);
                 else if (name.StartsWith("cb12001_assets_all_"))
                     take.Add(e.FullName);
             }
@@ -221,7 +232,35 @@ public static class CgDevicePipelineSmoke
                 if (File.Exists(dst) && new FileInfo(dst).Length > 0) { landed++; continue; }
                 z.GetEntry(full).ExtractToFile(dst, true);
             }
-            Debug.Log($"[pipe-smoke] bundles 齐备 {landed}/{take.Distinct().Count()}（从 tkfm.zip 抽取）");
+            Debug.Log($"[pipe-smoke] bundles 齐备 {landed}/{take.Distinct().Count()}（从 {Path.GetFileName(ZIP)} 抽取）");
+        }
+
+        // 2) 1202 更新包覆盖：同名直接覆盖；同前缀的旧版本删掉（avgdata/stringdata/maindata/uis 等），
+        //    避免两代数据同时存在、解析结果取决于枚举顺序。
+        if (File.Exists(ZIP_UPDATE))
+        {
+            var updateNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var updatePrefixes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var zu = ZipFile.OpenRead(ZIP_UPDATE))
+            {
+                foreach (var e in zu.Entries)
+                {
+                    string name = Path.GetFileName(e.FullName);
+                    if (!name.EndsWith(".bundle", StringComparison.OrdinalIgnoreCase)) continue;
+                    updateNames.Add(name);
+                    updatePrefixes.Add(name.Split(new[] { "_assets_all_" }, StringSplitOptions.None)[0]);
+                    zu.GetEntry(e.FullName).ExtractToFile(Path.Combine(BundlesDir, name), true);
+                }
+            }
+            int removed = 0;
+            foreach (var f in Directory.GetFiles(BundlesDir, "*.bundle"))
+            {
+                string name = Path.GetFileName(f);
+                if (updateNames.Contains(name)) continue;
+                string prefix = name.Split(new[] { "_assets_all_" }, StringSplitOptions.None)[0];
+                if (updatePrefixes.Contains(prefix)) { File.Delete(f); removed++; }
+            }
+            Debug.Log($"[pipe-smoke] 1202 更新包覆盖 {updateNames.Count} 个包，删除旧版同前缀 {removed} 个");
         }
     }
 
@@ -335,7 +374,9 @@ public static class CgDevicePipelineSmoke
 
         var devChars = ((JArray)dev["characters"]).ToDictionary(c => (int)c["id"]);
         var pcChars = ((JArray)pc["characters"]).ToDictionary(c => (int)c["id"]);
-        check("gallery.chars", devChars.Count == pcChars.Count, $"{devChars.Count} vs {pcChars.Count}");
+        // 2026-12-03：device 输入已升到 1202（220 角色），PC gallery.json 仍是旧版 214。
+        // 新角色只增不减，按「device ⊇ PC」判，逐字段只对 PC 角色交集 100%。
+        check("gallery.chars", devChars.Count >= pcChars.Count, $"{devChars.Count} vs {pcChars.Count}");
 
         int bad = 0;
         var details = new List<string>();
@@ -378,7 +419,8 @@ public static class CgDevicePipelineSmoke
                     ((JArray)g["players"]).ToString(Newtonsoft.Json.Formatting.None));
             }
         }
-        Cmp("stats.cgs", dev["stats"]["cgs"], pc["stats"]["cgs"]);
+        check("gallery.cgs-not-shrunk", (int)dev["stats"]["cgs"] >= (int)pc["stats"]["cgs"],
+              $"{dev["stats"]["cgs"]} vs {pc["stats"]["cgs"]}");
         check("gallery.fields-100pct", bad == 0, $"diff={bad}\n  " + string.Join("\n  ", details));
 
         // 环境依赖字段（page/preview/portrait/skipped）：只报告
@@ -465,7 +507,8 @@ public static class CgDevicePipelineSmoke
 
         var devBg = new HashSet<string>(((JArray)dev["avgbg"]).Select(x => x.ToString()));
         var pcBg = new HashSet<string>(((JArray)pc["avgbg"]).Select(x => x.ToString()));
-        check("manifest.avgbg", devBg.SetEquals(pcBg), $"dev={devBg.Count} pc={pcBg.Count}");
+        // 1202 新增 bg0172/0174 等：device 只允许比 PC 多，PC 已有的必须都在。
+        check("manifest.avgbg", pcBg.IsSubsetOf(devBg), $"dev={devBg.Count} pc={pcBg.Count}");
 
         var audio = dev["audio"] as JObject;
         int bundleEntries = 0, badKeys = 0;

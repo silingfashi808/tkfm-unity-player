@@ -283,11 +283,16 @@ namespace TkfmPlayer
                 // ---- S11 P7 UI 素材就位（种子复制，见 CgUiSpriteExporter 头注：uis bundle
                 //      的内嵌 Sprite 用 Unity 运行时 API 读不到，C# 现场解析不可行）
                 yield return CgUiSpriteExporter.Export(dataRoot, report, log);
+
             }
             else if (scripts.Count == 0)
             {
                 report.Warnings.Add("无剧本/表数据：图鉴与 page_scripts 未生成");
             }
+
+            // ---- S12 回忆板块种子（memories.json + banner + UI_Memories 素材）
+            // 与图鉴/文本是否齐全无关：种子自身带数据，导入早期也能打开「回忆」。
+            yield return CgMemoriesSeedExporter.Export(dataRoot, report, log);
 
             SaveState(dataRoot, state);
         }
