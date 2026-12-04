@@ -213,13 +213,9 @@ namespace TkfmPlayer
 
         bool ScriptExists(string sid)
         {
-            if (string.IsNullOrEmpty(sid)) return false;
-            foreach (var r in new[] { data != null ? data.webPublic : null, data != null ? data.dataRoot : null })
-            {
-                if (string.IsNullOrEmpty(r)) continue;
-                if (File.Exists(Path.Combine(r, "scripts", "savg" + sid + ".json"))) return true;
-            }
-            return false;
+            if (string.IsNullOrEmpty(sid) || data == null) return false;
+            // CgData.ScriptPath 已做「补零/不补零」归一（见其注释），别再自己拼文件名
+            return data.HasScript(sid);
         }
 
         // ================================================================ UI 构建

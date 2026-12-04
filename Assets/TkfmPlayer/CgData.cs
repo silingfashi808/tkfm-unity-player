@@ -150,9 +150,11 @@ namespace TkfmPlayer
             catch { return null; }
         }
 
-        public void LoadManifest()
+        /// <param name="rootOverride">测试/直连用：指定数据根，不走 ResolveDataRoot 的候选链
+        /// （设备端布局冒烟要拿临时 dataRoot 验证"回忆索引 → scripts 文件"是否真能对上）。</param>
+        public void LoadManifest(string rootOverride = null)
         {
-            dataRoot = ResolveDataRoot();
+            dataRoot = string.IsNullOrEmpty(rootOverride) ? ResolveDataRoot() : rootOverride;
             string mp = Path.Combine(dataRoot, "manifest.json");
             man = JObject.Parse(File.ReadAllText(mp));
             // 【设备端管线 manifest】unity.web_public 可缺（原始数据导入形态）→ 直接平铺 dataRoot
@@ -362,7 +364,31 @@ namespace TkfmPlayer
                 foreach (var kv in pages) yield return kv.Key;
         }
 
-        public string ScriptPath(string scriptId) => Path.Combine(webPublic, "scripts", $"savg{scriptId}.json");
+        /* 【2026-12-04 回忆板块】剧本号有两套书写法，必须在**运行端**兜住：
+         *   · 回忆索引 memories.json 用游戏资产名的 5 位补零形态："00010"、"00101"、"58901"；
+         *   · 图鉴/页索引用的是不补零的 "10011"、"58901"；
+         *   · 设备端旧版管线落盘的是不补零文件 savg10.json，新版是补零 savg00010.json。
+         * 旧实现直接拼 $"savg{sid}.json"，于是设备端主线回忆全部 404（ScriptExists 被过滤光），
+         * 而图鉴因为 id 恒 ≥10000 一直正常 —— 这类"恰好对齐"的巧合不能当契约。
+         * 这里先按原样查，再按 int 归一试补零/不补零两种文件名。 */
+        public string ScriptPath(string scriptId)
+        {
+            var dir = Path.Combine(webPublic, "scripts");
+            string exact = Path.Combine(dir, $"savg{scriptId}.json");
+            if (File.Exists(exact)) return exact;
+            int n;
+            if (int.TryParse(scriptId, out n))
+            {
+                string p5 = Path.Combine(dir, $"savg{n:D5}.json");
+                if (File.Exists(p5)) return p5;
+                string pn = Path.Combine(dir, $"savg{n}.json");
+                if (File.Exists(pn)) return pn;
+            }
+            return exact;   // 都不存在：返回原样路径，让异常信息直接指到差的那个文件
+        }
+
+        /// <summary>剧本是否可播（回忆列表过滤用；与 ScriptPath 同一套归一规则）。</summary>
+        public bool HasScript(string scriptId) => !string.IsNullOrEmpty(scriptId) && File.Exists(ScriptPath(scriptId));
 
         public string AudioPath(string rel) => Path.Combine(webPublic, "audio", rel.Replace('/', Path.DirectorySeparatorChar));
 

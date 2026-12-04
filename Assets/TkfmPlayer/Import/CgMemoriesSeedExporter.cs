@@ -1,9 +1,14 @@
 // 设备端解析管线 · 「回忆」板块种子就位（2026-12-03）。
 //
-// 消费端契约（CgMemoriesUi）：
-//   dataRoot/memories.json                 主线 31 章 / 活动 87 个
+// 消费端契约（CgMemoriesUi.LoadData）：
+//   dataRoot/memories.json                 ★ 在**数据根根级**（与 PC 的 webPublic/memories.json 同构）
 //   dataRoot/memories/banner/esNNN.png     活动图鉴缩略图（512×128）
 //   dataRoot/memories/ui/*.png             UI_Memories 原版素材
+//
+// 【2026-12-04 修复】旧版把 memories.json 写进 dataRoot/memories/memories.json，而消费端只认
+// dataRoot/memories.json（resRoot = 含 memories.json 的根，banner/ui 再拼 memories/ 子目录）——
+// 于是"导入完成但回忆板块打开就是空的 / 日志 LastError=缺少 memories.json"。首版实机是靠
+// 手动投递（把 json 放在数据根）才通的，管线路径从没被真正走过。
 //
 // 为什么是"种子复制"：MemoriesStr（子剧情标题）是服务端表，包内没有；Memories_C / Stage_C /
 // StageStr / EventStr 的 C# 解析虽可做，但回忆索引本质是**静态编排**（哪些关/哪些活动/顺序/
@@ -37,7 +42,7 @@ namespace TkfmPlayer
             copied += Seed("UiSeed/memories_ui", uiDir, report, ref checkedFiles, ref missing);
             copied += Seed("MemoriesSeed/banner", bannerDir, report, ref checkedFiles, ref missing);
 
-            // memories.json 单独一条（资源名就叫 memories.json）
+            // memories.json 单独一条，落**数据根根级**（消费端契约，见文件头）
             var ta = Resources.Load<TextAsset>("MemoriesSeed/memories.json");
             if (ta == null)
             {
@@ -46,16 +51,24 @@ namespace TkfmPlayer
             }
             else
             {
-                string dst = Path.Combine(dir, "memories.json");
+                string dst = Path.Combine(dataRoot, "memories.json");
                 checkedFiles++;
                 byte[] bytes = ta.bytes;
-                if (!File.Exists(dst) || new FileInfo(dst).Length != bytes.Length)
+                /* 恒写（不做长度比对）：更新包里若带了旧版 memories.json，LandExtras 会先落地它，
+                 * 紧接着这里必须用 APK 内置种子盖回来 —— 否则"索引指向新剧本、旧索引缺条目"。
+                 * 240 KB 的写盘成本可以忽略。 */
                 {
                     string tmp = dst + ".tmp";
                     File.WriteAllBytes(tmp, bytes);
                     if (File.Exists(dst)) File.Delete(dst);
                     File.Move(tmp, dst);
                     copied++;
+                }
+                // 旧版错位落点（memories/memories.json）清掉，避免"到底读哪份"的歧义
+                string legacy = Path.Combine(dir, "memories.json");
+                if (File.Exists(legacy))
+                {
+                    try { File.Delete(legacy); } catch { }
                 }
             }
 

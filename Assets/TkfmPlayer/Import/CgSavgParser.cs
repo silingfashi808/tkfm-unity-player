@@ -42,7 +42,12 @@ namespace TkfmPlayer
         public int[] ActorNameClr = Array.Empty<int>();   // actorNameClrAy（dataVer>1，每 actor 名字色 BGR，0=无）
 
         public static string AssetIdOf(int sid) => "savg" + sid.ToString();
-        public static string FileNameOf(int sid) => "savg" + sid.ToString() + ".json";
+        /* 落盘文件名 = **5 位补零**（savg00010.json）。这是 PC 管线（work/player/public/scripts）
+         * 与游戏资产名（savgNNNNN）的既有口径，回忆板块的 memories.json 也按 5 位字符串引用剧本。
+         * 旧实现用不补零的 "savg" + sid，于是设备端管线产出的 savg10.json 与回忆索引里的
+         * "00010" 对不上（ScriptExists 全灭 → 主线 0 章），而图鉴的 10011/58901 恰好都是 5 位，
+         * 一直没暴露。avgdata.json 的键仍走 AssetIdOf（不补零，与 PC export 规范一致）。 */
+        public static string FileNameOf(int sid) => "savg" + sid.ToString("D5") + ".json";
         public static string PaddedNameOf(int sid) => "savg" + sid.ToString("D5");
     }
 

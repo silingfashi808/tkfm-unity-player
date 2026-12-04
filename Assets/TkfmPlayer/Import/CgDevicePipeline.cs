@@ -540,9 +540,13 @@ namespace TkfmPlayer
             if (files.Count == 0) yield break;
 
             string crcAll = HashOf(files.Select(f => f + ":" + Crc32File(Path.Combine(bundlesDir, f)).ToString("x8")));
+            string scriptsDir = Path.Combine(dataRoot, "scripts");
+            /* 【2026-12-04 回忆板块】skipWrite 多了"命名口径"这一条：旧版设备管线写的是不补零的
+             * savg10.json，而回忆索引（memories.json）按 5 位字符串引用剧本 → 文件对不上。
+             * 只按 avgdata CRC 跳过写盘的话，已导入过的设备根永远补不出 savg00010.json。
+             * 所以既有文件里只要有一个不是 5 位补零名，就重写一遍（并清理旧名，见下）。 */
             bool skipWrite = !opt.ForceRedo && crcAll == state.AvgdataCrc &&
-                             Directory.Exists(Path.Combine(dataRoot, "scripts")) &&
-                             Directory.GetFiles(Path.Combine(dataRoot, "scripts"), "savg*.json").Length > 0;
+                             IsAllPaddedScripts(scriptsDir);
 
             var collected = new Dictionary<int, byte[]>();      // sid（资产名） → bytes
             foreach (var f in files)
@@ -597,7 +601,13 @@ namespace TkfmPlayer
                         var dir = Path.Combine(dataRoot, "scripts");
                         Directory.CreateDirectory(dir);
                         if (!skipWrite)
+                        {
+                            // 旧版命名（savg10.json）先清掉：不删的话每次导入都会因"存在非补零名"
+                            // 重写全量，且运行端会同时看到两套同名剧本。
+                            int removed = RemoveLegacyScriptNames(dir);
+                            if (removed > 0) parseWarnings.Add($"scripts/ 清理旧命名文件 {removed} 个（改为 5 位补零）");
                             foreach (var s in parsed) CgSavgParser.WriteScriptJson(dir, s);
+                        }
                         WriteAvgdataJson(dataRoot, parsed);
                     }
                 }
@@ -614,6 +624,39 @@ namespace TkfmPlayer
             report.ScriptsWritten = skipWrite ? 0 : parsed.Count;
             state.AvgdataCrc = crcAll;
             log($"{TAG} savg 解析 {parsed.Count} 个（写盘 {report.ScriptsWritten}，头部 avgID≠资产名 {sidNameClash} 个）");
+        }
+
+        /// <summary>scripts/ 里是否全是 5 位补零命名（savgNNNNN.json）。任何一个是旧命名
+        /// （savg10.json）就返回 false → 本次导入重写全部剧本（见 FileNameOf 注释）。</summary>
+        static bool IsAllPaddedScripts(string dir)
+        {
+            if (!Directory.Exists(dir)) return false;
+            var files = Directory.GetFiles(dir, "savg*.json");
+            if (files.Length == 0) return false;
+            foreach (var f in files)
+                if (!IsPaddedScriptName(Path.GetFileNameWithoutExtension(f))) return false;
+            return true;
+        }
+
+        /// <summary>savgNNNNN（恰好 5 位数字）→ true。</summary>
+        static bool IsPaddedScriptName(string stem)
+        {
+            if (stem == null || stem.Length != 9 || !stem.StartsWith("savg", StringComparison.Ordinal))
+                return false;
+            for (int i = 4; i < 9; i++) if (stem[i] < '0' || stem[i] > '9') return false;
+            return true;
+        }
+
+        /// <summary>删掉 scripts/ 下旧命名的 savg*.json（不补零 / 位数不对）。只动本管线的产物。</summary>
+        static int RemoveLegacyScriptNames(string dir)
+        {
+            int n = 0;
+            foreach (var f in Directory.GetFiles(dir, "savg*.json"))
+            {
+                if (IsPaddedScriptName(Path.GetFileNameWithoutExtension(f))) continue;
+                try { File.Delete(f); n++; } catch { }
+            }
+            return n;
         }
 
         /// <summary>avgdata.json：{ "savg<id>": {initBg, initBgm, actors:[[cid,cloth]], particles:[effID]} }。

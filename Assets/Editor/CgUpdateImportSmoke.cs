@@ -81,6 +81,8 @@ public static class CgUpdateImportSmoke
             var textBytes = Encoding.UTF8.GetBytes("{\"1\":\"hi\"}");
             var galleryBytes = Encoding.UTF8.GetBytes("{\"chars\":[]}");
             var audioBytes = new byte[] { 1, 2, 3 };
+            var bannerBytes = new byte[] { 0x89, 0x50, 0x4e, 0x47, 9, 9 };
+            var memoriesBytes = Encoding.UTF8.GetBytes("{\"chapters\":[],\"events\":[]}");
             using (var zfs = File.Create(updZip))
             using (var z = new ZipArchive(zfs, ZipArchiveMode.Create))
             {
@@ -89,6 +91,10 @@ public static class CgUpdateImportSmoke
                 Put(z, "text/tc.json", textBytes);
                 Put(z, "gallery.json", galleryBytes);
                 Put(z, "audio/se1.mp3", audioBytes);
+                /* 【2026-12-04】回忆素材：白名单缺 memories/ 与根级 memories.json 时会被当垃圾
+                 * skip extra（设备端表现 = 导入成功但回忆没数据）。这里固定住这条落地路径。 */
+                Put(z, "memories/banner/es999.png", bannerBytes);
+                Put(z, "memories.json", memoriesBytes);
                 Put(z, "__MACOSX/junk", new byte[] { 9 });
                 Put(z, "bundles/readme.txt", new byte[] { 9 });   // bundles/ 只收 bundle
                 Put(z, "readme.txt", new byte[] { 9 });           // 根级散文件不落地
@@ -108,7 +114,11 @@ public static class CgUpdateImportSmoke
             Check("upd.ok", r1.Ok, r1.Error);
             Check("upd.added=1", r1.Added == 1, r1.Added);
             Check("upd.deleted=1", r1.Deleted == 1, r1.Deleted);
-            Check("upd.extras=3", r1.ExtrasLanded == 3, string.Join(",", r1.Extras));
+            Check("upd.extras=5", r1.ExtrasLanded == 5, string.Join(",", r1.Extras));
+            Check("upd.extras-memories",
+                  File.ReadAllBytes(Path.Combine(data, "memories", "banner", "es999.png")).SequenceEqual(bannerBytes)
+                  && File.ReadAllBytes(Path.Combine(data, "memories.json")).SequenceEqual(memoriesBytes),
+                  "memories/banner/es999.png + memories.json（回忆素材不在白名单时会被 skip extra）");
             Check("upd.extras-scripts",
                   File.ReadAllBytes(Path.Combine(data, "scripts", "savg88888.json")).SequenceEqual(scriptBytes),
                   "scripts/savg88888.json");

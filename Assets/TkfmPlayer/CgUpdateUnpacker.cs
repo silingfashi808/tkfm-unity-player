@@ -70,12 +70,15 @@ namespace TkfmPlayer
 
         // playerdata 布局里已知的落点名：extras 只往这些位置写，其余条目（打包器杂物、
         // 根级散文件）跳过不落地 —— 「存到对应位置」的口径，不是"什么都拷"。
+        /* memories：回忆板块的索引 + banner + UI 素材（CgMemoriesSeedExporter 的落点）。
+         * 【2026-12-04】不在白名单时，用户拿"增量包 / 带 memories 的 playerdata 增量"导入会被
+         * 当成垃圾文件 skip extra 丢掉 —— 表现就是"导入成功但回忆没数据"。 */
         static readonly HashSet<string> KnownTopDirs =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            { "bundles", "scripts", "text", "audio", "gallery", "avgbg", "alpha_png", "ui", "particles" };
+            { "bundles", "scripts", "text", "audio", "gallery", "avgbg", "alpha_png", "ui", "particles", "memories" };
         static readonly HashSet<string> KnownRootFiles =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            { "manifest.json", "gallery.json", "avgdata.json", "bundle_index.json", "filelistdata.txt" };
+            { "manifest.json", "gallery.json", "avgdata.json", "bundle_index.json", "filelistdata.txt", "memories.json" };
 
         /* 【2026-12-01】这两个根级 JSON 是**派生元数据**：设备管线每次运行都会按当前 bundles 重算
          * （gallery.json = P2/P4，avgdata.json = P1）。更新包里若带了它们，多半是打包那一刻的

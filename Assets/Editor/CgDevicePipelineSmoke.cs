@@ -184,13 +184,55 @@ public static class CgDevicePipelineSmoke
         check("pill.fast-path-no-warning", report2.Warnings.Count == 0, string.Join(" | ", report2.Warnings));
 
         // ---- 回忆板块种子（2026-12-03）：memories.json + 88 banner + UI_Memories 素材
+        // 【2026-12-04 修正断言】memories.json 的契约位置是**数据根根级**（消费端 CgMemoriesUi
+        // 以"含 memories.json 的根"为 resRoot，banner/ui 再拼 memories/ 子目录）。旧断言跟着
+        // 实现写成了 memories/memories.json，于是实现落错位置时测试照样全绿 —— 设备端表现却是
+        // "导入完成，回忆板块空白"。
         var memDir = Path.Combine(DataRoot, "memories");
-        check("memories.json", File.Exists(Path.Combine(memDir, "memories.json")), memDir);
+        check("memories.json", File.Exists(Path.Combine(DataRoot, "memories.json")), DataRoot);
+        check("memories.json-not-in-subdir", !File.Exists(Path.Combine(memDir, "memories.json")), memDir);
         int banners = Directory.Exists(Path.Combine(memDir, "banner"))
             ? Directory.GetFiles(Path.Combine(memDir, "banner"), "es*.png").Length : 0;
         check("memories.banners", banners >= 88, banners);
         check("memories.ui", File.Exists(Path.Combine(memDir, "ui", "panel.png"))
               && File.Exists(Path.Combine(memDir, "ui", "btn_back.png")), "panel/btn_back");
+
+        // ---- 剧本命名口径 + 回忆索引可解析（2026-12-04）
+        // 这两条是设备端首装/导入后"回忆点进去能播"的真正前置条件：
+        //   ① scripts/ 必须是 5 位补零名（与 memories.json 的 "00010" 同形）；
+        //   ② memories.json 里每一条剧本引用都必须能在 scripts/ 找到文件。
+        var scriptFiles = Directory.GetFiles(Path.Combine(DataRoot, "scripts"), "savg*.json");
+        int notPadded = scriptFiles.Count(f =>
+        {
+            string stem = Path.GetFileNameWithoutExtension(f);
+            return stem.Length != 9;
+        });
+        check("scripts.padded-names", notPadded == 0,
+              $"非 5 位补零命名 {notPadded} / {scriptFiles.Length} 例:"
+              + string.Join(",", scriptFiles.Where(f => Path.GetFileNameWithoutExtension(f).Length != 9)
+                                            .Take(3).Select(Path.GetFileName)));
+
+        var mdata = new CgData();
+        mdata.LoadManifest(DataRoot);
+        var mjo = JObject.Parse(File.ReadAllText(Path.Combine(DataRoot, "memories.json")));
+        var refMissing = new List<string>();
+        int refTotal = 0;
+        foreach (var ch in mjo["chapters"] as JArray ?? new JArray())
+            foreach (var st in ch["stages"] as JArray ?? new JArray())
+                foreach (var x in st["scripts"] as JArray ?? new JArray())
+                {
+                    refTotal++;
+                    if (!mdata.HasScript(x.ToString())) refMissing.Add(x.ToString());
+                }
+        foreach (var ev in mjo["events"] as JArray ?? new JArray())
+            foreach (var sb in ev["subs"] as JArray ?? new JArray())
+                foreach (var x in sb["scripts"] as JArray ?? new JArray())
+                {
+                    refTotal++;
+                    if (!mdata.HasScript(x.ToString())) refMissing.Add(x.ToString());
+                }
+        check("memories.script-refs", refTotal > 1500 && refMissing.Count == 0,
+              $"引用 {refTotal} 条，缺文件 {refMissing.Count} 例:{string.Join(",", refMissing.Take(5))}");
     }
 
     // ---------------------------------------------------------- 数据准备
