@@ -36,7 +36,7 @@ namespace TkfmPlayer
         static readonly Color TextColor = new Color(0.188f, 0.188f, 0.188f, 1f);    // #303030
         static readonly Color SubColor = new Color(0.357f, 0.341f, 0.478f, 1f);     // #5B577A
         static readonly Color DimColor = new Color(0.55f, 0.54f, 0.63f, 1f);
-        static readonly Color RowBg = new Color(1f, 1f, 1f, 1f);
+        static readonly Color RowBg = new Color(0.985f, 0.985f, 0.99f, 1f);
         static readonly Color RowBgAlt = new Color(0.945f, 0.941f, 0.965f, 1f);
 
         public bool Visible { get; private set; }
@@ -88,13 +88,27 @@ namespace TkfmPlayer
         bool headless;
 
         GameObject canvasGo, rootGo, panelGo, contentGo;
-        RectTransform contentRt;
+        RectTransform contentRt, scrollHandleRt, scrollTrackRt;
         ScrollRect scroll;
         Text titleText, hintText;
         GameObject backGo;
         Button tabMain, tabEvent;
         Image tabMainBg, tabEventBg;
         Text tabMainText, tabEventText;
+        Image tabMainLine, tabEventLine, tabMainIcon, tabEventIcon;
+
+        /* 背景飘浮光点（≈ UI_Memories/ImgBG/Effect 的 Sparkle 粒子）：
+         * 游戏是 ParticleSystem（Ball_Blur_02 / Dust_001，寿命 2~7s、速率 1~4/s）；
+         * UI 层这里用 9 个软光球 Image 做上浮 + 横向漂移 + 透明度呼吸，观感等价且零渲染管线改动。 */
+        sealed class Sparkle
+        {
+            public RectTransform rt;
+            public Image img;
+            public Vector2 baseUv;
+            public float speed, phase, drift;
+        }
+        readonly List<Sparkle> sparkles = new List<Sparkle>();
+        float sparkleClock;
 
         // 数据
         sealed class StageRow { public int id; public string no, name; public List<string> scripts = new List<string>(); }
@@ -238,44 +252,93 @@ namespace TkfmPlayer
             rootGo.transform.SetParent(canvasGo.transform, false);
             Stretch((RectTransform)rootGo.transform);
 
-            var bg = Panel("Backdrop", rootGo.transform, new Color(0.10f, 0.08f, 0.13f, 1f));
-            Stretch((RectTransform)bg.transform);
+            /* 背景（2026-12-04 对齐游戏 UI_Memories 截图）：
+             * 真值 = bg1002（avgbg2 bundle，1024×2048）+ 全屏黑幕 α=0.502（Background/Shadow）。
+             * 已由 work/tmp/probe_imgbg.py 反查到并合成好 memories/ui/bg.png（1080×1920，
+             * cover 裁切 + 线性空间压暗）；这里直接铺，Image.color 必须置白（颜色是乘法）。
+             * 动态部分（ImgBG/Effect 的 Sparkle/Glass 粒子）见下面 BuildSparkles：
+             * 原图是静态场景，飘浮光点是 ParticleSystem，这里用少量 UI Image 近似。 */
+            var backdrop = Panel("Backdrop", rootGo.transform, new Color(0.07f, 0.06f, 0.12f, 1f));
+            Stretch((RectTransform)backdrop.transform);
+            var backdropImg = backdrop.GetComponent<Image>();
+            var bgSp = UiSprite("bg", "ui_bak_panel.png", Vector4.zero);
+            if (bgSp != null)
+            {
+                backdropImg.sprite = bgSp;
+                backdropImg.color = Color.white;   // Image.color 是乘法：不置白会把背景图染成近黑
+                backdropImg.type = Image.Type.Simple;
+            }
+            /* 暗角层：游戏 Background/Shadow = UIBak_021（340×340，border 四边 169 = 一半），
+             * 9-slice 拉伸后是「四角深、中心淡」的暗角（不是均匀黑幕 —— §十一 早期把它当均匀
+             * α=0.502 算，导致底图被整体压暗两次）。这里照抄游戏：同素材 + Sliced + 半透明黑。
+             * 169/340 在 1220 设计宽下占 13.8%，按 720 参考宽缩放 → 显示宽 200（border≈99）。 */
+            var shadeGo = Panel("Shadow", rootGo.transform, new Color(0f, 0f, 0f, 0.30f));
+            Stretch((RectTransform)shadeGo.transform);
+            var shadeImg = shadeGo.GetComponent<Image>();
+            var shadeSp = UiSprite("shadow", "shadow.png", new Vector4(169, 169, 169, 169));
+            if (shadeSp != null)
+            {
+                shadeImg.sprite = shadeSp;
+                shadeImg.type = Image.Type.Sliced;
+                SliceTo(shadeImg, 200f, 200f);
+            }
+            shadeImg.raycastTarget = false;
 
-            panelGo = Panel("Panel", rootGo.transform, Color.white);
+            BuildSparkles(rootGo.transform);
+
+            /* 内容容器保留 664×1430（≈92% 屏宽，与截图里 banner/按钮的边距一致），
+             * 但不再画白面板 —— 面板底色透明，让背景图透出来。 */
+            panelGo = Panel("Panel", rootGo.transform, new Color(0, 0, 0, 0));
             var prt = (RectTransform)panelGo.transform;
             prt.anchorMin = prt.anchorMax = prt.pivot = new Vector2(0.5f, 0.5f);
             prt.sizeDelta = new Vector2(PanelW, PanelH);
-            var pimg = panelGo.GetComponent<Image>();
-            pimg.sprite = UiSprite("panel", "ui_bak_panel.png", new Vector4(123, 123, 123, 123));
-            pimg.type = Image.Type.Sliced;
-            SliceTo(pimg, 1142f, 2060f);
+            panelGo.GetComponent<Image>().raycastTarget = false;
 
             backGo = MakeButton("Back", panelGo.transform, UiSprite("btn_back", "btn_back.png", Vector4.zero),
                                 new Color(1, 1, 1, 1), "", 26, TitleColor,
                                 new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 1),
-                                new Vector2(132, 58), new Vector2(18, -16), PressBack, true);
+                                new Vector2(132, 58), new Vector2(10, -18), PressBack, true);
 
-            titleText = NewText("Title", panelGo.transform, font, TitleFont, TitleColor, TextAnchor.MiddleCenter);
-            titleText.fontStyle = FontStyle.Bold;
-            Anchor((RectTransform)titleText.transform, new Vector2(0.5f, 1), new Vector2(0.5f, 1),
-                   new Vector2(0.5f, 1), new Vector2(420, 64), new Vector2(0, -12));
-            titleText.text = "回忆";
+            // 页签：调教/活动（游戏原版在顶部，图标 + 文字 + 选中态下划线）
+            tabMain = MakeTab("TabMain", "主线", -132, 0);
+            tabEvent = MakeTab("TabEvent", "活动", 132, 1);
 
-            // 两个页签（游戏是底部 調教/活動；这里放标题下方，保持首页按钮的蓝丝带风格）
-            tabMain = MakeTab("TabMain", "主线剧情", -154, 0);
-            tabEvent = MakeTab("TabEvent", "活动剧情", 154, 1);
+            // 标题条（EventTitle / UIBak_024）：细边框半透明深条，文字浮在上面
+            var titleBarGo = Panel("TitleBar", panelGo.transform, new Color(1, 1, 1, 1));
+            var tbrt = (RectTransform)titleBarGo.transform;
+            tbrt.anchorMin = new Vector2(0, 1); tbrt.anchorMax = new Vector2(1, 1); tbrt.pivot = new Vector2(0.5f, 1);
+            tbrt.offsetMin = new Vector2(14, 0); tbrt.offsetMax = new Vector2(-14, 0);
+            tbrt.sizeDelta = new Vector2(-28, 62);
+            tbrt.anchoredPosition = new Vector2(0, -216);
+            var titleBg = titleBarGo.GetComponent<Image>();
+            /* 截图里的标题条是「半透明深底 + 上下 1px 细亮边」的直线条；
+             * UIBak_024 是八角形边框图，9-slice 拉长后边缘会呈弧线（不像），所以这里改成
+             * 纯色底 + 程序化 hairline（下面两条 Edge）。 */
+            titleBg.sprite = null;
+            titleBg.color = new Color(0.05f, 0.05f, 0.10f, 0.42f);
+            titleBg.raycastTarget = false;
+            AddHairline(titleBarGo.transform, true);
+            AddHairline(titleBarGo.transform, false);
+
+            titleText = NewText("Title", titleBarGo.transform, font, 30, Color.white, TextAnchor.MiddleCenter);
+            titleText.fontStyle = FontStyle.Normal;
+            Stretch((RectTransform)titleText.transform);
+            ((RectTransform)titleText.transform).offsetMin = new Vector2(16, 0);
+            ((RectTransform)titleText.transform).offsetMax = new Vector2(-16, 0);
+            titleText.text = "主线回忆";
 
             hintText = NewText("Hint", panelGo.transform, font, 22, DimColor, TextAnchor.MiddleCenter);
             Anchor((RectTransform)hintText.transform, new Vector2(0.5f, 0), new Vector2(0.5f, 0),
                    new Vector2(0.5f, 0), new Vector2(560, 40), new Vector2(0, 26));
             hintText.text = "";
+            hintText.gameObject.SetActive(false);   // 截图版式无底部提示行
 
             // 列表容器（ScrollRect + 单层 VerticalLayoutGroup）
             var scrollGo = new GameObject("Scroll", typeof(RectTransform), typeof(ScrollRect));
             scrollGo.transform.SetParent(panelGo.transform, false);
             var srt = (RectTransform)scrollGo.transform;
             srt.anchorMin = new Vector2(0, 0); srt.anchorMax = new Vector2(1, 1);
-            srt.offsetMin = new Vector2(28, 60); srt.offsetMax = new Vector2(-28, -168);
+            srt.offsetMin = new Vector2(18, 26); srt.offsetMax = new Vector2(-18, -292);
             scroll = scrollGo.GetComponent<ScrollRect>();
             var viewport = Panel("Viewport", scrollGo.transform, new Color(0, 0, 0, 0));
             var vrt = (RectTransform)viewport.transform;
@@ -288,7 +351,7 @@ namespace TkfmPlayer
             contentRt.pivot = new Vector2(0.5f, 1); contentRt.sizeDelta = new Vector2(0, 0);
             contentRt.anchoredPosition = Vector2.zero;
             var vlg = contentGo.GetComponent<VerticalLayoutGroup>();
-            vlg.padding = new RectOffset(0, 0, 4, 24);
+            vlg.padding = new RectOffset(0, 0, 10, 28);
             vlg.spacing = 12;
             vlg.childAlignment = TextAnchor.UpperCenter;
             vlg.childControlWidth = true; vlg.childForceExpandWidth = true;
@@ -299,48 +362,171 @@ namespace TkfmPlayer
             scroll.movementType = ScrollRect.MovementType.Elastic;
             scroll.scrollSensitivity = 40;
 
+            // 右侧细滚动条（截图 UI_Memories 的 Scrollbar Vertical：10 宽，轨道 + 白色把手）
+            var trackGo = Panel("ScrollTrack", panelGo.transform, new Color(1, 1, 1, 0.10f));
+            scrollTrackRt = (RectTransform)trackGo.transform;
+            scrollTrackRt.anchorMin = new Vector2(1, 0); scrollTrackRt.anchorMax = new Vector2(1, 1);
+            scrollTrackRt.pivot = new Vector2(1, 1);
+            scrollTrackRt.sizeDelta = new Vector2(5, -318);
+            scrollTrackRt.anchoredPosition = new Vector2(-6, -292);
+            trackGo.GetComponent<Image>().raycastTarget = false;
+
+            var handleGo = Panel("Handle", scrollTrackRt, new Color(1, 1, 1, 0.75f));
+            scrollHandleRt = (RectTransform)handleGo.transform;
+            scrollHandleRt.anchorMin = new Vector2(0.5f, 1); scrollHandleRt.anchorMax = new Vector2(0.5f, 1);
+            scrollHandleRt.pivot = new Vector2(0.5f, 1);
+            scrollHandleRt.sizeDelta = new Vector2(5, 120);
+            scrollHandleRt.anchoredPosition = Vector2.zero;
+            handleGo.GetComponent<Image>().raycastTarget = false;
+
             if (chapters.Count > 0) BuildMainList();
             else { BuildEmpty(); }
             SetTabVisual();
         }
 
+        /// <summary>背景飘浮光点（资源 = memories/ui/sparkle_soft.png：由 Sparkle__Ball_Blur_02 的
+        /// 亮度转成「白 RGB + 亮度做 alpha」，原图 alpha 全区 255，直接画是灰方块）。</summary>
+        void BuildSparkles(Transform parent)
+        {
+            var sp = UiSprite("sparkle_soft", "ui_bak_panel.png", Vector4.zero);
+            if (sp == null || parent == null) return;
+            var rnd = new System.Random(20261204);
+            for (int i = 0; i < 9; i++)
+            {
+                var go = new GameObject("Sparkle" + i, typeof(RectTransform), typeof(Image));
+                go.transform.SetParent(parent, false);
+                var rt = (RectTransform)go.transform;
+                float ux = 0.06f + (float)rnd.NextDouble() * 0.88f;
+                float uy = 0.06f + (float)rnd.NextDouble() * 0.88f;
+                rt.anchorMin = rt.anchorMax = new Vector2(ux, uy);
+                rt.pivot = new Vector2(0.5f, 0.5f);
+                float size = 16f + (float)rnd.NextDouble() * 34f;
+                rt.sizeDelta = new Vector2(size, size);
+                var img = go.GetComponent<Image>();
+                img.sprite = sp;
+                img.raycastTarget = false;
+                img.color = new Color(0.92f, 0.95f, 1f, 0.28f + (float)rnd.NextDouble() * 0.3f);
+                sparkles.Add(new Sparkle
+                {
+                    rt = rt, img = img, baseUv = new Vector2(ux, uy),
+                    speed = 0.010f + (float)rnd.NextDouble() * 0.018f,   // 归一高度/秒（≈16~45 px/s）
+                    phase = (float)rnd.NextDouble() * 6.283f,
+                    drift = 4f + (float)rnd.NextDouble() * 9f,
+                });
+            }
+        }
+
+        /// <summary>滚动条把手跟随（不用 Scrollbar 组件：内容高度是运行时布局算出来的）。</summary>
+        void Update()
+        {
+            if (!Visible) return;
+            TickSparkles();
+            TickScrollHandle();
+        }
+
+        void TickSparkles()
+        {
+            if (sparkles.Count == 0) return;
+            sparkleClock += Time.unscaledDeltaTime;
+            for (int i = 0; i < sparkles.Count; i++)
+            {
+                var s = sparkles[i];
+                if (s.rt == null) continue;
+                // 竖向上浮循环（anchor 归一，不依赖像素高度）；横向正弦漂移
+                float uy = Mathf.Repeat(s.baseUv.y + sparkleClock * s.speed, 1f);
+                float ux = s.baseUv.x + Mathf.Sin(sparkleClock * 0.35f + s.phase) * (s.drift / 1000f);
+                s.rt.anchorMin = s.rt.anchorMax = new Vector2(
+                    Mathf.Clamp01(ux), 0.04f + uy * 0.92f);
+                var c = s.img.color;
+                c.a = 0.18f + 0.30f * (0.5f + 0.5f * Mathf.Sin(sparkleClock * 0.8f + s.phase * 1.7f));
+                s.img.color = c;
+            }
+        }
+
+        void TickScrollHandle()
+        {
+            if (scroll == null || scrollHandleRt == null || scrollTrackRt == null) return;
+            float viewH = scroll.viewport != null ? scroll.viewport.rect.height : 0f;
+            float contentH = contentRt != null ? contentRt.rect.height : 0f;
+            if (viewH <= 1f || contentH <= viewH + 1f)
+            {
+                if (scrollHandleRt.gameObject.activeSelf) scrollHandleRt.gameObject.SetActive(false);
+                return;
+            }
+            if (!scrollHandleRt.gameObject.activeSelf) scrollHandleRt.gameObject.SetActive(true);
+            float trackH = scrollTrackRt.rect.height;
+            float h = Mathf.Max(60f, trackH * viewH / contentH);
+            scrollHandleRt.sizeDelta = new Vector2(scrollHandleRt.sizeDelta.x, h);
+            float t = 1f - Mathf.Clamp01(scroll.verticalNormalizedPosition);
+            scrollHandleRt.anchoredPosition = new Vector2(0, -(trackH - h) * t);
+        }
+
+        /// <summary>水平细线（标题条上/下边框，游戏 UIBak_024 的直线边）。</summary>
+        void AddHairline(Transform parent, bool top)
+        {
+            var go = Panel("Edge", parent, new Color(1f, 1f, 1f, 0.55f));
+            var rt = (RectTransform)go.transform;
+            float a = top ? 1f : 0f;
+            rt.anchorMin = new Vector2(0, a); rt.anchorMax = new Vector2(1, a);
+            rt.pivot = new Vector2(0.5f, a);
+            rt.sizeDelta = new Vector2(0, 1.2f);
+            rt.anchoredPosition = Vector2.zero;
+            go.GetComponent<Image>().raycastTarget = false;
+        }
+
         Button MakeTab(string name, string label, float x, int idx)
         {
-            var go = Panel(name, panelGo.transform, Color.white);
+            var go = Panel(name, panelGo.transform, new Color(1, 1, 1, 0));
             var rt = (RectTransform)go.transform;
             rt.anchorMin = rt.anchorMax = rt.pivot = new Vector2(0.5f, 1);
-            rt.sizeDelta = new Vector2(292, 84);
-            rt.anchoredPosition = new Vector2(x, -84);
+            rt.sizeDelta = new Vector2(264, 104);
+            rt.anchoredPosition = new Vector2(x, -96);
             var img = go.GetComponent<Image>();
             var btn = go.AddComponent<Button>();
             btn.targetGraphic = img;
             btn.onClick.AddListener(() => SwitchTab(idx));
-            var t = NewText("Text", go.transform, font, TabFont, TitleColor, TextAnchor.MiddleCenter);
-            t.fontStyle = FontStyle.Bold;
+
+            var iconGo = new GameObject("Icon", typeof(RectTransform), typeof(Image));
+            iconGo.transform.SetParent(go.transform, false);
+            var irt = (RectTransform)iconGo.transform;
+            irt.anchorMin = irt.anchorMax = irt.pivot = new Vector2(0.5f, 1);
+            irt.sizeDelta = new Vector2(46, 44);
+            irt.anchoredPosition = new Vector2(0, -2);
+            var icon = iconGo.GetComponent<Image>();
+            var iconSp = UiSprite("tab_icon", "ui_bak_panel.png", Vector4.zero);
+            if (iconSp != null) { icon.sprite = iconSp; icon.preserveAspect = true; }
+            icon.raycastTarget = false;
+
+            var t = NewText("Text", go.transform, font, 27, Color.white, TextAnchor.MiddleCenter);
+            Anchor((RectTransform)t.transform, new Vector2(0.5f, 0), new Vector2(0.5f, 0),
+                   new Vector2(0.5f, 0), new Vector2(220, 40), new Vector2(0, 18));
             t.text = label;
-            Stretch((RectTransform)t.transform);
-            if (idx == 0) { tabMainBg = img; tabMainText = t; }
-            else { tabEventBg = img; tabEventText = t; }
+            t.fontStyle = FontStyle.Bold;
+
+            var lineGo = Panel("Line", go.transform, new Color(1, 1, 1, 0.9f));
+            var lrt = (RectTransform)lineGo.transform;
+            lrt.anchorMin = lrt.anchorMax = lrt.pivot = new Vector2(0.5f, 0);
+            lrt.sizeDelta = new Vector2(150, 3);
+            lrt.anchoredPosition = new Vector2(0, 4);
+            lineGo.GetComponent<Image>().raycastTarget = false;
+
+            if (idx == 0) { tabMainBg = img; tabMainText = t; tabMainIcon = icon; tabMainLine = lineGo.GetComponent<Image>(); }
+            else { tabEventBg = img; tabEventText = t; tabEventIcon = icon; tabEventLine = lineGo.GetComponent<Image>(); }
             return btn;
         }
 
         void SetTabVisual()
         {
             if (tabMainBg == null) return;
-            var on = UiSprite("tab_on", "ui_btn_apply.png", Vector4.zero);
-            var off = UiSprite("tab_off", "ui_bak_row.png", new Vector4(23, 23, 23, 23));
             bool main = NowTab == 0;
-            var offTint = new Color(0.925f, 0.914f, 0.973f, 1f);
-            tabMainBg.sprite = main ? on : off;
-            tabMainBg.type = main ? Image.Type.Simple : Image.Type.Sliced;
-            tabMainBg.color = main ? Color.white : offTint;
-            if (!main) SliceTo(tabMainBg, 48, 48);
-            tabEventBg.sprite = main ? off : on;
-            tabEventBg.type = main ? Image.Type.Sliced : Image.Type.Simple;
-            tabEventBg.color = main ? offTint : Color.white;
-            if (main) SliceTo(tabEventBg, 48, 48);
-            tabMainText.color = main ? TextColor : SubColor;
-            tabEventText.color = main ? SubColor : TextColor;
+            var onIcon = new Color(0.80f, 0.74f, 1f, 1f);
+            var offIcon = new Color(1f, 1f, 1f, 0.35f);
+            tabMainIcon.color = main ? onIcon : offIcon;
+            tabEventIcon.color = main ? offIcon : onIcon;
+            tabMainText.color = main ? Color.white : new Color(1f, 1f, 1f, 0.55f);
+            tabEventText.color = main ? new Color(1f, 1f, 1f, 0.55f) : Color.white;
+            if (tabMainLine != null) tabMainLine.gameObject.SetActive(main);
+            if (tabEventLine != null) tabEventLine.gameObject.SetActive(!main);
         }
 
         // ================================================================ 视图
@@ -365,7 +551,7 @@ namespace TkfmPlayer
         void ResetView()
         {
             NowView = 0; NowTab = 0; selChapter = selEvent = -1;
-            if (titleText != null) titleText.text = "回忆";
+            if (titleText != null) titleText.text = "主线回忆";
             BuildMainList();
             SetTabVisual();
         }
@@ -377,7 +563,7 @@ namespace TkfmPlayer
             if (NowView != 0)
             {
                 NowView = 0; selChapter = selEvent = -1;
-                if (titleText != null) titleText.text = "回忆";
+                if (titleText != null) titleText.text = NowTab == 0 ? "主线回忆" : "活动回忆";
                 if (NowTab == 0) BuildMainList(); else BuildEventList();
                 SetTabVisual();
                 return;
@@ -391,7 +577,7 @@ namespace TkfmPlayer
             if (headless) return;
             if (idx == NowTab && NowView == 0) return;
             NowTab = idx; NowView = 0; selChapter = selEvent = -1;
-            if (titleText != null) titleText.text = "回忆";
+            if (titleText != null) titleText.text = idx == 0 ? "主线回忆" : "活动回忆";
             if (idx == 0) BuildMainList(); else BuildEventList();
             SetTabVisual();
         }
@@ -410,10 +596,10 @@ namespace TkfmPlayer
         {
             ClearList();
             var row = ListRow(120, RowBg);
-            var t = NewText("Text", row.transform, font, 24, SubColor, TextAnchor.MiddleCenter);
+            var t = NewText("Text", row.transform, font, 24, TitleColor, TextAnchor.MiddleCenter);
             Stretch((RectTransform)t.transform);
             t.text = string.IsNullOrEmpty(LastError) ? "没有可播放的剧情" : LastError;
-            hintText.text = "";
+            if (hintText != null) hintText.text = "";
         }
 
         void BuildMainList()
@@ -423,19 +609,19 @@ namespace TkfmPlayer
             {
                 var ch = chapters[i];
                 int idx = i;
-                var row = ListRow(112, i % 2 == 0 ? RowBg : RowBgAlt);
+                var row = ListRow(96, RowBg);
                 var no = NewText("No", row.transform, font, 22, SubColor, TextAnchor.MiddleLeft);
-                Anchor((RectTransform)no.transform, new Vector2(0, 1), new Vector2(0, 1),
-                       new Vector2(0, 1), new Vector2(140, 40), new Vector2(22, -12));
+                Anchor((RectTransform)no.transform, new Vector2(0, 0.5f), new Vector2(0, 0.5f),
+                       new Vector2(0, 0.5f), new Vector2(120, 40), new Vector2(22, 0));
                 no.text = ch.no;
-                var nm = NewText("Name", row.transform, font, 30, TextColor, TextAnchor.MiddleLeft);
+                var nm = NewText("Name", row.transform, font, 28, TitleColor, TextAnchor.MiddleLeft);
                 nm.fontStyle = FontStyle.Bold;
-                Anchor((RectTransform)nm.transform, new Vector2(0, 0), new Vector2(1, 0),
-                       new Vector2(0, 0), new Vector2(-150, 52), new Vector2(22, 16));
+                Anchor((RectTransform)nm.transform, new Vector2(0, 0.5f), new Vector2(1, 0.5f),
+                       new Vector2(0, 0.5f), new Vector2(-260, 44), new Vector2(126, 0));
                 nm.text = ch.name;
-                var cnt = NewText("Count", row.transform, font, 22, DimColor, TextAnchor.MiddleRight);
+                var cnt = NewText("Count", row.transform, font, 20, SubColor, TextAnchor.MiddleRight);
                 Anchor((RectTransform)cnt.transform, new Vector2(1, 0.5f), new Vector2(1, 0.5f),
-                       new Vector2(1, 0.5f), new Vector2(120, 40), new Vector2(-18, 0));
+                       new Vector2(1, 0.5f), new Vector2(120, 40), new Vector2(-26, 0));
                 cnt.text = ch.stages.Count + " 关";
                 var b = row.AddComponent<Button>();
                 b.targetGraphic = row.GetComponent<Image>();
@@ -443,7 +629,7 @@ namespace TkfmPlayer
                 rowLabels.Add(ch.no + " " + ch.name);
                 rowCount++;
             }
-            hintText.text = $"共 {chapters.Count} 章 · 选择章节查看关卡";
+            if (hintText != null) hintText.text = $"共 {chapters.Count} 章 · 选择章节查看关卡";
         }
 
         void OpenChapter(int idx)
@@ -459,30 +645,22 @@ namespace TkfmPlayer
         void BuildStageList(ChapterRow ch)
         {
             ClearList();
-            var head = ListRow(84, new Color(0.925f, 0.918f, 0.965f, 1f));
-            var ht = NewText("Text", head.transform, font, 26, TitleColor, TextAnchor.MiddleLeft);
-            Stretch((RectTransform)ht.transform);
-            ((RectTransform)ht.transform).offsetMin = new Vector2(20, 0);
-            ht.text = ch.no + "　" + ch.name;
-            ht.fontStyle = FontStyle.Bold;
-            head.GetComponent<Image>().raycastTarget = false;
-
             for (int i = 0; i < ch.stages.Count; i++)
             {
                 var st = ch.stages[i];
-                var row = ListRow(96, i % 2 == 0 ? RowBg : RowBgAlt);
-                var no = NewText("No", row.transform, font, 24, TitleColor, TextAnchor.MiddleLeft);
+                var row = ListRow(92, RowBg);
+                var no = NewText("No", row.transform, font, 23, SubColor, TextAnchor.MiddleLeft);
                 no.fontStyle = FontStyle.Bold;
                 Anchor((RectTransform)no.transform, new Vector2(0, 0.5f), new Vector2(0, 0.5f),
-                       new Vector2(0, 0.5f), new Vector2(96, 40), new Vector2(18, 0));
+                       new Vector2(0, 0.5f), new Vector2(110, 40), new Vector2(20, 0));
                 no.text = st.no;
-                var nm = NewText("Name", row.transform, font, 26, TextColor, TextAnchor.MiddleLeft);
+                var nm = NewText("Name", row.transform, font, 26, TitleColor, TextAnchor.MiddleLeft);
                 Anchor((RectTransform)nm.transform, new Vector2(0, 0.5f), new Vector2(1, 0.5f),
-                       new Vector2(0, 0.5f), new Vector2(-140, 44), new Vector2(116, 0));
+                       new Vector2(0, 0.5f), new Vector2(-140, 44), new Vector2(128, 0));
                 nm.text = string.IsNullOrEmpty(st.name) ? "（无关卡名）" : st.name;
-                var go = NewText("Go", row.transform, font, 24, SubColor, TextAnchor.MiddleRight);
+                var go = NewText("Go", row.transform, font, 22, SubColor, TextAnchor.MiddleRight);
                 Anchor((RectTransform)go.transform, new Vector2(1, 0.5f), new Vector2(1, 0.5f),
-                       new Vector2(1, 0.5f), new Vector2(70, 40), new Vector2(-16, 0));
+                       new Vector2(1, 0.5f), new Vector2(60, 40), new Vector2(-18, 0));
                 go.text = "▶";
                 var b = row.AddComponent<Button>();
                 b.targetGraphic = row.GetComponent<Image>();
@@ -491,46 +669,39 @@ namespace TkfmPlayer
                 rowLabels.Add(st.no + " " + st.name);
                 rowCount++;
             }
-            hintText.text = $"本章 {ch.stages.Count} 关 · 点击关卡播放剧情";
+            if (hintText != null) hintText.text = $"本章 {ch.stages.Count} 关 · 点击关卡播放剧情";
         }
 
         void BuildEventList()
         {
             ClearList();
+            // 活动 banner 竖排（游戏 GrpEventMain：928×284，间距 400-284=116，banner 自带名称）
+            const float bannerH = 190f;
             for (int i = 0; i < events.Count; i++)
             {
                 var ev = events[i];
                 int idx = i;
-                var row = ListRow(214, RowBg);
-                var rt = (RectTransform)row.transform;
+                var row = ListRowPlain(bannerH);
                 var imgGo = new GameObject("Banner", typeof(RectTransform), typeof(Image));
                 imgGo.transform.SetParent(row.transform, false);
                 var irt = (RectTransform)imgGo.transform;
-                irt.anchorMin = new Vector2(0.5f, 1); irt.anchorMax = new Vector2(0.5f, 1);
-                irt.pivot = new Vector2(0.5f, 1);
-                irt.sizeDelta = new Vector2(RowW - 16, 152);
-                irt.anchoredPosition = new Vector2(0, -8);
+                Stretch(irt);
                 var img = imgGo.GetComponent<Image>();
-                img.preserveAspect = true;
-                img.raycastTarget = false;
+                img.raycastTarget = true;   // 整块 banner 就是按钮（截图里也是点图进活动）
                 var sp = BannerSprite(ev.banner);
                 if (sp != null) { img.sprite = sp; img.color = Color.white; }
-                else { img.color = new Color(0.85f, 0.85f, 0.9f, 0.6f); }
-                var nm = NewText("Name", row.transform, font, 24, TextColor, TextAnchor.MiddleLeft);
-                Anchor((RectTransform)nm.transform, new Vector2(0, 0), new Vector2(1, 0),
-                       new Vector2(0, 0), new Vector2(-160, 40), new Vector2(12, 6));
-                nm.text = ev.name;
-                var dt = NewText("Date", row.transform, font, 20, DimColor, TextAnchor.MiddleRight);
-                Anchor((RectTransform)dt.transform, new Vector2(1, 0), new Vector2(1, 0),
-                       new Vector2(1, 0), new Vector2(170, 32), new Vector2(-10, 8));
-                dt.text = ev.date[0] > 0 ? $"{ev.date[0]}-{ev.date[1]:D2}-{ev.date[2]:D2}" : "";
-                var b = row.AddComponent<Button>();
-                b.targetGraphic = row.GetComponent<Image>();
+                else { img.color = new Color(0.85f, 0.85f, 0.9f, 0.35f); }
+                // 截图里每张 banner 有 1px 白色描边（游戏是 UIBak_0xx 的贴图边框，这里用 Outline 等价）
+                var ol = imgGo.AddComponent<Outline>();
+                ol.effectColor = new Color(1f, 1f, 1f, 0.55f);
+                ol.effectDistance = new Vector2(1f, -1f);
+                var b = imgGo.AddComponent<Button>();
+                b.targetGraphic = img;
                 b.onClick.AddListener(() => OpenEvent(idx));
                 rowLabels.Add(ev.name);
                 rowCount++;
             }
-            hintText.text = $"共 {events.Count} 个活动 · 点击查看活动图鉴";
+            if (hintText != null) hintText.text = $"共 {events.Count} 个活动 · 点击查看活动图鉴";
         }
 
         void OpenEvent(int idx)
@@ -545,63 +716,37 @@ namespace TkfmPlayer
         void BuildSubList(EventRow ev)
         {
             ClearList();
-            // 顶部横幅（活动图鉴缩略图）
-            var bannerRow = ListRow(166, RowBg);
-            var imgGo = new GameObject("Banner", typeof(RectTransform), typeof(Image));
-            imgGo.transform.SetParent(bannerRow.transform, false);
-            var irt = (RectTransform)imgGo.transform;
-            irt.anchorMin = new Vector2(0.5f, 0.5f); irt.anchorMax = new Vector2(0.5f, 0.5f);
-            irt.pivot = new Vector2(0.5f, 0.5f);
-            irt.sizeDelta = new Vector2(RowW - 20, 146);
-            var img = imgGo.GetComponent<Image>();
-            img.preserveAspect = true; img.raycastTarget = false;
-            var sp = BannerSprite(ev.banner);
-            if (sp != null) img.sprite = sp;
-            bannerRow.GetComponent<Image>().raycastTarget = false;
-
-            if (!string.IsNullOrEmpty(ev.desc))
-            {
-                var d = NewText("Desc", contentRt, font, 21, SubColor, TextAnchor.MiddleLeft);
-                d.text = ev.desc.Length > 180 ? ev.desc.Substring(0, 180) + "…" : ev.desc;
-                d.horizontalOverflow = HorizontalWrapMode.Wrap;
-                d.verticalOverflow = VerticalWrapMode.Truncate;
-                var drt = (RectTransform)d.transform;
-                drt.sizeDelta = new Vector2(RowW, 90);
-                var le = d.gameObject.AddComponent<LayoutElement>();
-                le.preferredWidth = RowW; le.preferredHeight = 90;
-            }
-
+            // 截图（活动内单剧本选择）：标题条显示活动名，列表就是白色圆角按钮竖排，
+            // 未解锁/无剧本的显示为灰底白字（我们这里对应「没有可播剧本」的条目）。
             for (int i = 0; i < ev.subs.Count; i++)
             {
                 var sub = ev.subs[i];
-                bool hasQuote = !string.IsNullOrEmpty(sub.quote) && sub.label != sub.quote;
-                var row = ListRow(hasQuote ? 112 : 88, i % 2 == 0 ? RowBg : RowBgAlt);
-                var lab = NewText("Label", row.transform, font, 25, TextColor, TextAnchor.MiddleLeft);
-                lab.fontStyle = FontStyle.Bold;
-                Anchor((RectTransform)lab.transform, new Vector2(0, 1), new Vector2(1, 1),
-                       new Vector2(0, 1), new Vector2(-80, 36), new Vector2(16, -10));
+                bool locked = sub.scripts.Count == 0;
+                var row = ListRow(92, locked
+                    ? new Color(0.60f, 0.60f, 0.63f, 0.92f)
+                    : RowBg);
+                var lab = NewText("Label", row.transform, font, 25,
+                                  locked ? new Color(1f, 1f, 1f, 0.92f) : TitleColor,
+                                  TextAnchor.MiddleCenter);
+                Stretch((RectTransform)lab.transform);
+                ((RectTransform)lab.transform).offsetMin = new Vector2(24, 0);
+                ((RectTransform)lab.transform).offsetMax = new Vector2(-24, 0);
                 lab.text = sub.label;
-                if (hasQuote)
+                if (!locked)
                 {
-                    var q = NewText("Quote", row.transform, font, 19, SubColor, TextAnchor.MiddleLeft);
-                    Anchor((RectTransform)q.transform, new Vector2(0, 0), new Vector2(1, 0),
-                           new Vector2(0, 0), new Vector2(-80, 42), new Vector2(16, 12));
-                    q.text = sub.quote.Length > 22 ? sub.quote.Substring(0, 22) + "…" : sub.quote;
-                    q.horizontalOverflow = HorizontalWrapMode.Wrap;
-                    q.verticalOverflow = VerticalWrapMode.Truncate;
+                    var b = row.AddComponent<Button>();
+                    b.targetGraphic = row.GetComponent<Image>();
+                    var scripts = sub.scripts;
+                    b.onClick.AddListener(() => Play(scripts));
                 }
-                var go = NewText("Go", row.transform, font, 24, SubColor, TextAnchor.MiddleRight);
-                Anchor((RectTransform)go.transform, new Vector2(1, 0.5f), new Vector2(1, 0.5f),
-                       new Vector2(1, 0.5f), new Vector2(64, 40), new Vector2(-14, 0));
-                go.text = "▶";
-                var b = row.AddComponent<Button>();
-                b.targetGraphic = row.GetComponent<Image>();
-                var scripts = sub.scripts;
-                b.onClick.AddListener(() => Play(scripts));
+                else
+                {
+                    row.GetComponent<Image>().raycastTarget = false;
+                }
                 rowLabels.Add(sub.label);
                 rowCount++;
             }
-            hintText.text = ev.subs.Count + " 个剧情 · 点击播放";
+            if (hintText != null) hintText.text = ev.subs.Count + " 个剧情 · 点击播放";
         }
 
         void Play(List<string> scripts)
@@ -613,17 +758,32 @@ namespace TkfmPlayer
         }
 
         // ================================================================ 小工具
+        /// <summary>白色圆角条（= 游戏 UIbtn_007 / UIBak 系列：白底 + 深紫文字，截图里的按钮样式）。</summary>
         GameObject ListRow(float h, Color color)
         {
             var go = Panel("Row", contentRt, color);
             var img = go.GetComponent<Image>();
-            img.sprite = UiSprite("row_bg", "ui_bak_row.png", new Vector4(23, 23, 23, 23));
-            img.type = Image.Type.Sliced;
+            var sp = UiSprite("sub_item", "ui_bak_row.png", new Vector4(30, 30, 30, 30));
+            if (sp != null)
+            {
+                img.sprite = sp;
+                img.type = Image.Type.Sliced;
+                SliceTo(img, 1000f, 134f);
+            }
             img.color = color;
             var le = go.AddComponent<LayoutElement>();
             le.preferredHeight = h;
             le.preferredWidth = RowW;
-            SliceTo(img, 48, 48);
+            return go;
+        }
+
+        /// <summary>透明行（活动 banner：图自己就是卡片，不需要底条）。</summary>
+        GameObject ListRowPlain(float h)
+        {
+            var go = Panel("Row", contentRt, new Color(1, 1, 1, 0));
+            var le = go.AddComponent<LayoutElement>();
+            le.preferredHeight = h;
+            le.preferredWidth = RowW;
             return go;
         }
 

@@ -89,6 +89,13 @@ public static class CgMemoriesSmoke
             ui.ShowEventForTest(0);
             Check("event-detail", ui.NowView == 2 && ui.NowTitle == "飙雪女郎", $"{ui.NowView}/{ui.NowTitle}");
             Check("event-detail-rows", ui.NowRowCount == 17, ui.NowRowCount);
+            /* 【2026-12-04】小标题回归：真值 = MemoriesStr[titleID]（StageStr_sc 尾部第二张表），
+             * 不是 TextData_sc —— 后者同号落在主线对白上，旧版这里全是台词/「第N话」。
+             * 期望值与游戏实机截图逐条一致（飙雪女郎 17 话）。 */
+            Check("event-detail-labels",
+                  ui.RowLabel(0) == "巴尔杯" && ui.RowLabel(1) == "有趣的点子"
+                  && ui.RowLabel(2) == "喧闹中准备" && ui.RowLabel(11) == "白热化阶段",
+                  $"{ui.RowLabel(0)}/{ui.RowLabel(1)}/{ui.RowLabel(2)}/{ui.RowLabel(11)}");
             playlist = null;
             ui.ClickFirstRowForTest();
             Check("event-click-play", playlist != null && playlist.Count == 1 && playlist[0] == "58901",
