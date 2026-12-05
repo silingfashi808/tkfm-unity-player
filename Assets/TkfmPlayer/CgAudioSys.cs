@@ -97,11 +97,16 @@ namespace TkfmPlayer
         ///   · 否则 false。**不依赖 Tick 时钟**（鉴赏页里 Runner 可能没在推进 ClockMs，
         ///     用激活窗会卡住）——无音频/加载失败的句子据此立即放行，不会卡死整组。
         /// </summary>
+        /// <summary>测试缝：模拟句语音仍在播/装载（真值 mIsPlaying/mIsLoading）。
+        /// 只给 CgDialogSmoke 的 auto 硬门回归用；SpeedMode 仍优先返回 false（同 mGoSpeedMode）。</summary>
+        public bool ForceVoicePlayingForTest { get; set; }
+
         public bool IsVoicePlaying
         {
             get
             {
                 if (SpeedMode) return false;
+                if (ForceVoicePlayingForTest) return true;
                 if (voiceSource != null && voiceSource.isPlaying) return true;
                 if (voice3DSource != null && voice3DSource.isPlaying) return true;
                 return voiceLoadPending > 0;

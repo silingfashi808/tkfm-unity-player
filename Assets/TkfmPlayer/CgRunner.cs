@@ -261,8 +261,20 @@ namespace TkfmPlayer
             if (Modal) return;
             if (autoMode && awaitingAdvance && autoTimerAt >= 0 && now >= autoTimerAt)
             {
-                autoTimerAt = -1;
-                AdvanceByAutoTimer();   // 绕过 F4 的点击门 —— 自动推进是 auto 自身的行为，见 Advance 注释
+                /* 真值 UI_Avg.Update @0x2162734–0x21627E4：定时器到点只是"最早可推进"，
+                 * 还要 !IsVoicePlaying() 才 DoAvgEvt。真值 IsVoicePlaying @0x21621fc 查
+                 * mVoiceBox(0x180)/m3DVoiceBox(0x188) 的 mIsPlaying(0x28) || IsLoading(0x5D)，
+                 * 快进（mGoSpeedMode 0x43C）恒 false —— 与我们 CgAudioSys.SpeedMode 早退一致。
+                 * 旧实现只靠 max(1400, 语音时长+300) 估算：设备端 bundle 名表时长恒 0
+                 * （CgDevicePipeline 写 0f，装载后 CacheDuration 才回填）时走 2.0s 兜底，
+                 * 冷装载/短句会在语音播完前推进，下一句 op1 的 StopVoiceBox 直接把上一句掐掉。
+                 * 语音还在播/还在装载时保持"到期态"逐帧复查：语音一停，下一帧立刻推进，
+                 * 不额外加 AutoNextTime（与真值相同）。 */
+                if (audio == null || !audio.IsVoicePlaying)
+                {
+                    autoTimerAt = -1;
+                    AdvanceByAutoTimer();   // 绕过 F4 的点击门 —— 自动推进是 auto 自身的行为，见 Advance 注释
+                }
             }
         }
 

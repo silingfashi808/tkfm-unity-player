@@ -96,6 +96,37 @@ public static class CgDialogSmoke
             dlg.Show();
             Check("cgtalk-reshown", dlg.DialogVisible, dlg.DialogVisible);
 
+            // ============================================================ auto 语音硬门
+            /* 真值 UI_Avg.Update @0x2162734–0x21627E4：定时器到点只是"最早可推进"，
+             * 还要 !IsVoicePlaying()（mVoiceBox/m3DVoiceBox 的 mIsPlaying/IsLoading）才 DoAvgEvt。
+             * 旧实现只靠 max(1400, 语音时长+300) 估算，设备端 bundle 时长恒 0 走 2.0s 兜底，
+             * 短句/冷装载会在语音播完前推进并掐掉上一句 —— 这里用测试缝钉住硬门。 */
+            for (int i = 0; i < 400 && !runner.awaitingAdvance; i++)
+            {
+                CgCameraFx.ClockMs += 100;
+                runner.Tick(CgCameraFx.ClockMs);
+            }
+            Check("auto-gate-awaiting", runner.awaitingAdvance, $"awaiting={runner.awaitingAdvance}");
+            runner.ToggleAuto();
+            audio.ForceVoicePlayingForTest = true;
+            for (int i = 0; i < 60; i++) { CgCameraFx.ClockMs += 100; runner.Tick(CgCameraFx.ClockMs); }
+            Check("auto-gate-voice-blocks", runner.awaitingAdvance,
+                  $"awaiting={runner.awaitingAdvance} auto={runner.autoMode}");
+            audio.ForceVoicePlayingForTest = false;
+            CgCameraFx.ClockMs += 100;
+            runner.Tick(CgCameraFx.ClockMs);
+            Check("auto-gate-voice-end-advances", !runner.awaitingAdvance,
+                  $"awaiting={runner.awaitingAdvance} pc={runner.pc}");
+            runner.ToggleAuto();
+            // 回到下一条推进门：后续 modal/log 用例假定 runner 停在门上（原先由首句暂停提供）
+            for (int i = 0; i < 400 && !runner.awaitingAdvance; i++)
+            {
+                CgCameraFx.ClockMs += 100;
+                runner.Tick(CgCameraFx.ClockMs);
+            }
+            Check("auto-gate-restore-awaiting", runner.awaitingAdvance,
+                  $"awaiting={runner.awaitingAdvance} pc={runner.pc}");
+
             // ============================================================ 版式：1242 设计基准
             // 把舞台画布临时钉成 720x1600（与 CgSettingsSmoke 同法），版式与屏宽解耦、可断言
             var canvas = stage.UiRoot.GetComponent<Canvas>();
