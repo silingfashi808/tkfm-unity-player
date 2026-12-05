@@ -126,7 +126,7 @@ Python：`D:\py-uv`（所有第三方库，勿再建 venv）；ffmpeg：`C:\User
 
 | 任务 | 落点 | 口径 |
 |---|---|---|
-| #1 破衣「白屏+水珠」 | `CgCharaViewerTouchUi.EnsureBreakFlash` + `gallery/ui/screen_smoke.png`/`screen_water.png` + UiSeed 两份 `.bytes` | 游戏里这层不是单图：particles bundle 的 **ef61103 = Smoke(EF_ScreenSmoke_001) + Water(EF_ScreenWater_001)**（同类 ef62058 多 `EF_Water_002` 闪烁、ef37021 是 `EF_ScreenCum_001` 版）。播放器复刻三层：全屏白闪（0→峰值→0）+ 白雾层（起得晚退得慢，屏幕发白本体）+ 水珠层（不转不缩，挂在屏上）。`export_gallery_ui.py TEXTURE_TARGETS` 登记 3 条；旧 `screen_cum` 保留但不再引用 |
+| #1 破衣演出（**2026-12-04 重逆向后重做，推翻本条旧口径**） | `CgCharaViewerTouchUi.EnsureBreakFlash` + `gallery/ui/{ef_gradient2,ef_water_002,smoke_sheet,ef_s4}.png` + UiSeed 四份 `.bytes` | 游戏里这层不是 ef61103 三层图，而是 **`UI_Home/ef62058` 的 7 个子发射器**（Fog / Fog(1) / Water / WaterSheet / Gradient / Glow / Glow(1) / Twinkle / Blink）。触发链已核实：`UI_Home.ClickMainPic @0x2324F34` 末尾对 `mSpineClickEff(+0x408)` SetActive(false→true)，该字段由 `OnLoadComplete` 的 `FindChildGameObjectByName` 按名绑定（`ef62058` = metadata 字面量 #15890），且只在 `InteractData.isBreakCloth(+0x1A)=1` 时执行。播放器逐层复刻：sortingOrder、材质贴图、Box/Circle 尺寸、burst/rate、startLifetime/startSpeed、颜色与 sizeOverLife 全部取序列化原值，总时长 **2.0s**（lengthInSec）；坐标 `BfUnit=720/1242`（游戏设计宽 1242）。**两处容易写反的真值**：Blink 的 ColorModule 是**关闭**的（闪烁靠 sizeOverLife）；Twinkle 起始 α=1、保持到 47.9% 才淡出。曲线取值 = `scalar × curve`（Glow(1) 的 0.837→1.0 实际 1.005→1.2）。旧 key `screen_smoke`/`screen_water`/`screen_cum` 均已不引用；核实记录见 `work/out/破衣特效_重逆向_2026-12-04/核实结论_2026-12-04.md` |
 | #2 10057 触摸表情消失 / 静止时没表情 | `CgActors.emoGuard` / `RebuildEmoGuard` / `ResolveEmoAttachmentName` / `RestoreEmoGuard` | ① 10057 的 `Emo_02..08` in skeleton `SlotData.AttachmentName=null`（附件只在 skin，名字=槽名）；② 它的 `AVG_Idle` 会把 `Emo_00`（默认脸）摘成 null，装载后到动画后段之前「脸上没有任何表情」。修法：守卫改成「按 A>0 现扫 + 名字三选一（setup 名→槽名→当前附件名，必须能在当前皮肤/默认皮肤查到）」，**装载期(HideNonDefaultEmo)/换肤/换表情后都 `RebuildEmoGuard`**；`RestoreEmoGuard` 只在附件被摘成 null 时补回、查不到名字就跳过（**绝不写 null**）。`TouchSpineProbe` 实测：rest 时 `Emo_00` 由 null→可解析附件；换肤 1→2→3→1 的「A>0 且附件 null」槽数不再跳变 |
 | #4 顶部分类去数字 | `CgCharaGridUi.SyncCategoryTabs` / `CategoryLabel` | 顶部只写分类名（条数只留在筛选弹窗分类节）；名字保持游戏原文 **`敌人/换装`**（用户口径：宁可文字多出去一点也不改文案），`horizontalOverflow=Overflow` 单行居中、不折行 |
 | #5 气泡自动消失 | `CgCharaViewerTouchUi.PlayNextLine`/`TickInteract`/`EndInteract` | 真值 `NextInteract @0x244af00`：有语音/动作 → 末条播完 + **0.5s**（mCountEnd=0x3f000000）；都没有 → **3.0s**（常量池 0xbe1b30）；`InteractEnd @0x244a1b8` 隐两个 talkGrp。旧实现只在语音在播时递减、EndInteract 不隐气泡 → "永远不消失"。**顺带修** `TrackEntry.Delay` 语义：它是"距上一条动画开始"的绝对时刻，上一轮把间隙直接传进去 → `Act_13` 只播 0.07s 就被待机顶掉；现传 `actDur+delay`（0 仍传 0） |
@@ -134,7 +134,8 @@ Python：`D:\py-uv`（所有第三方库，勿再建 venv）；ffmpeg：`C:\User
 | 复合 bug：破衣/换装后大片 spine 部件消失 | `CgActors.SetupAttachmentOn` | 上一版让 `SetupAttachmentOn` 优先取「槽当前附件名」，`SetCharSkin` 先 `SetSkin(new)` 再逐槽装附件 → 拿到的还是**旧皮肤**的名字（`BodyU_Lv1_1` 等），新皮肤里查不到 → 写 null → 部件成片消失；再触发一次时槽已是 null，回落到 setup 名才正常。现改回**setup 名为主**（与皮肤无关），只有表情槽 setup 为空时才按槽名兜底。`TouchSpineProbe`：10057 换到 Lv2 时 visNull 11 → 1，Lv3/Lv1 亦然 |
 | #3 气泡九宫格排版 | — | 用户本轮明确暂缓，未动 |
 
-> 验证：`TouchEmoDump --ids 10057,10001` 全 0；`TouchUxProbe` **8/8 PASS**（新工具，`-executeMethod TouchUxProbe.Run`）。
+> 验证：`TouchEmoDump --ids 10057,10001` 全 0；`TouchUxProbe` **9/9 PASS**（`-executeMethod TouchUxProbe.Run`）。
+> **2026-12-05 探针自退出修正**：原版跑完断言不退出，Editor 一直挂 batchmode（实测断言 1 分钟内已打完、进程不退，外部误判"20 多分钟没结果"）。现在每阶段打 `phase ... t=Ns` 心跳、所有等待循环带 wall-clock 上限（破衣 8s / 气泡 30s，超时记 FAIL 并注明）、结束在 `isBatchMode` 下 `EditorApplication.Exit(code)`；**命令行必须带 `-quit`**。实测全程 35s（断言运行 6.9s）、退出码 0。
 
 ### 2026-12-03 第四轮实机反馈（三项：原点标记 / 导入说明残留 / 半屏黑回归）
 
