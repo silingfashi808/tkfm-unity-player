@@ -1496,16 +1496,23 @@ namespace TkfmPlayer
          * 曲线：整屏三层 alpha 都是 0→1@12.5%→0；Twinkle α1 保持到 47.9% 再淡出；
          *       Blink 的 ColorModule 是关的（没有颜色曲线），闪烁来自 sizeOverLife 锯齿。
          *
-         * 坐标：游戏设计稿 1242×2688 → 播放器 720×1600（x×0.5797 / y×0.5952，两轴不同，见文件头）。
-         * 组原点按画布中心解释（同 UI_Home 其余节点的 anchoredPosition 口径）：y=+1500、高 3000 的
-         * 整屏雾/水/白渐变因此盖住上半屏（0..3000），Smoke（y=-343、高 2000）盖下半屏，
-         * Twinkle 的 Box 1298×2700 正好铺满整屏（±1350）。合起来就是实机的"整片发白 + 水珠"。
+         * 坐标：游戏设计稿 1242×2688 → 播放器 720×1600（x×0.5797 / y×0.5952，两轴不同）。
+         * **原点口径（2026-12-05 实机 bug 修复）**：真值里整屏三层的 shape 位置是 (0,1500)、
+         * startSize 高 3000 —— 这个 1500 只有按「屏幕底边」解释才等于半个屏高，图从底边往上
+         * 铺满一屏（0..3000）。上一版按「屏幕中心」解释，三层只覆盖 0..3000（= 中心线以上的
+         * 上半屏），实机反馈「破衣只覆盖上半个屏幕」正是这个原因（下半屏只剩 10 颗淡烟 +
+         * 11 颗小水珠）。同一口径下其余层全部自洽：Twinkle Box 1298×2700 @(0,0) 从底边铺满，
+         * Smoke @(0,-343) 从底边冒烟，Blink 底部 0..1000，Distortion @(0,819) 罩全屏。
+         * 故播放器统一取「底边原点」：画布高 1600、中心为 0 → 底边 BfOriginY=-800，
+         * 游戏 y → 画布 y = BfOriginY + y × BfUnitY。
          *
          * 只在「档位真的变化」时播；同档继续点不重播。Tick 在 TickTouch 里推进
          * （与触摸时钟同源，冒烟用 PumpTouchFrame 泵）。全部 raycastTarget=false。 */
         const float BreakFlashDur = 2.0f;      // ef62058 lengthInSec
-        const float BfUnitX = 720f / 1242f;    // 游戏设计稿 1242×2688 → 720×1600（两轴不同，见文件头）
+        const float BfUnitX = 720f / 1242f;    // 游戏设计稿 1242×2688 → 720×1600
         const float BfUnitY = 1600f / 2688f;
+        /// <summary>画布底边（画布高 1600、中心为 0）。破衣层的游戏 y 全部以底边为原点。</summary>
+        const float BfOriginY = -800f;
         GameObject breakFlashGo;
         Image bfFog, bfWaterSheet, bfGradient;
         RectTransform bfFogRt, bfWaterSheetRt, bfGradientRt;
@@ -1575,7 +1582,7 @@ namespace TkfmPlayer
             rt.anchorMin = rt.anchorMax = new Vector2(0.5f, 0.5f);
             rt.pivot = new Vector2(0.5f, 0.5f);
             rt.sizeDelta = new Vector2(gw * BfUnitX, gh * BfUnitY);
-            rt.anchoredPosition = new Vector2(0f, gy * BfUnitY);
+            rt.anchoredPosition = new Vector2(0f, BfOriginY + gy * BfUnitY);
             var img = go.GetComponent<Image>();
             img.sprite = LoadedSprite(spriteKey);
             img.preserveAspect = false;
@@ -1638,8 +1645,8 @@ namespace TkfmPlayer
                 var p = bfParts[bfTwinkleBase + i];
                 p.birth = i < 2 ? 0f : Random.Range(0f, 0.37f);
                 p.life = Random.Range(1.32f, 2.0f);
-                p.x = Random.Range(-649f, 649f) * BfUnitX;          // Box 1298×2700，中心 (0,0)
-                p.y = Random.Range(-1350f, 1350f) * BfUnitY;
+                p.x = Random.Range(-649f, 649f) * BfUnitX;          // Box 1298×2700，中心 (0,0)→底边向上 0..2700
+                p.y = BfOriginY + Random.Range(0f, 2700f) * BfUnitY;
                 p.vy = 200f * BfUnitY;
                 p.w = Random.Range(50f, 100f) * BfUnitX;            // sizeX [50,100]
                 p.h = Random.Range(300f, 600f) * BfUnitY;           // sizeY [300,600]
@@ -1659,7 +1666,7 @@ namespace TkfmPlayer
                 p.birth = 0f;
                 p.life = Random.Range(1.0f, 1.5f);
                 p.x = Random.Range(-600f, 600f) * BfUnitX;
-                p.y = (-343f + Random.Range(-1000f, 1000f)) * BfUnitY;
+                p.y = BfOriginY + (-343f + Random.Range(-1000f, 1000f)) * BfUnitY;
                 p.vy = Random.Range(100f, 500f) * BfUnitY;
                 float sz = Random.Range(500f, 2000f);               // 非 3D，sizeY 不参与
                 p.w = sz * BfUnitX; p.h = sz * BfUnitY;
@@ -1678,7 +1685,7 @@ namespace TkfmPlayer
                 p.birth = i < 10 ? 0f : Random.Range(0f, 0.64f);
                 p.life = Random.Range(0.5f, 0.8f);
                 p.x = Random.Range(-600f, 600f) * BfUnitX;          // Box 1200×2000 @ (0,0)
-                p.y = Random.Range(-1000f, 1000f) * BfUnitY;
+                p.y = BfOriginY + Random.Range(-1000f, 1000f) * BfUnitY;
                 p.vy = Random.Range(-150f, 0f) * BfUnitY;
                 float sz = Random.Range(50f, 100f);
                 p.w = sz * BfUnitX; p.h = sz * BfUnitY;
@@ -1812,7 +1819,82 @@ namespace TkfmPlayer
             bfWaterSheet != null ? bfWaterSheet.color.a : 0f);
         /// <summary>核心两层素材（screen_smoke / screen_water）是否都装载成功。</summary>
         public bool BreakFlashHasSprite => bfFog != null && bfFog.sprite != null
-                                        && bfWaterSheet != null && bfWaterSheet.sprite != null;
+                                        && bfWaterSheet != null && bfWaterSheet.sprite != null
+                                        && bfGradient != null && bfGradient.sprite != null;
+        /// <summary>整屏三层是否真的覆盖满画布（探针用）。画布 720×1600、中心为 0；
+        /// 2026-12-05 的实机 bug（原点按中心解释 → 只盖上半屏）就靠这条守住。</summary>
+        public bool BreakFlashCoversScreen
+        {
+            get
+            {
+                bool Covers(RectTransform rt)
+                {
+                    if (rt == null) return false;
+                    if (rt.sizeDelta.x < 720f - 1f) return false;
+                    float bottom = rt.anchoredPosition.y - rt.sizeDelta.y / 2f;
+                    float top = rt.anchoredPosition.y + rt.sizeDelta.y / 2f;
+                    return bottom <= -800f + 1f && top >= 800f - 1f;
+                }
+                return Covers(bfFogRt) && Covers(bfGradientRt) && Covers(bfWaterSheetRt);
+            }
+        }
+
+        /// <summary>整屏三层在画布上的实际覆盖（探针/日志用）。</summary>
+        public string BreakFlashCoverInfo
+        {
+            get
+            {
+                string One(string n, RectTransform rt)
+                {
+                    if (rt == null) return n + "=null";
+                    float b = rt.anchoredPosition.y - rt.sizeDelta.y / 2f;
+                    float t = rt.anchoredPosition.y + rt.sizeDelta.y / 2f;
+                    return $"{n}=[{b:F0}..{t:F0}]w{rt.sizeDelta.x:F0}";
+                }
+                return One("fog", bfFogRt) + " " + One("water", bfWaterSheetRt) + " " + One("grad", bfGradientRt);
+            }
+        }
+
+        /// <summary>所有随机粒子是否都拿到了 sprite（探针用）。</summary>
+        public bool BreakFlashPartsSprited
+        {
+            get
+            {
+                if (bfParts.Count == 0) return false;
+                foreach (var p in bfParts)
+                    if (p.img == null || p.img.sprite == null) return false;
+                return true;
+            }
+        }
+
+        /// <summary>破衣素材装载明细（探针用）。三层大图之外，随机粒子用的三组图集
+        /// （Twinkle ef_water_002 4×4 / Smoke smoke_sheet 6×6 / Blink ef_s4 单帧）也必须
+        /// 真的拿到 sprite —— 只在 BreakFlashHasSprite 里查两张大图会漏掉下半屏的内容。</summary>
+        public string BreakFlashSpritesInfo
+        {
+            get
+            {
+                int total = 0, withSprite = 0, frames = 0;
+                int low = 0, high = 0;
+                foreach (var p in bfParts)
+                {
+                    total++;
+                    if (p.img != null && p.img.sprite != null)
+                    {
+                        withSprite++;
+                        frames += p.frames != null ? p.frames.Length : 1;
+                        if (p.img.enabled)
+                        {
+                            if (p.rt.anchoredPosition.y < 0f) low++; else high++;
+                        }
+                    }
+                }
+                return $"fog={(bfFog != null && bfFog.sprite != null)} "
+                     + $"water={(bfWaterSheet != null && bfWaterSheet.sprite != null)} "
+                     + $"grad={(bfGradient != null && bfGradient.sprite != null)} "
+                     + $"parts={withSprite}/{total} frames={frames} onScreen(low/high)={low}/{high}";
+            }
+        }
         /// <summary>雾层的 alpha（探针可用）。</summary>
         public float BreakFlashSmokeAlpha => bfFog != null ? bfFog.color.a : 0f;
         /// <summary>水层的 alpha（探针可用）。</summary>

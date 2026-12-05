@@ -104,6 +104,14 @@ public static class TouchUxProbe
             viewer.PlayBreakFlash(2);
             Check("ux-break-liquid-sprite", viewer.BreakFlashHasSprite,
                   $"sprite={viewer.BreakFlashHasSprite}");
+            // 三组随机粒子的图集必须真的装到（实机"只有上半屏"的第一嫌疑：
+            // Smoke/Twinkle/Blink 的 sprite 为 null → 下半屏只剩稀疏水珠）。
+            viewer.PumpTouchFrame(0.3f);
+            Check("ux-break-parts-sprite", viewer.BreakFlashPartsSprited,
+                  viewer.BreakFlashSpritesInfo);
+            // 整屏三层必须真的铺满画布（2026-12-05 实机：只盖上半屏 = 原点口径错）
+            Check("ux-break-covers-screen", viewer.BreakFlashCoversScreen,
+                  viewer.BreakFlashCoverInfo);
             // 2.0s 的演出泵 200 帧（3.33s）足够；再兜一层 8s 挂钟上限，免得某帧卡住就死循环。
             float breakDeadline = Elapsed + 8f;
             int breakFrames = 0;
