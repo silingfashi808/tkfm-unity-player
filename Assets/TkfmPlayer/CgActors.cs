@@ -293,8 +293,9 @@ namespace TkfmPlayer
                  *          只对主骨清过，副骨骨架的覆盖原样生效。
                  * 顺序与主骨一致：BuildEmoMaps → HideNonDefaultEmo → ReapplyCensorStrip，全部
                  * 幂等、只写 A / 摘覆盖，不动附件名与槽位表。槽位表落副骨专用字段
-                 *（altEmoSlot/altBlushSlot/altEmoExtra，见 CgActor 注释），运行期 op3/op4/op19
-                 * 仍只作用于主骨（副骨只待机；鉴赏页衣架/暴露度也只重装主骨）。
+                 *（altEmoSlot/altBlushSlot/altEmoExtra，见 CgActor 注释）。运行期 op3/op4 只
+                 * 作用于主骨；**op19 的 SetCharSkin 两副骨都写**（GTwinsSpineCharObj.SetSkin
+                 * @0x28631F4 是主/副骨各一遍，鉴赏页衣架/暴露度同此路径）。
                  * 换装/换角色的重建走 CgCharaViewerUi.ShowCharWork/ChangeClothWork 的
                  * actors.Load 全量重装（内部 ReleaseAll 销毁旧实例），本段随之原样重跑，副骨
                  * 无需独立重建路径；显示期的 OnEnable 重新灌回由 PlaceAndShow/SetVisible/
@@ -1360,9 +1361,28 @@ namespace TkfmPlayer
                  * 重算守卫，保证当前表情在新皮肤下依然每帧装得回来。 */
                 RebuildEmoGuard(a.SAnim);
                 // 【B2】换肤（Lv3 会装 Mosaic 网格）生效后统一重跑 censor 清理。
-                // 仅主骨需要：op19 不换副骨皮肤（副骨只待机），且此处无 GameObject 激活
-                //（OnEnable 灌回只会发生在显示期入口，那里走 ReapplyCensorStripAll）。
                 CgPage.ReapplyCensorStrip(a.SAnim, stage, LogFn, a.assetName);
+                /* 【2026-12-04 双人副骨】真值 GTwinsSpineCharObj.SetSkin @0x28631F4 对
+                 * charSkeleton_L(+0xF8)/charAnimation_L(+0xF0) 和主骨 (+0x38/+0x30) **各做一遍**
+                 * SetSkin + SetSlotAttachmentsToSetupPose + AnimationState.Apply。
+                 * 旧实现只打主骨，且注释误以为"op19 不换副骨皮肤"——那条只适用于单角色
+                 * GSpineCharObj；双人对象走的是 GTwins 覆写，必须两副骨同 skin。
+                 * 装配件/表情守卫/censor 与主骨同一套（换装后副骨 Lv3 也会装马赛克）。 */
+                if (a.SAnimAlt != null && a.SAnimAlt != a.SAnim)
+                {
+                    var alt = a.SAnimAlt;
+                    var ask = alt.skeleton;
+                    if (ask != null)
+                    {
+                        var asSkin = ask.Data.FindSkin(n);   // 缺该档 → null = default（同 SetSkin 语义）
+                        ask.SetSkin(asSkin);
+                        for (int i = 0; i < ask.Slots.Count; i++) SetupAttachmentOn(alt, i);
+                        if (alt.state != null) alt.state.Apply(ask);
+                        RebuildEmoGuard(alt);
+                        CgPage.ReapplyCensorStrip(alt, stage, LogFn, a.assetName + "·副骨");
+                        LogFn($"[op19] {a.assetName} alt skin={n}");
+                    }
+                }
                 LogFn($"[op19] {a.assetName} skin={n}");
                 return 0;
             }

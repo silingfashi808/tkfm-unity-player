@@ -50,6 +50,8 @@ using Spine;
 using Spine.Unity;
 using UnityEngine;
 using UnityEngine.UI;
+// 文件里同时 using System，Random 会二义（CS0104）；破衣演出用 UnityEngine.Random（确定性无关，仅随机抽参）。
+using Random = UnityEngine.Random;
 
 namespace TkfmPlayer
 {
@@ -61,14 +63,19 @@ namespace TkfmPlayer
         // UI_ChaInfo 待机默认台词：mInteractCounter 初值 -4（ctor @0x21EDF6C str #-0x40800000），
         // Update 只在 counter>=0 时累计；命中后重置回 -4 → 等效 4 秒冷却后开始计时。
         const float TouchIdleCooldownSec = 4f;
-        /* 待机超时阈值：**真值 180 s**（2026-12-03 逐指令定稿，覆盖旧注释的 8 s 猜测）。
-         * UI_Home.OnInteractEnd @0x232577C / UI_ChaInfo.OnInteractEnd @0x21E9D3C：
-         *   `ldr d0,[0xbe2060]`（= (0.0, 180.0)）→ `str d0,[this+0x410/0x228]`
-         *   ⇒ mInteractCounter=0、mInteractWaitTime=180；之后 Update 用
-         *   CheckTimeOut_Delta(mInteractCounter, mInteractWaitTime) 累计到 180 s 才播 touchID=100。
-         * 交互命中后调用方把 counter 置 -4（冷却），InteractEnd 回调再重置为 0/180。
-         * 冒烟可用 SetIdleEnabledForTest 关掉（180 s 内不会被触发，不影响现有用例）。 */
-        const float TouchIdleWaitSec = 180f;
+        /* 待机超时阈值：**两档，不是一个 180**（2026-12-04 逐指令复核，纠正 12-03 的口径）。
+         * ① 页面刚显示：UI_ChaInfo.OnShow @0x21ED61C → SetGobjActive(true,false)
+         *    @0x21E8AD4-ADC 读 **0xBE2068**（double 对 = (0.0, **5.0**)）→ mInteractCounter=0 /
+         *    mInteractWaitTime=5 → **5 秒**后 PlayDefaultInteract。
+         *    （UI_Home 没有这个 5 s；它的 mInteractCounter/mInteractWaitTime 是托管字段零初值，
+         *      进主页首帧就会命中 CheckTimeOut(0) 立即播一次。）
+         * ② 一次交互结束：UI_Home.OnInteractEnd @0x232577C（unconditional）/
+         *    UI_ChaInfo.OnInteractEnd @0x21E9D3C（仅当角色 GameObject 已隐藏）读 **0xBE2060**
+         *    （= (0.0, 180.0)）→ **180 秒**后才下一次待机；期间点一下又会被调用方置 -4。
+         * 旧实现只抄了 180，于是进页面第一次待机要等 184 s（4 s 冷却 + 180），实机观感"永远不出"。
+         * 冒烟可用 SetIdleEnabledForTest 关掉。 */
+        const float TouchIdleShowWaitSec = 5f;      // UI_ChaInfo.SetGobjActive true（0xBE2068）
+        const float TouchIdleEndWaitSec = 180f;     // OnInteractEnd（0xBE2060）
         // 破衣：UI_Home.ClickMainPic 真值 —— 3 秒窗口内每 5 次 +1 档，clamp 1..3。
         const int BreakClothPerLevel = 5;
         /* 台词气泡收尾计时（UI_SpineChar.NextInteract @0x244af00 的真值常量）：
@@ -130,6 +137,7 @@ namespace TkfmPlayer
         int breakBaseDiff;                     // 本轮破衣起点（装载时当前暴露度）
         // 待机
         float idleCounter = -TouchIdleCooldownSec;
+        float idleWait = TouchIdleShowWaitSec;   // 当前档位：显示=5 s / 交互结束=180 s
         bool idleEnabled = true;
         // 观测钩子
         string lastReactAnimation = "";
@@ -673,6 +681,14 @@ namespace TkfmPlayer
             return e != null ? e.TrackTime : -1f;
         }
 
+        /// <summary>某副骨 track0 当前 entry 是否 loop（真值 idleID 原值排队时 loop=true）。</summary>
+        public bool TwinLoopOf(int npcID)
+            => SkelOfNpc(npcID)?.state?.GetCurrent(0)?.Loop ?? false;
+
+        /// <summary>某副骨当前皮肤名（双人换装/暴露度必须与主骨同 skin：GTwins.SetSkin）。</summary>
+        public string TwinSkinOf(int npcID)
+            => SkelOfNpc(npcID)?.skeleton?.Skin?.Name ?? "";
+
         /// <summary>某 npcID 的当前表情（主骨读 nowEmoID、副骨读 twinNowEmo；冒烟路由断言）。</summary>
         public int EmoOf(int npcID)
         {
@@ -720,6 +736,10 @@ namespace TkfmPlayer
 
         /// <summary>冒烟驱动：重置待机计时/开关（诊断用）。</summary>
         public void SetIdleEnabledForTest(bool on) => idleEnabled = on;
+        /// <summary>当前待机档位（5 = 页面刚显示；180 = 一次交互结束；冒烟断言用）。</summary>
+        public float IdleWaitForTest => idleWait;
+        /// <summary>当前待机计时（秒；<0 = 冷却/冻结中）。</summary>
+        public float IdleCounterForTest => idleCounter;
 
         // ================================================================ 语音包预载（首点不卡）
         /* 实机「单角色首次点击卡一下」的根因：设备端音频走 bundle 名表条目
@@ -825,8 +845,10 @@ namespace TkfmPlayer
             TickBreakFlash(dt);
         }
 
-        /// <summary>换角色 / 关页：清触摸与语音状态。</summary>
-        void ResetTouchState()
+        /// <summary>换角色 / 关页 / 换装：清触摸与语音状态。
+        /// resetIdle=false（换装重载同一角色）保留待机计时——游戏里换装走 ShowSpineAsync，
+        /// 不会重新 SetGobjActive，不该把 180 s 的计时重新钉回 5 s。</summary>
+        void ResetTouchState(bool resetIdle = true)
         {
             touchZones.Clear();
             touchZonesFromPrefab = false;
@@ -840,21 +862,27 @@ namespace TkfmPlayer
             breakClickCount = 0;
             breakWindowStart = 0;
             breakBaseDiff = currentDiff;   // 注意：本函数在装载后的 currentDiff 定稿之后才跑
-            idleCounter = -TouchIdleCooldownSec;
+            /* UI_ChaInfo.SetGobjActive(true) 写的是 (mInteractCounter=0, mInteractWaitTime=5)：
+             * 页面刚显示就是干净的 0/5，不是"4 s 冷却 + 5 s"。-4 只属于 PlayInteract 成功
+             * （调用方置冷却）和交互中的 TickIdle 冻结。换装重载同一角色时 resetIdle=false，
+             * 保留原计时（游戏 ChangeCloth/ChangeDiff 不重新 SetGobjActive）。
+             * 注意本函数末尾的 CloseVoicePage() 也会把 counter 置 -4（关语音页的冻结口径），
+             * 所以真正的 0/5 赋值放在 CloseVoicePage 之后，否则会被它覆盖成 -4 + 5 s。 */
             lastReactAnimation = "";
             lastReactZone = -1;
             lastIdleDelay = 0f;
             lastVoiceRel = "";
             lastText = "";
             touchHitCount = 0;
-            /* 破衣闪屏：换角色/关页必须立刻收掉（否则旧角色的白屏会跟着到下一页；
+            /* 破衣演出：换角色/关页必须立刻收掉（否则旧角色的白屏会跟着到下一页；
              * 冒烟 PumpTouchFrame 会把 t 推进到结束，但真实运行时切页要立即清）。*/
-            breakFlashT = -1f;
-            if (breakFlashGo != null) breakFlashGo.SetActive(false);
-            if (breakFlashWhite != null) breakFlashWhite.color = new Color(1f, 1f, 1f, 0f);
-            if (breakFlashSmoke != null) breakFlashSmoke.color = new Color(1f, 1f, 1f, 0f);
-            if (breakFlashWater != null) breakFlashWater.color = new Color(1f, 1f, 1f, 0f);
+            StopBreakFlash();
             CloseVoicePage();
+            if (resetIdle)
+            {
+                idleCounter = 0f;
+                idleWait = TouchIdleShowWaitSec;
+            }
             HideTouchBubble();
         }
 
@@ -1100,100 +1128,144 @@ namespace TkfmPlayer
             int actorNpc = line.actor > 0 ? line.actor : SelectedId;
             lastEmoApplied = actorNpc;                 // 双人路由的观测值（冒烟断言用）
             if (line.emo > 0) actors.EmoteOn(10, actorNpc, line.emo);
-            /* 【动作口径（2026-12-01 逐指令定稿，解释用户实机反馈）】
-             * 真值三处加起来才完整：
-             *   ① NextInteract @0x244AC38-AC74：把 aniID 按枚举 ToString() 与常量
-             *      0x4f32000#0xa58 比较，**相等就整块跳过**（不进 PlayAni/PlayIdle）。
-             *      dump.cs `EAvgAniKind`（TypeDefIndex 222）= { Hit=1, Idle=2, AVG_Hit=3,
-             *      AVG_Idle=4 }，而该常量就是 AVG_Idle → **aniID==4 时完全不播动作**。
-             *      数据分布：ani=4 有 2956 行（80.5%），ani=3 有 572 行，ani>9 有 141 行。
-             *      ⇒ 八成触摸"只有表情变化"，与用户实机观感一致。
-             *   ② GSpineCharObj.PlayAni @0x2861350 的 `aniID<=9` 分支读**固定常量**
-             *      0x4f4f000#0xee0（= CHAR_HIT_NAME = "AVG_Hit"，不是 "Hit"）：1/2/3 三个值都落这一支，
-             *      所以"有动作的那些触摸，动作永远是同一个"——用户说的"只有一个动作"。
-             *   ③ aniID>9 → `Act_{0:D2}`（141 行 / 16 个角色），只存在于**特定换装骨架**
-             *      （逐 cb 扫 skel 证实：cb10198 的 Act_11 三个变体都有，但 HitC/HitD/
-             *      IdleE/IdleH 各变体不同；cb10213 只有 Act_121I 且没有基础 Idle）。
-             * 落地 = 完全照抄：ani==4 不动骨架；ani∈1..3 播 AVG_Hit（骨架无则退化到 "Hit"）；
-             * ani>9 且该骨有 Act_NN 才播。idle 侧同理：≤9 恒 "AVG_Idle"、>9 才 Act_NN。 */
+            /* 【动作口径（2026-12-04 逐指令复盘，覆盖 12-01~12-03 的口径偏差）】
+             * 真值 UI_SpineChar.NextInteract @0x244AC38-AC74：先把 aniID 按枚举 ToString()
+             * 与常量 0x4f32000#0xa58（AVG_Idle）判等，**相等就跳到语音块**，整段动作/待机
+             * （PlayAni + PlayIdle）都不执行。⇒ aniID==4 不是"回待机"，而是"骨架保持原样"。
+             * 之后的动作分两条完全不同的实现：
+             *   单人 GSpineCharObj.PlayAni @0x2861350：aniID<=9 → 固定 CHAR_HIT_NAME
+             *     （"AVG_Hit"）；aniID>9 → Act_{0:D2}。然后 PlayIdle @0x28610A8：
+             *     idleID<=9 → AVG_Idle；>9 → Act_{0:D2}（loop=true）。
+             *   双人 GTwinsSpineCharObj.PlayAni @0x2862C64：aniID 1..4 → 枚举名
+             *     （Hit/Idle/AVG_Hit/AVG_Idle），>4 → Act_{0:D2}；idleID 也是同一套枚举名/
+             *     Act_NN，且 AddAnimation(..., loop:true, delay:0) **按原值排队**。
+             *     ⇒ 双人的 idleID 不是"回待机"的同义词：idle=ani（12014/12017/12020 全等）
+             *       表示**让这段动作循环**；idle=ani+1（12001/13001）表示接下一段动作
+             *       （例如 Act_13→Act_14、Act_11→Act_12）。强制改成 AVG_Idle 会把
+             *       编舞的后半段/循环裁掉——实机观感就是"动作播一半停了"。
+             * 另：同一条动作已经在 current 上时，游戏**不会重新 SetAnimation**（0x2862F40
+             * 先比 GetCurrent(0).Animation.Name），只把 idle 换上；玩家连点/多句同动作时
+             * 不能每句从 0 重启。
+             * 本节按骨类型完全照抄：twins = GTwins.PlayAni 三分支，solo = PlayAni+PlayIdle。 */
             var skel = actors.SkelForActor(10, actorNpc);
-            bool aniIsAvgIdle = line.ani == 4;                 // EAvgAniKind.AVG_Idle → 不播主动作
-            string actName = aniIsAvgIdle ? null : AniNameOf(line.ani, skel);
             float animDur = 0f;
             Spine.TrackEntry actEntry = null;
-            if (actName != null && skel?.state != null)
-            {
-                actEntry = skel.state.SetAnimation(0, actName, false);
-                if (actEntry != null) actEntry.TimeScale = 1f;
-                if (actEntry?.Animation != null) animDur = actEntry.Animation.Duration;
-                lastReactAnimation = actName;
-                lastAnimMix = actEntry != null ? actEntry.MixDuration : -1f;
-            }
-            else
-            {
-                // ani==4（AVG_Idle）/ 该骨没有对应动画：不播主动作（真值 NextInteract 跳过 PlayAni），
-                // 但**idle 仍然要生效** —— 见下面 idle 段的注释。
-                lastReactAnimation = "";
-                lastAnimMix = -1f;
-            }
+            lastAnimMix = -1f;
+            lastIdleMix = -1f;
+            lastIdleDelay = 0f;
+            lastIdleQueued = false;
 
-            /* ---- idle：主动作播完排队回待机；没有主动作时直接切回待机
-             * 【2026-12-04 实机反馈：剪裁之红姐妹双人动作不恢复待机】
-             * 触摸表 grp12（10034/10035 双臂相碰）：
-             *   行1 actor=10034 ani=11 idle=12 → Act_11(伸手) 后排队 Act_12
-             *   行2 actor=10035 ani=11 idle=12 → 同上
-             *   行3 actor=10034 ani=12 idle=12 → Act_12
-             *   行4/5 ani=4 idle=4 → 游戏里=回 AVG_Idle（两手分开的默认待机）
-             * 旧实现把 ani==4 整行当"纯表情路"直接 return，idle 不执行 → 骨架停在上一句排的
-             * Act_12 循环（.skel 实测 Act_12 首尾同姿态 = "两手碰在一起"的保持循环）。
-             * 所以 ani==4 的分支必须继续走 idle：idle<=9 就是 AVG_Idle，双人由 IdleNameOf 的
-             * preferTrueIdle 恒选 AVG_Idle（不会再把 Act_NN 当待机姿势排队）。
-             * 注意只在"当前不在同名循环 idle"时 SetAnimation —— 80% 的触摸行是 ani=4/idle=4，
-             * 每句都重启动画会让待机呼吸出现跳变。 */
-            string idleName = skel?.state != null ? IdleNameOf(line.idle, skel, IsTwinsMode) : null;
-            if (idleName != null)
+            if (IsTwinsMode)
             {
-                if (actEntry != null)
+                /* UI_SpineChar.NextInteract：ani==4 整块跳过（不碰骨架）。
+                 * 常见组末尾的 (4,4) 行就是让上一句排的 Act_NN 循环继续，不能在这里切待机。 */
+                if (line.ani == 4)
                 {
-                    /* 单次动作播完必须回待机（真值 PlayAni 之后紧跟 PlayIdle(idle, add:true)）。
-                     * 【2026-12-02 实机反馈 #6 → 2026-12-03 实机反馈 #3 临时禁用相位等待】
-                     * 双人不是"两副骨各播各的"：动作只打触发的那副骨（真值 GTwinsSpineCharObj.PlayAni
-                     * 的路由），但回待机的**起播时刻要对齐另一副骨的待机循环**——延后到妹妹的 idle 相位
-                     * 绕回 0 再一起起播，两姐妹才"等一拍、一起动"。这是 12-02 的实验补丁；实机反馈
-                     * "相位等待有问题，需要临时禁用"，且反汇编证实游戏里 **没有**这段逻辑（GTwins 的
-                     * PlayAni 只对触发的骨架 AddAnimation(0, "AVG_Idle", true, 0.0f)，另一副骨继续跑
-                     * 自己的 idle）。现在默认 TwinPhaseWaitEnabled=false → delay 恒 0，回到 Spine 默认
-                     * 的「上一条时长 − mix」拼接口径（等价游戏那条 AddAnimation(...,0)）。 */
-                    float delay = TwinPhaseWaitEnabled
-                        ? TwinIdleSyncDelay(skel, actEntry.Animation != null ? actEntry.Animation.Duration : 0f)
-                        : 0f;
-                    /* 【2026-12-02 修正】Spine 的 TrackEntry.Delay 语义是「距**上一条动画开始**
-                     * 的时间」（AnimationState.cs:940-945），不是「动作结束后再等多久」。
-                     * TwinIdleSyncDelay 返回的是相对动作结束的等待量（0 = 不延迟），
-                     * 因此上屏必须传 actDur + delay；传 delay 会让 idle 在动作开始 0.07s 后
-                     * 就顶掉动作（12001 实测：Act_13 dur=2.8 只播了 6 帧）。
-                     * delay==0 保持 0：走 Spine 的「上一条时长 − mix」默认口径（正常混合回待机）。 */
-                    float addDelay = delay > 0f && actEntry.Animation != null
-                        ? actEntry.Animation.Duration + delay : 0f;
-                    var ie = skel.state.AddAnimation(0, idleName, true, addDelay);
-                    if (ie != null) lastIdleMix = ie.MixDuration;
-                    lastIdleDelay = delay;
+                    lastReactAnimation = "";
                 }
                 else
                 {
-                    // 无主动作：直接切回待机（已在同名循环待机上就不动，避免每句重启动画）
-                    var cur = skel.state.GetCurrent(0);
-                    bool alreadyIdle = cur?.Animation != null && cur.Animation.Name == idleName && cur.Loop;
-                    if (!alreadyIdle)
+                    string actName = TwinAniNameOf(line.ani, skel);
+                    string idleName = TwinIdleNameOf(line.idle, skel);
+                    var cur = skel?.state != null ? skel.state.GetCurrent(0) : null;
+                    string curName = cur?.Animation?.Name;
+                    if (actName != null && skel?.state != null)
                     {
-                        var ie = skel.state.SetAnimation(0, idleName, true);
-                        if (ie != null) lastIdleMix = ie.MixDuration;
+                        if (curName != actName)
+                        {
+                            actEntry = skel.state.SetAnimation(0, actName, false);
+                            if (actEntry != null) actEntry.TimeScale = 1f;
+                            if (actEntry?.Animation != null) animDur = actEntry.Animation.Duration;
+                            lastAnimMix = actEntry != null ? actEntry.MixDuration : -1f;
+                            if (idleName != null)
+                            {
+                                // 真值 0x2862F80：AddAnimation(0, idleID名, loop:1, delay:0.0f)
+                                var ie = skel.state.AddAnimation(0, idleName, true, 0f);
+                                if (ie != null) lastIdleMix = ie.MixDuration;
+                                lastIdleQueued = true;
+                            }
+                        }
+                        else
+                        {
+                            // 真值 0x2862F8C：current==act 时不再 SetAnimation；current!=idle 才换 idle。
+                            if (idleName != null && curName != idleName)
+                            {
+                                var ie = skel.state.SetAnimation(0, idleName, true);
+                                if (ie != null) lastIdleMix = ie.MixDuration;
+                                lastIdleQueued = true;
+                            }
+                        }
+                        lastReactAnimation = actName;
                     }
-                    lastIdleDelay = 0f;
+                    else
+                    {
+                        // ani 名解析不到（aniID<1 / 骨架缺 Act_NN）：真值走"ani 空、idle 非空"分支
+                        // → current != idle 时 SetAnimation(idle, loop:true)。
+                        lastReactAnimation = "";
+                        if (idleName != null && skel?.state != null && curName != idleName)
+                        {
+                            var ie = skel.state.SetAnimation(0, idleName, true);
+                            if (ie != null) lastIdleMix = ie.MixDuration;
+                            lastIdleQueued = true;
+                        }
+                    }
+                    /* mIsPlaying 在 PlayAni 之后恒置 1（NextInteract @0x244ade0），PlayAniEnd 在
+                     * 该 track 的**下一次 Complete** 触发。current 可能是刚 SetAnimation 的动作
+                     * （TrackTime=0 → 整段），也可能是上一句留下、正在循环的 idle/Act（→ 下一圈
+                     * 边界）。按后者算等待才和 mIsPlaying 的清零点一致。 */
+                    var e = skel?.state != null ? skel.state.GetCurrent(0) : null;
+                    if (e?.Animation != null)
+                    {
+                        float d = e.Animation.Duration;
+                        if (d > 0f)
+                            animDur = e.Loop ? d - Mathf.Repeat(e.TrackTime, d)
+                                             : Mathf.Max(0f, d - e.TrackTime);
+                    }
                 }
-                lastIdleQueued = true;
             }
-            else { lastIdleQueued = false; lastIdleDelay = 0f; }
+            else
+            {
+                /* 单人：ani==4 同样整块跳过（NextInteract 的判等分支在单人/双人之前）。 */
+                if (line.ani == 4)
+                {
+                    lastReactAnimation = "";
+                }
+                else
+                {
+                    string actName = AniNameOf(line.ani, skel);
+                    string idleName = skel?.state != null ? IdleNameOf(line.idle, skel) : null;
+                    if (actName != null && skel?.state != null)
+                    {
+                        actEntry = skel.state.SetAnimation(0, actName, false);
+                        if (actEntry != null) actEntry.TimeScale = 1f;
+                        if (actEntry?.Animation != null) animDur = actEntry.Animation.Duration;
+                        lastReactAnimation = actName;
+                        lastAnimMix = actEntry != null ? actEntry.MixDuration : -1f;
+                        if (idleName != null)
+                        {
+                            // PlayAni 后紧跟 PlayIdle(idleID, add:true)：AddAnimation(...,loop:1,0)
+                            var ie = skel.state.AddAnimation(0, idleName, true, 0f);
+                            if (ie != null) lastIdleMix = ie.MixDuration;
+                            lastIdleQueued = true;
+                        }
+                    }
+                    else
+                    {
+                        lastReactAnimation = "";
+                        if (idleName != null && skel?.state != null)
+                        {
+                            var cur = skel.state.GetCurrent(0);
+                            bool alreadyIdle = cur?.Animation != null && cur.Animation.Name == idleName && cur.Loop;
+                            if (!alreadyIdle)
+                            {
+                                var ie = skel.state.SetAnimation(0, idleName, true);
+                                if (ie != null) lastIdleMix = ie.MixDuration;
+                            }
+                            lastIdleQueued = true;
+                        }
+                    }
+                }
+            }
             lastReactZone = nowTouchID;
             lineWaitingVoice = false;
             lineTailStarted = false;
@@ -1230,14 +1302,13 @@ namespace TkfmPlayer
             lineTailStarted = !hasMedia;     // 无媒体句：3.0 s 直接推进，不再加尾巴
         }
 
-        /* aniID → 动画名（2026-12-01 按 NextInteract + PlayAni 逐指令定稿；2026-12-02 修正字面量）：
+        /* aniID → 动画名（**单人** GSpineCharObj.PlayAni @0x2861350）：
          *   · aniID == 4（EAvgAniKind.AVG_Idle）→ null：NextInteract 的判等分支直接跳过整块，
          *     既不播动作也不排 idle（数据里 2956/3671 行都是 4，这是"大部分触摸只有表情"的根因）。
          *   · aniID ∈ 1..3（Hit / Idle / AVG_Hit）→ **CHAR_HIT_NAME = "AVG_Hit"**。
          *     PlayAni 的 ≤9 分支 `ldr x8,[0x4f4f000+0xee0]` 与 GSpineCharObj.PlayHit @0x286127C
          *     读的是**同一个字面量槽**，而该槽就是 dump.cs 的 CHAR_HIT_NAME（"AVG_Hit"，不是 "Hit"）
          *     ⇒ 1/2/3 全落这一支，所以"有动作的那些，动作永远是同一个"。
-         *     "Idle"（=2）理论上也该是待机，但真值这分支没有区分，照抄不改。
          *   · aniID > 9 → `Act_{0:D2}`，只在该骨真有这条动画时才播（部分换装的彩蛋动作）。
          * 骨架没有对应动画名 → null（不硬播不存在的动画）。*/
         string AniNameOf(int id, SkeletonAnimation skel)
@@ -1253,28 +1324,56 @@ namespace TkfmPlayer
             return HitNameOf(data);
         }
 
-        /* idleID → 排队待机动画名。真值 PlayIdle @0x28610A8：>9 → Act_NN；≤9 → 基础待机
-         *（AVG_Idle）。这里 ≤9 只认 AVG_Idle（回退 Idle 会把表情附件摘掉，见 CgActors 注释）。
-         * id<=0 也走 ≤9 这一支：真值 UI_SpineChar.PlayAni 播完动作后紧跟 PlayIdle(0, add:true)，
-         * 即"任何动作之后都要排一条 AVG_Idle"，否则骨架停在动作末帧（受击只有一帧的观感）。
-         * skel 用**路由后的那副骨**：双人两条 model_ 各有自己的 SkeletonData，
-         * 彩蛋动作只存在于其中一套时不能拿主骨的动画表判断。*/
-        string IdleNameOf(int id, SkeletonAnimation skel, bool preferTrueIdle = false)
+        /* idleID → 待机动画名（**单人** GSpineCharObj.PlayIdle @0x28610A8）：
+         * >9 → Act_NN；≤9（含 0）→ AVG_Idle。PlayIdle 的 ≤9 分支读固定常量
+         * 0x4f32000#0xa58（AVG_Idle），不是按枚举名——别和双人 GTwins.PlayAni 混了。 */
+        string IdleNameOf(int id, SkeletonAnimation skel)
         {
             var data = skel?.skeleton?.Data;
             if (data == null) return null;
-            /* preferTrueIdle（双人）：忽略 idleID>9 的 Act_NN，一律回骨架的 AVG_Idle。
-             * 【2026-12-03 实机反馈：双人动作播完不复原待机】双人块动作句的 idle 几乎恒等于
-             * ani（12014/12017/12020 全部相等，12001/13001 多为 ani+1），按 >9→Act_NN 排队
-             * 等于把动作自己再循环一次（探针实测 Act_19 在 3.75s 处 t 跳回 0.27 无限重播），
-             * 观感就是"动作没结束、没回待机"。单人保留 idleID>9→Act_NN（彩蛋待机姿势真值）。 */
-            if (!preferTrueIdle && id > 9)
+            if (id > 9)
             {
                 string act = string.Format("Act_{0:D2}", id);
                 if (data.FindAnimation(act) != null) return act;
             }
             return data.FindAnimation("AVG_Idle") != null ? "AVG_Idle"
                  : (data.FindAnimation("Idle") != null ? "Idle" : null);
+        }
+
+        /* ===== 双人（GTwinsSpineCharObj.PlayAni @0x2862C64）的命名真值 =====
+         * 与单人两处不同：
+         *   ① aniID 1..4 用 **EAvgAniKind 枚举名**（Hit/Idle/AVG_Hit/AVG_Idle），
+         *      不是 GSpineCharObj 的固定 CHAR_HIT_NAME；>4 才是 Act_{0:D2}。
+         *   ② idleID 同样按枚举名/Act_NN 原样排队（loop:true），**不是**"回 AVG_Idle"：
+         *      idle=ani 表示让该动作循环；idle=ani+1 表示接下一段（Act_13→Act_14 等）。
+         * 数据实测：12014/12017/12020 的 idle 全等于 ani；12001/13001 多为 ani+1
+         * （12001 grp12: Act_11→Act_12→Act_12；grp13: Act_13→Act_14）。 */
+        static string TwinKindName(int id)
+        {
+            switch (id)
+            {
+                case 1: return "Hit";
+                case 2: return "Idle";
+                case 3: return "AVG_Hit";
+                case 4: return "AVG_Idle";
+                default: return null;
+            }
+        }
+
+        string TwinAniNameOf(int id, SkeletonAnimation skel)
+        {
+            var data = skel?.skeleton?.Data;
+            if (data == null || id < 1) return null;
+            string name = id <= 4 ? TwinKindName(id) : string.Format("Act_{0:D2}", id);
+            return data.FindAnimation(name) != null ? name : null;
+        }
+
+        string TwinIdleNameOf(int id, SkeletonAnimation skel)
+        {
+            var data = skel?.skeleton?.Data;
+            if (data == null || id < 1) return null;
+            string name = id <= 4 ? TwinKindName(id) : string.Format("Act_{0:D2}", id);
+            return data.FindAnimation(name) != null ? name : null;
         }
 
         /* 语音时长（回退 0 = 未知）：bundle 名表条目在装载前 DurationOf 恒 0，
@@ -1345,6 +1444,11 @@ namespace TkfmPlayer
              * 的两条 SetActive(false)；游戏里气泡在计时到点后自己消失，这里照抄。
              * lastText 不清：BtnTalk 再打开时按真值 UpdateTalkIcon 重新 SetActive 同一句。 */
             HideTouchBubble();
+            /* 交互结束 → 下一次待机 180 s（UI_Home.OnInteractEnd @0x232577C 无条件写
+             * 0xBE2060=(0.0,180.0)；UI_ChaInfo 版本只在角色 GameObject 隐藏时写，
+             * 但本页是常驻鉴赏页，按 UI_Home 这条可重复触发的口径落地）。 */
+            idleCounter = 0f;
+            idleWait = TouchIdleEndWaitSec;
         }
 
         /// <summary>破衣计数起点同步：当前位置变化的每一处（装载首档 / 换装回放 / 束身衣手动切换）
@@ -1366,45 +1470,74 @@ namespace TkfmPlayer
                 var sys = boot != null ? boot.Audio : null;
                 // 游戏 SE 0x85（点开衣装的音效）——本地没导出 se133 时静默（ResolveSfx 落空会刷日志）
                 if (sys != null && data.ResolveSfx("se133") != null) sys.PlaySfx("se133");
-                /* 【2026-12-01 实机反馈 #1】破衣升档要有「屏幕变白 + 水珠附着」的全屏演出。
-                 * 游戏里这套效果是粒子叠出来的：ef61103 = Smoke(EF_ScreenSmoke_001)
-                 * + Water(EF_ScreenWater_001)（particles bundle），本播放器按同一套素材
-                 * 复刻三层（白闪 + 白雾 + 水珠，见 PlayBreakFlash 与 EnsureBreakFlash）。
-                 * 只在真的升档时播（同档重复点不重播）。*/
+                /* 破衣升档演出 = UI_Home/ef62058（7 个粒子发射器，2.0s 不循环）：
+                 * 整屏雾/水/白渐变 + 随机水珠(Twinkle) + 白烟(Smoke) + 下落闪光(Blink)。
+                 * 真值与口径见 PlayBreakFlash 上方注释；只在真的升档时播（同档重复点不重播）。*/
                 PlayBreakFlash(target);
             }
             breakClickCount -= add * BreakClothPerLevel;
         }
 
-        /* ================================================================ 破衣闪屏（实机反馈 #1）
-         * 素材（对应游戏 ef61103 的两层粒子，见 export_gallery_ui.py TEXTURE_TARGETS）：
-         *   screen_smoke.png = EF_ScreenSmoke_001 整张纹理（白雾，1024²）；
-         *   screen_water.png = EF_ScreenWater_001 整张纹理（稀疏水珠，1024²）。
-         * 玩法口径（播放器侧新增）：
-         *   · 白底层：全屏白 Image，alpha 0 → 0.92（Lv1/2 0.78，Lv3 最高）→ 0，总时长 0.42s；
-         *   · 白雾层：整屏铺满，起得比闪白慢、退得最晚 —— "屏幕发白"的本体；
-         *   · 水珠层：不转不缩，淡入后挂在屏幕上，最后一起退；
-         *   · 三层都 raycastTarget=false，不挡触摸；建在 ViewerRoot 最上层（sibling 最后）。
-         * Tick 在 TickTouch 里推进，与触摸时钟同源（冒烟可用 PumpTouchFrame 泵）。
-         * 破衣闪屏只在「档位真的变化」时触发：同档继续点不会反复白屏。 */
+        /* ================================================================ 破衣演出（UI_Home/ef62058 复刻）
+         * 真值：work/out/破衣特效_重逆向_2026-12-04/逆向报告.md（已核实，见同目录 核实结论_2026-12-04.md）。
+         * 游戏里这套不是"白底图 + 雾 + 水"三张图叠的，而是 UI_Home 下 ef62058 的 7 个粒子发射器：
+         * 系统 lengthInSec=2.0、不循环、playOnAwake；触发 = ClickMainPic 在 isBreakCloth 且
+         * SetSkin 成功那一支 SetGobjActive(false→true)。（旧实现按 ef61103 的两层图 + 纯白闪，已废。）
+         *
+         * 层（按 sortingOrder 从下到上；尺寸/位置 = 序列化真值 × BfUnitX/Y）：
+         *   5 Glow      EF_ScreenSmoke_001 整屏雾    1800×3000 @ (0,1500) life1.5 burst1
+         *   5 Glow(2)   Ef_gradient2       整屏白渐变 3000×3000 @ (0,1500) α0.282 life1.5
+         *   5 Smoke     smoke_sheet(6×6)   Box 1200×2000 @ (0,-343) burst10 life1.0~1.5 vy100~500
+         *   6 Glow(1)   EF_ScreenWater_001 整屏水    1500×3000 @ (0,1500) life1.5 sizeY 1.005→1.2
+         *   6 Blink     Ef_s4_Add          1200×2000 随机 burst10 + 10/s(0.64s) life0.5~0.8 vy-150~0
+         *   7 Twinkle   EF_Water_002(4×4)  Box 1298×2700 2 burst + 50/s(0.37s) life1.32~2.0
+         *   8 Distortion noise_07          屏幕空间折射 —— UI 层无法复现（报告 §八-2），不做。
+         *
+         * 曲线：整屏三层 alpha 都是 0→1@12.5%→0；Twinkle α1 保持到 47.9% 再淡出；
+         *       Blink 的 ColorModule 是关的（没有颜色曲线），闪烁来自 sizeOverLife 锯齿。
+         *
+         * 坐标：游戏设计稿 1242×2688 → 播放器 720×1600（x×0.5797 / y×0.5952，两轴不同，见文件头）。
+         * 组原点按画布中心解释（同 UI_Home 其余节点的 anchoredPosition 口径）：y=+1500、高 3000 的
+         * 整屏雾/水/白渐变因此盖住上半屏（0..3000），Smoke（y=-343、高 2000）盖下半屏，
+         * Twinkle 的 Box 1298×2700 正好铺满整屏（±1350）。合起来就是实机的"整片发白 + 水珠"。
+         *
+         * 只在「档位真的变化」时播；同档继续点不重播。Tick 在 TickTouch 里推进
+         * （与触摸时钟同源，冒烟用 PumpTouchFrame 泵）。全部 raycastTarget=false。 */
+        const float BreakFlashDur = 2.0f;      // ef62058 lengthInSec
+        const float BfUnitX = 720f / 1242f;    // 游戏设计稿 1242×2688 → 720×1600（两轴不同，见文件头）
+        const float BfUnitY = 1600f / 2688f;
         GameObject breakFlashGo;
-        Image breakFlashWhite, breakFlashSmoke, breakFlashWater;
-        RectTransform breakFlashSmokeRt, breakFlashWaterRt;
-        float breakFlashT = -1f;          // <0 = 不在播
-        float breakFlashDur = 0.42f;
-        int breakFlashLevel = 1;
-        const float BreakFlashPeakA = 0.92f;
+        Image bfFog, bfWaterSheet, bfGradient;
+        RectTransform bfFogRt, bfWaterSheetRt, bfGradientRt;
+        int bfSmokeBase, bfBlinkBase, bfTwinkleBase;
+        float breakFlashT = -1f;               // <0 = 不在播
 
-        /// <summary>破衣升档演出：level = 升到的新档（1..3），档位越高闪得越强。</summary>
+        /// <summary>一颗 UI 粒子（ef62058 的 Twinkle / Smoke / Blink 三个随机发射器用）。</summary>
+        class BfPart
+        {
+            public Image img;
+            public RectTransform rt;
+            public Sprite[] frames;    // null = 单帧（Blink）
+            public int frame;          // frames != null 时的当前帧
+            public float birth, life;  // 绝对起播时刻 / 寿命
+            public float x, y, vy;     // 画布坐标 + 速度（px/s，+y 向上）
+            public float w, h;         // 基准尺寸（px）
+            public bool puffs;         // true = alpha 0→1@12.5%→0（Smoke）
+            public bool flicker;       // true = sizeOverLife 锯齿（Blink）
+            public Color tint = Color.white;
+        }
+        readonly List<BfPart> bfParts = new List<BfPart>();
+        readonly Dictionary<string, Sprite[]> bfSheetCache = new Dictionary<string, Sprite[]>();
+
+        /// <summary>破衣升档演出。level 只为兼容旧调用保留 —— 游戏里 ef62058 只有一套，
+        /// 不随 1/2/3 档变强（旧实现的"档位越高越白"是播放器自创，已按真值去掉）。</summary>
         public void PlayBreakFlash(int level = 1)
         {
             if (IsHeadless || viewerRootGo == null) return;
             EnsureBreakFlash();
             if (breakFlashGo == null) return;
-            breakFlashLevel = Mathf.Clamp(level, 1, 3);
             breakFlashT = 0f;
-            // 档位越高：峰値更高、时长略长（Lv3 最"爽"）；Lv1 也保证看得见
-            breakFlashDur = breakFlashLevel >= 3 ? 0.5f : 0.42f;
+            SpawnBreakParticles();
             breakFlashGo.SetActive(true);
             breakFlashGo.transform.SetParent(viewerRootGo.transform, false);
             breakFlashGo.transform.SetAsLastSibling();   // 永远压在 UI 最上层（不被后续建的节点盖住）
@@ -1421,88 +1554,226 @@ namespace TkfmPlayer
             cg.blocksRaycasts = false;
             cg.interactable = false;
 
-            // 白底层（全屏纯白，alpha 由脚本控制）
-            var whiteGo = new GameObject("White", typeof(RectTransform), typeof(Image));
-            whiteGo.transform.SetParent(breakFlashGo.transform, false);
-            Stretch((RectTransform)whiteGo.transform);
-            breakFlashWhite = whiteGo.GetComponent<Image>();
-            breakFlashWhite.color = new Color(1f, 1f, 1f, 0f);
-            breakFlashWhite.raycastTarget = false;
-
-            /* 【2026-12-02 实机反馈 #1 重做】游戏里这层不是一张图，是粒子特效叠出来的：
-             *   particles bundle 的 ef61103 = 子节点 Smoke(EF_ScreenSmoke_001)
-             *                                 + Water(EF_ScreenWater_001)
-             * （同类 ef62058 还多 Twinkle/EF_Water_002，ef37021 是 Cum 版，均不是"屏幕变白挂水珠"
-             *  这套口径。）所以这里照 ef61103 复刻两层：
-             *   · Smoke = gallery/ui/screen_smoke.png（1024²，白雾，整屏铺满）→ 屏幕发白的本体；
-             *   · Water = gallery/ui/screen_water.png（1024²，稀疏水珠 alpha）→ 附着在屏幕上。
-             * 下面那层纯白 Image 仍保留 = 闪白，三层合成就是"屏幕变白 + 水珠"。 */
-            var smokeGo = new GameObject("Smoke", typeof(RectTransform), typeof(Image));
-            smokeGo.transform.SetParent(breakFlashGo.transform, false);
-            breakFlashSmokeRt = (RectTransform)smokeGo.transform;
-            breakFlashSmokeRt.anchorMin = breakFlashSmokeRt.anchorMax = new Vector2(0.5f, 0.5f);
-            breakFlashSmokeRt.pivot = new Vector2(0.5f, 0.5f);
-            breakFlashSmokeRt.sizeDelta = new Vector2(1850f, 1850f);   // 1024² → 720×1600 画布留余量
-            breakFlashSmokeRt.anchoredPosition = Vector2.zero;
-            breakFlashSmoke = smokeGo.GetComponent<Image>();
-            var smokeSp = LoadedSprite("screen_smoke");
-            if (smokeSp != null) { breakFlashSmoke.sprite = smokeSp; breakFlashSmoke.preserveAspect = true; }
-            breakFlashSmoke.color = new Color(1f, 1f, 1f, 0f);
-            breakFlashSmoke.raycastTarget = false;
-
-            var waterGo = new GameObject("Water", typeof(RectTransform), typeof(Image));
-            waterGo.transform.SetParent(breakFlashGo.transform, false);
-            breakFlashWaterRt = (RectTransform)waterGo.transform;
-            breakFlashWaterRt.anchorMin = breakFlashWaterRt.anchorMax = new Vector2(0.5f, 0.5f);
-            breakFlashWaterRt.pivot = new Vector2(0.5f, 0.5f);
-            breakFlashWaterRt.sizeDelta = new Vector2(1850f, 1850f);
-            breakFlashWaterRt.anchoredPosition = Vector2.zero;
-            breakFlashWater = waterGo.GetComponent<Image>();
-            var waterSp = LoadedSprite("screen_water");
-            if (waterSp != null) { breakFlashWater.sprite = waterSp; breakFlashWater.preserveAspect = true; }
-            breakFlashWater.color = new Color(1f, 1f, 1f, 0f);
-            breakFlashWater.raycastTarget = false;
+            /* 建节点顺序 = ef62058 的 sortingOrder：5 雾/白渐变/烟 → 6 水/闪点 → 7 水珠。
+             * 尺寸与位置全部取序列化真值（1800×3000 @ y1500 等），乘两轴换算系数。 */
+            bfFog = NewBfLayer("Fog", "screen_smoke", 1800f, 3000f, 1500f, out bfFogRt);
+            bfGradient = NewBfLayer("WhiteGradient", "ef_gradient2", 3000f, 3000f, 1500f, out bfGradientRt);
+            bfSmokeBase = CreateBfPool("Smoke", 10);            // sort 5
+            bfWaterSheet = NewBfLayer("WaterSheet", "screen_water", 1500f, 3000f, 1500f, out bfWaterSheetRt);
+            bfBlinkBase = CreateBfPool("Blink", 13);            // sort 6
+            bfTwinkleBase = CreateBfPool("Twinkle", 11);        // sort 7
 
             breakFlashGo.SetActive(false);
+        }
+
+        /// <summary>整屏层：sprite + 序列化尺寸/位置（游戏单位），建在 BreakFlash 下。</summary>
+        Image NewBfLayer(string name, string spriteKey, float gw, float gh, float gy, out RectTransform rt)
+        {
+            var go = new GameObject(name, typeof(RectTransform), typeof(Image));
+            go.transform.SetParent(breakFlashGo.transform, false);
+            rt = (RectTransform)go.transform;
+            rt.anchorMin = rt.anchorMax = new Vector2(0.5f, 0.5f);
+            rt.pivot = new Vector2(0.5f, 0.5f);
+            rt.sizeDelta = new Vector2(gw * BfUnitX, gh * BfUnitY);
+            rt.anchoredPosition = new Vector2(0f, gy * BfUnitY);
+            var img = go.GetComponent<Image>();
+            img.sprite = LoadedSprite(spriteKey);
+            img.preserveAspect = false;
+            img.raycastTarget = false;
+            img.color = new Color(1f, 1f, 1f, 0f);
+            img.enabled = img.sprite != null;      // 缺素材时不要留一个白方块
+            return img;
+        }
+
+        /// <summary>随机粒子池（先建好、播的时候只改参数，避免每次破衣都 Instantiate 一堆节点）。</summary>
+        int CreateBfPool(string prefix, int count)
+        {
+            int baseIdx = bfParts.Count;
+            for (int i = 0; i < count; i++)
+            {
+                var go = new GameObject(prefix + i, typeof(RectTransform), typeof(Image));
+                go.transform.SetParent(breakFlashGo.transform, false);
+                var rt = (RectTransform)go.transform;
+                rt.anchorMin = rt.anchorMax = new Vector2(0.5f, 0.5f);
+                rt.pivot = new Vector2(0.5f, 0.5f);
+                rt.sizeDelta = Vector2.zero;
+                var img = go.GetComponent<Image>();
+                img.raycastTarget = false;
+                img.color = new Color(1f, 1f, 1f, 0f);
+                img.enabled = false;
+                bfParts.Add(new BfPart { img = img, rt = rt });
+            }
+            return baseIdx;
+        }
+
+        /// <summary>图集切帧（cols×rows，行优先、左→右、上→下，与 UVModule 一致）。</summary>
+        Sprite[] SheetFrames(string key, int cols, int rows)
+        {
+            if (bfSheetCache.TryGetValue(key, out var cached)) return cached;
+            var tex = LoadTex("gallery/ui/" + key + ".png");
+            if (tex == null) { bfSheetCache[key] = null; return null; }
+            var arr = new Sprite[cols * rows];
+            float fw = tex.width / (float)cols, fh = tex.height / (float)rows;
+            for (int r = 0; r < rows; r++)
+                for (int c = 0; c < cols; c++)
+                {
+                    float x = c * fw, y = tex.height - (r + 1) * fh;   // 纹理 y 轴向上
+                    arr[r * cols + c] = Sprite.Create(tex, new Rect(x, y, fw, fh),
+                        new Vector2(0.5f, 0.5f), 100f, 0, SpriteMeshType.FullRect);
+                }
+            bfSheetCache[key] = arr;
+            return arr;
+        }
+
+        /// <summary>每次起播重新抽参数（等价于 ParticleSystem 的 autoRandomSeed）。</summary>
+        void SpawnBreakParticles()
+        {
+            var dropFrames = SheetFrames("ef_water_002", 4, 4);     // Twinkle 4×4（只用前 8 帧）
+            var puffFrames = SheetFrames("smoke_sheet", 6, 6);      // Smoke 6×6 逐帧
+            var sparkSp = LoadedSprite("ef_s4");                    // Blink 单帧
+
+            // Twinkle：2 burst + rate 50/s 衰减到 0（0.185×2.0s≈0.37s）≈ 9 颗 = 11 颗
+            for (int i = 0; i < 11; i++)
+            {
+                var p = bfParts[bfTwinkleBase + i];
+                p.birth = i < 2 ? 0f : Random.Range(0f, 0.37f);
+                p.life = Random.Range(1.32f, 2.0f);
+                p.x = Random.Range(-649f, 649f) * BfUnitX;          // Box 1298×2700，中心 (0,0)
+                p.y = Random.Range(-1350f, 1350f) * BfUnitY;
+                p.vy = 200f * BfUnitY;
+                p.w = Random.Range(50f, 100f) * BfUnitX;            // sizeX [50,100]
+                p.h = Random.Range(300f, 600f) * BfUnitY;           // sizeY [300,600]
+                p.puffs = false; p.flicker = false;
+                p.tint = Color.white;
+                p.frames = dropFrames;
+                p.frame = -1;
+                p.img.sprite = dropFrames != null && dropFrames.Length > 0
+                    ? dropFrames[Random.Range(0, Mathf.Min(8, dropFrames.Length))]   // startFrame∈[0,0.5]
+                    : null;
+            }
+
+            // Smoke：burst 10，Box 1200×2000 @ (0,-343)，寿命 1.0~1.5，vy 100~500，6×6 逐帧
+            for (int i = 0; i < 10; i++)
+            {
+                var p = bfParts[bfSmokeBase + i];
+                p.birth = 0f;
+                p.life = Random.Range(1.0f, 1.5f);
+                p.x = Random.Range(-600f, 600f) * BfUnitX;
+                p.y = (-343f + Random.Range(-1000f, 1000f)) * BfUnitY;
+                p.vy = Random.Range(100f, 500f) * BfUnitY;
+                float sz = Random.Range(500f, 2000f);               // 非 3D，sizeY 不参与
+                p.w = sz * BfUnitX; p.h = sz * BfUnitY;
+                p.puffs = true; p.flicker = false;
+                p.tint = Color.white;
+                p.frames = puffFrames;
+                p.frame = -1;
+                p.img.sprite = puffFrames != null && puffFrames.Length > 0 ? puffFrames[0] : null;
+            }
+
+            // Blink：burst 10 + rate 10/s 衰减（0.321×2.0s≈0.64s）≈ 3 颗；寿命 0.5~0.8，
+            // vy -150~0（下落），闪烁来自 sizeOverLife；ColorModule 关闭 → α 恒 1，颜色走 startColor。
+            for (int i = 0; i < 13; i++)
+            {
+                var p = bfParts[bfBlinkBase + i];
+                p.birth = i < 10 ? 0f : Random.Range(0f, 0.64f);
+                p.life = Random.Range(0.5f, 0.8f);
+                p.x = Random.Range(-600f, 600f) * BfUnitX;          // Box 1200×2000 @ (0,0)
+                p.y = Random.Range(-1000f, 1000f) * BfUnitY;
+                p.vy = Random.Range(-150f, 0f) * BfUnitY;
+                float sz = Random.Range(50f, 100f);
+                p.w = sz * BfUnitX; p.h = sz * BfUnitY;
+                p.puffs = false; p.flicker = true;
+                p.tint = new Color(1f, 0.6557f, 0.8808f, 1f);       // startColor maxColor
+                p.frames = null; p.frame = -1;
+                p.img.sprite = sparkSp;
+            }
+        }
+
+        /// <summary>整屏三层的颜色曲线：0 → 1.0 @12.5% 寿命 → 0 @100%（ef62058 真值）。</summary>
+        static float BfScreenAlpha(float u)
+        {
+            if (u <= 0f || u >= 1f) return 0f;
+            return u < 0.125f ? u / 0.125f : 1f - (u - 0.125f) / 0.875f;
+        }
+
+        /// <summary>Blink 的 sizeOverLife 锯齿（真值关键帧，非正弦）。</summary>
+        static float BfFlicker(float u)
+        {
+            // (t,v): 0→1, .1751→.2867, .2043→.7904, .4461→.1587, .4799→.6559, .7358→.0599, .7562→.4087, 1→0
+            float[] kt = { 0f, 0.1751f, 0.2043f, 0.4461f, 0.4799f, 0.7358f, 0.7562f, 1f };
+            float[] kv = { 1f, 0.2867f, 0.7904f, 0.1587f, 0.6559f, 0.0599f, 0.4087f, 0f };
+            u = Mathf.Clamp01(u);
+            for (int i = 1; i < kt.Length; i++)
+            {
+                if (u > kt[i]) continue;
+                float f = (u - kt[i - 1]) / Mathf.Max(1e-5f, kt[i] - kt[i - 1]);
+                return Mathf.Lerp(kv[i - 1], kv[i], f);
+            }
+            return 0f;
+        }
+
+        static void SetBfAlpha(Image img, float a)
+        {
+            if (img == null) return;
+            img.color = new Color(1f, 1f, 1f, Mathf.Clamp01(a));
+            if (img.sprite != null) img.enabled = a > 0.001f;
         }
 
         void ApplyBreakFlashFrame(float t)
         {
             if (breakFlashGo == null) return;
-            float u = Mathf.Clamp01(t / Mathf.Max(1e-3f, breakFlashDur));
-            /* 白底：0→0.36 快速顶到峰值，0.36→1 缓退（原作闪白是"啪"一下再消失，
-             * 两边对称会显得软）。峰值随档位：Lv1 0.72 / Lv2 0.84 / Lv3 0.92。 */
-            float peak = breakFlashLevel >= 3 ? BreakFlashPeakA
-                       : breakFlashLevel == 2 ? 0.84f : 0.72f;
-            float a;
-            if (u < 0.36f) a = peak * (u / 0.36f);
-            else a = peak * (1f - Mathf.InverseLerp(0.36f, 1f, u));
-            if (breakFlashWhite != null)
-                breakFlashWhite.color = new Color(1f, 1f, 1f, Mathf.Clamp01(a));
-            if (breakFlashSmoke != null)
+            /* 整屏三层：life 1.5s，alpha 0→1@12.5%→0；白渐变的有效起始色是 α0.282。
+             * 水层另有 sizeOverLife.y = 1.2 × curve(0.8374→1)。 */
+            float u15 = t / 1.5f;
+            float aScreen = BfScreenAlpha(u15);
+            SetBfAlpha(bfFog, aScreen);
+            SetBfAlpha(bfGradient, aScreen * 0.282f);
+            SetBfAlpha(bfWaterSheet, aScreen);
+            if (bfWaterSheetRt != null)
             {
-                /* 白雾层（ef61103 的 Smoke）：起得比闪白慢一拍、退得最晚 —— 它是"屏幕发白"
-                 * 的本体，闪白只是那一"啪"。0→0.18 淡入到 0.95，0.18→0.62 保持，之后退出。 */
-                float su;
-                if (u < 0.18f) su = Mathf.InverseLerp(0f, 0.18f, u);
-                else if (u < 0.62f) su = 1f;
-                else su = 1f - Mathf.InverseLerp(0.62f, 1f, u);
-                breakFlashSmoke.color = new Color(1f, 1f, 1f, Mathf.Clamp01(su) * 0.95f);
-                float ss = Mathf.Lerp(1f, 1.06f, u);      // 极轻微外扩，避免"死图"
-                breakFlashSmokeRt.localScale = new Vector3(ss, ss, 1f);
+                float ys = 1.2f * Mathf.Lerp(0.8374f, 1f, Mathf.Clamp01(u15));
+                bfWaterSheetRt.sizeDelta = new Vector2(1500f * BfUnitX, 3000f * BfUnitY * ys);
             }
-            if (breakFlashWater != null)
+
+            for (int i = 0; i < bfParts.Count; i++)
             {
-                /* 水珠层（ef61103 的 Water）：挂上去就不动 —— 不旋转、缩放基本不变，
-                 * 只做透明度淡入淡出（0→0.22 进，0.22→0.7 停，0.7→1 退）。 */
-                float wu;
-                if (u < 0.22f) wu = Mathf.InverseLerp(0f, 0.22f, u);
-                else if (u < 0.7f) wu = 1f;
-                else wu = 1f - Mathf.InverseLerp(0.7f, 1f, u);
-                breakFlashWater.color = new Color(1f, 1f, 1f, Mathf.Clamp01(wu));
-                float ws = Mathf.Lerp(1f, 1.02f, u);
-                breakFlashWaterRt.localScale = new Vector3(ws, ws, 1f);
-                breakFlashWaterRt.localRotation = Quaternion.identity;
+                var p = bfParts[i];
+                if (p.img == null || p.img.sprite == null) { if (p.img != null) p.img.enabled = false; continue; }
+                float age = t - p.birth;
+                if (age < 0f || age >= p.life) { p.img.enabled = false; continue; }
+                float u = age / p.life;
+
+                float a;
+                if (p.puffs) a = BfScreenAlpha(u);                       // Smoke：同整屏曲线
+                else if (p.flicker) a = 1f;                              // Blink：无颜色曲线
+                else a = u < 0.479f ? 1f : 1f - (u - 0.479f) / 0.521f;   // Twinkle：47.9% 后淡出
+
+                float y = p.y + p.vy * age;
+                if (!p.puffs && !p.flicker)
+                {
+                    // Twinkle 的 y 速度按曲线在 14.9% 寿命内从 1 衰减到 0.0029
+                    float k = p.life * 0.1491f;
+                    float vt = Mathf.Min(age, k);
+                    y = p.y + p.vy * (vt - vt * vt / (2f * Mathf.Max(1e-3f, k)));
+                }
+
+                float scale;
+                if (p.puffs) scale = Mathf.Lerp(0.6894f, 1f, u);         // Smoke sizeOverLife 0.69→1
+                else if (p.flicker) scale = BfFlicker(u);                 // Blink 锯齿
+                else scale = u < 0.1f ? u / 0.1f : Mathf.Lerp(1f, 0.8153f, (u - 0.1f) / 0.9f);
+
+                p.rt.anchoredPosition = new Vector2(p.x, y);
+                p.rt.sizeDelta = new Vector2(p.w * scale, p.h * scale);
+
+                if (p.puffs && p.frames != null && p.frames.Length > 1)
+                {
+                    int f = Mathf.Clamp(Mathf.FloorToInt(u * p.frames.Length), 0, p.frames.Length - 1);
+                    if (f != p.frame) { p.frame = f; p.img.sprite = p.frames[f]; }
+                }
+
+                if (a <= 0.002f) { p.img.enabled = false; continue; }
+                p.img.color = new Color(p.tint.r, p.tint.g, p.tint.b, Mathf.Clamp01(a));
+                p.img.enabled = true;
             }
         }
 
@@ -1510,33 +1781,53 @@ namespace TkfmPlayer
         {
             if (breakFlashT < 0f || breakFlashGo == null) return;
             breakFlashT += dt;
-            if (breakFlashT >= breakFlashDur)
-            {
-                breakFlashT = -1f;
-                breakFlashGo.SetActive(false);
-                if (breakFlashWhite != null) breakFlashWhite.color = new Color(1f, 1f, 1f, 0f);
-                if (breakFlashSmoke != null) breakFlashSmoke.color = new Color(1f, 1f, 1f, 0f);
-                if (breakFlashWater != null) breakFlashWater.color = new Color(1f, 1f, 1f, 0f);
-                return;
-            }
+            if (breakFlashT >= BreakFlashDur) { StopBreakFlash(); return; }
             ApplyBreakFlashFrame(breakFlashT);
         }
 
-        /// <summary>破衣闪屏是否在播（冒烟断言）。</summary>
+        /// <summary>立刻收掉（换角色/关页/播完）。</summary>
+        void StopBreakFlash()
+        {
+            breakFlashT = -1f;
+            if (breakFlashGo != null) breakFlashGo.SetActive(false);
+            SetBfAlpha(bfFog, 0f);
+            SetBfAlpha(bfWaterSheet, 0f);
+            SetBfAlpha(bfGradient, 0f);
+            for (int i = 0; i < bfParts.Count; i++)
+                if (bfParts[i].img != null) bfParts[i].img.enabled = false;
+        }
+
+        /// <summary>破衣演出是否在播（冒烟断言）。</summary>
         public bool BreakFlashPlaying => breakFlashT >= 0f && breakFlashGo != null && breakFlashGo.activeSelf;
-        /// <summary>破衣闪屏白底层当前 alpha（冒烟断言）。</summary>
-        public float BreakFlashWhiteAlpha => breakFlashWhite != null ? breakFlashWhite.color.a : 0f;
-        /// <summary>破衣闪屏「雾+水」两层里较大的 alpha（冒烟沿用旧名，断言峰值/收尾）。</summary>
+        /// <summary>演出总时长（= ef62058 lengthInSec，冒烟按它泵帧）。</summary>
+        public float BreakFlashDuration => BreakFlashDur;
+        /// <summary>整屏三层里的最大 alpha（冒烟断言峰值/收尾）。</summary>
+        public float BreakFlashWhiteAlpha => Mathf.Max(
+            bfFog != null ? bfFog.color.a : 0f,
+            Mathf.Max(bfWaterSheet != null ? bfWaterSheet.color.a : 0f,
+                      bfGradient != null ? bfGradient.color.a : 0f));
+        /// <summary>「雾+水」两层里较大的 alpha（冒烟沿用旧名）。</summary>
         public float BreakFlashCumAlpha => Mathf.Max(
-            breakFlashSmoke != null ? breakFlashSmoke.color.a : 0f,
-            breakFlashWater != null ? breakFlashWater.color.a : 0f);
-        /// <summary>两层素材（screen_smoke / screen_water）是否都装载成功。</summary>
-        public bool BreakFlashHasSprite => breakFlashSmoke != null && breakFlashSmoke.sprite != null
-                                        && breakFlashWater != null && breakFlashWater.sprite != null;
+            bfFog != null ? bfFog.color.a : 0f,
+            bfWaterSheet != null ? bfWaterSheet.color.a : 0f);
+        /// <summary>核心两层素材（screen_smoke / screen_water）是否都装载成功。</summary>
+        public bool BreakFlashHasSprite => bfFog != null && bfFog.sprite != null
+                                        && bfWaterSheet != null && bfWaterSheet.sprite != null;
         /// <summary>雾层的 alpha（探针可用）。</summary>
-        public float BreakFlashSmokeAlpha => breakFlashSmoke != null ? breakFlashSmoke.color.a : 0f;
-        /// <summary>水珠层的 alpha（探针可用）。</summary>
-        public float BreakFlashWaterAlpha => breakFlashWater != null ? breakFlashWater.color.a : 0f;
+        public float BreakFlashSmokeAlpha => bfFog != null ? bfFog.color.a : 0f;
+        /// <summary>水层的 alpha（探针可用）。</summary>
+        public float BreakFlashWaterAlpha => bfWaterSheet != null ? bfWaterSheet.color.a : 0f;
+        /// <summary>当前在屏上的随机粒子数（Twinkle + Smoke + Blink）。</summary>
+        public int BreakFlashLiveParts
+        {
+            get
+            {
+                int n = 0;
+                for (int i = 0; i < bfParts.Count; i++)
+                    if (bfParts[i].img != null && bfParts[i].img.enabled) n++;
+                return n;
+            }
+        }
 
         // 待机（UI_ChaInfo.Update / PlayDefaultInteract）：counter<0 不计，超时抽 touchID=100
         /* 【2026-12-01 用户反馈 #3】语音页打开时**禁止待机自动播报**：
@@ -1551,7 +1842,7 @@ namespace TkfmPlayer
                 return;
             }
             idleCounter += dt;
-            if (idleCounter < TouchIdleWaitSec) return;
+            if (idleCounter < idleWait) return;
             idleCounter = -TouchIdleCooldownSec;
             var tc = TouchCharOf(SelectedId);
             if (tc == null || !tc.pools.ContainsKey(100)) return;

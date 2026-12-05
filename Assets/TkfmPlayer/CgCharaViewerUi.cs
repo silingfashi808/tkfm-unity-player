@@ -991,8 +991,8 @@ namespace TkfmPlayer
                 if (!go.activeSelf) continue;
                 string n = go.name;
                 if (n == "TouchArea" || n == "BtnEye" || n == "Talk") continue;
-                /* BreakFlash（破衣闪屏）是演出层，不是 UI：它自己只有 0.4s 生命周期，
-                 * 进沉浸时不去动它（动它会让"隐藏 UI"后的破衣反馈消失）。 */
+                /* BreakFlash（破衣演出）是演出层，不是 UI：它自己只有 2.0s 生命周期
+                 * （ef62058 lengthInSec），进沉浸时不去动它（动它会让"隐藏 UI"后的破衣反馈消失）。 */
                 if (n == "BreakFlash") continue;
                 if (!immersiveSaved.Contains(go)) immersiveSaved.Add(go);
                 go.SetActive(false);
@@ -1273,8 +1273,8 @@ namespace TkfmPlayer
          * cb12001/13001/12014/12017/12020 = 合并 spine：一个 prefab 内 model_<左>+model_<右>
          * 两组骨，真值 GTwinsSpineCharObj 带 charSkeletonAni_L（副骨）。装载走既有
          * actors.Load(cb) —— cb 号即 charID，CgActors 会把副骨填到 SAnimAlt 并同步起播
-         * AVG_Idle。鉴赏页的衣架/暴露度/触摸仍只作用于主骨（副骨不参与分区：合并 prefab 的
-         * Touch_NN 挂在 Touch 节点下，天然覆盖整体）。 */
+         * AVG_Idle。衣架/暴露度经 CgActors.SetCharSkin 同时写主/副骨（真值 GTwins.SetSkin
+         * @0x28631F4）；触摸分区不按骨划分（Touch_NN 挂在 Touch 节点下，天然覆盖整体）。 */
         public void SelectTwins(int cb)
         {
             if (IsHeadless) return;
@@ -1569,7 +1569,7 @@ namespace TkfmPlayer
             SpineLoaded = true;
             SpineAnimationName = actor.SAnim != null && actor.SAnim.state != null
                 ? (actor.SAnim.state.GetCurrent(0)?.Animation?.Name ?? "") : "";
-            ResetTouchState();                    // 新骨架：连点窗口/反应状态/分区全部重来
+            ResetTouchState(false);               // 新骨架：连点窗口/反应状态/分区重来；待机计时保留
             RebuildTouchZones();
             // 回放当前 diff（CheckDiffCloth 口径）：新骨架缺该档 → 回首档（2026-11-23：无 0 档）
             var ds = DiffStates();

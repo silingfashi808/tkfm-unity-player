@@ -240,13 +240,13 @@ public static class CgCharaShot
                 : "D:/Unity/exp/out/chara_smoke/chara_shot_viewer.png";
             Debug.Log($"[chara-shot] viewer -> {viewerPng}");
             WritePng(texA, viewerPng);
-            // 页 2b：破衣闪屏（2026-12-01 实机反馈 #1）—— 手动起播 break flash 到峰值帧出图，
-            // 供数值核对「全屏白 + EF_ScreenCum_001 白浊叠加」是否真的上屏。
+            // 页 2b：破衣演出（2026-12-04 重逆向：UI_Home/ef62058 的 7 发射器）——
+            // 手动起播到峰值帧出图，供核对「上半屏白雾/水 + 下半屏烟 + 随机水珠」是否上屏。
             string breakPng = null;
             try
             {
                 viewer.PlayBreakFlash(3);
-                viewer.PumpTouchFrame(0.12f);          // 峰值附近（0.36×0.5s=0.18s 前）
+                viewer.PumpTouchFrame(0.19f);          // 峰值 = 1.5s×12.5% ≈ 0.1875s
                 Canvas.ForceUpdateCanvases();
                 var texB2 = Capture(stage, canvas, uiCam, w, h);
                 breakPng = "D:/Unity/exp/out/chara_smoke/chara_shot_breakflash.png";

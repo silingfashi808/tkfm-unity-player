@@ -828,19 +828,22 @@ public static class CgCharaViewerSmoke
             Check("t-break-cloth-level-up", viewer.CurrentDiff == Mathf.Min(3, diffBefore + 1)
                   && viewer.BreakClickCount == 0,
                   $"diff {diffBefore}->{viewer.CurrentDiff} count={viewer.BreakClickCount}");
-            /* 【2026-12-01 实机反馈 #1】破衣升档必须播「屏幕变白模拟射精」素材：
-             * screen_cum.png = EF_ScreenCum_001（解包全屏白浊贴图）必须装载成功，
-             * 且升档瞬间 White/Cum 两层都起播、alpha 从 0 开始往上走。*/
+            /* 破衣演出 = UI_Home/ef62058（2026-12-04 重逆向后按真值实现）：
+             * 整屏雾(screen_smoke) + 整屏水(screen_water) + 白渐变(ef_gradient2)
+             * + 随机水珠(Twinkle) + 白烟(Smoke) + 下落闪光(Blink)，总时长 2.0s（lengthInSec）。
+             * 起播瞬间三层素材必须装载成功，峰值（0.1875s）白层 α≈1、雾/水 α≈1、粒子在屏上。*/
             Check("t-break-flash-starts", viewer.BreakFlashPlaying && viewer.BreakFlashHasSprite,
                   $"playing={viewer.BreakFlashPlaying} sprite={viewer.BreakFlashHasSprite}");
-            viewer.PumpTouchFrame(0.1f);
-            Check("t-break-flash-peak", viewer.BreakFlashWhiteAlpha > 0.2f
-                  && viewer.BreakFlashCumAlpha > 0.05f,
-                  $"白={viewer.BreakFlashWhiteAlpha:F2} 白浊={viewer.BreakFlashCumAlpha:F2}");
-            for (int i = 0; i < 60; i++) viewer.PumpTouchFrame(1f / 60f);
+            viewer.PumpTouchFrame(0.19f);
+            Check("t-break-flash-peak", viewer.BreakFlashWhiteAlpha > 0.8f
+                  && viewer.BreakFlashCumAlpha > 0.8f && viewer.BreakFlashLiveParts > 5,
+                  $"白层={viewer.BreakFlashWhiteAlpha:F2} 雾水={viewer.BreakFlashCumAlpha:F2} "
+                  + $"粒子={viewer.BreakFlashLiveParts}");
+            for (int i = 0; i < 140; i++) viewer.PumpTouchFrame(1f / 60f);   // > 2.0s，跨过演出
             Check("t-break-flash-ends", !viewer.BreakFlashPlaying
                   && viewer.BreakFlashWhiteAlpha <= 0.001f && viewer.BreakFlashCumAlpha <= 0.001f,
-                  $"playing={viewer.BreakFlashPlaying} 白={viewer.BreakFlashWhiteAlpha:F3} 白浊={viewer.BreakFlashCumAlpha:F3}");
+                  $"playing={viewer.BreakFlashPlaying} 白层={viewer.BreakFlashWhiteAlpha:F3} "
+                  + $"雾水={viewer.BreakFlashCumAlpha:F3}");
             for (int i = 0; i < 5; i++) viewer.TouchAt(breastPt.Value.x, breastPt.Value.y);
             Check("t-break-cloth-clamp3", viewer.CurrentDiff == 3 && viewer.BreakClickCount == 0,
                   $"diff={viewer.CurrentDiff} count={viewer.BreakClickCount}（clamp 3）");
@@ -905,9 +908,9 @@ public static class CgCharaViewerSmoke
                   rowInfo.Contains("type=Sliced") && rowInfo.Contains("mult=1.73")
                   && rowInfo.Contains("border=(23.00"),
                   rowInfo);
-            /* 语音页开着时待机自动播报必须停：泵 15 秒（真值阈值 180 s，见
-             * TouchIdleWaitSec）后不应出现触摸段/新台词（旧实现会在语音页里突然插一句
-             * 待机台词并抢语音槽）。 */
+            /* 语音页开着时待机自动播报必须停：泵 15 秒（待机档位见
+             * TouchIdleShowWaitSec/TouchIdleEndWaitSec）后不应出现触摸段/新台词（旧实现会在
+             * 语音页里突然插一句待机台词并抢语音槽）。 */
             {
                 viewer.SetIdleEnabledForTest(true);
                 string beforeText = viewer.LastTouchText;
@@ -1066,16 +1069,34 @@ public static class CgCharaViewerSmoke
                 Check("v4-twins-act-complete",
                       actDur > 0f && maxT >= switchAt - 0.05f && maxT <= switchAt + 0.05f,
                       $"actDur={actDur:F2} mix={idleMix:F2} 换轨时刻={maxT:F2}（期望 {switchAt:F2}）frames={f}");
-                /* 【2026-12-03 实机修复：双人动作播完不复原待机】
-                 * 双人块动作句的 idle 几乎恒等于 ani（本行 idleID=14 而 ani=13；12020 全等），
-                 * 旧实现按 idleID>9→Act_NN 排队 = 把动作自己再循环一次（探针实测 Act_19 在
-                 * 3.75s 处 t 跳回 0.27 无限重播）。现在双人（IsTwinsMode）动作后一律回 AVG_Idle，
-                 * 动作骨与另一副骨都回到各自的待机循环；单人的 idleID>9 彩蛋待机姿势不变。 */
+                /* 【2026-12-04 真值复核】双人块的 idleID 必须按 GTwinsSpineCharObj.PlayAni
+                 * @0x2862C64 原样排队：本行 10034 ani=13/idle=14 → Act_13 播完接 **Act_14**
+                 * （loop:true，编舞第二段），不是 AVG_Idle。10035 本行 idleID=4 → AVG_Idle。
+                 * 12-03 的 preferTrueIdle 把 >4 的 idle 一律改 AVG_Idle，等于裁掉编舞后半段/
+                 * 循环——这是"动作播一半停了"的根因，已回滚。 */
                 Check("v4-twins-each-idle",
-                      viewer.TwinAnimationOf(10034) == "AVG_Idle"
+                      viewer.TwinAnimationOf(10034) == "Act_14" && viewer.TwinLoopOf(10034)
                       && viewer.TwinAnimationOf(10035) == "AVG_Idle",
-                      $"34='{viewer.TwinAnimationOf(10034)}' 35='{viewer.TwinAnimationOf(10035)}'"
-                      + "（双人动作后都回 AVG_Idle，不再循环 Act）");
+                      $"34='{viewer.TwinAnimationOf(10034)}'(loop={viewer.TwinLoopOf(10034)}) "
+                      + $"35='{viewer.TwinAnimationOf(10035)}'"
+                      + "（idleID 原值：Act_13→Act_14 循环；35 的 idle=4→AVG_Idle）");
+            }
+            /* ---- 13d2) 【2026-12-04】双人换装/暴露度必须同时改**两副骨**：
+             * 真值 GTwinsSpineCharObj.SetSkin @0x28631F4 对 charSkeleton_L(+0xF8) 和
+             * charSkeleton(+0x38) 各 SetSkin + SetSlotAttachmentsToSetupPose + state.Apply。
+             * 旧实现只打主骨 → 副骨停在 default/旧档（用户实机：按钮对副骨无效）。 */
+            {
+                string m0 = viewer.SpineSAnim?.skeleton?.Skin?.Name ?? "";
+                string a0 = viewer.TwinSkinOf(10035);
+                Check("v7-twins-skin-both-load", m0 == a0 && m0.StartsWith("Lv"),
+                      $"main='{m0}' alt(10035)='{a0}'（装载后两骨同 skin）");
+                viewer.PressClothBtn();
+                string m1 = viewer.SpineSAnim?.skeleton?.Skin?.Name ?? "";
+                string a1 = viewer.TwinSkinOf(10035);
+                Check("v7-twins-skin-both-cycle",
+                      m1 == a1 && m1 == "Lv" + viewer.CurrentDiff,
+                      $"main='{m1}' alt(10035)='{a1}' diff={viewer.CurrentDiff}"
+                      + "（BtnCloth 循环后副骨必须跟主骨同档）");
             }
             /* ---- 13e) 【2026-12-03 双人逆向】cb12020（白衣天使 露露 & 护士 优璃）热区 + 触摸组语音页。
              * prefab 真值：每个换装变体 8 个 PolygonCollider2D（_0 = Touch_00..07 =
@@ -1201,11 +1222,13 @@ public static class CgCharaViewerSmoke
                   $"句行 {accentRows} 条，最宽强调条 {accentMax:F1}px（应 5px；整行会是数百 px）");
             viewer.CloseVoicePage();
 
-            /* 【2026-12-04 实机反馈：剪裁之红姐妹双人动作不恢复待机】
-             * cb12001 grp12：10034/10035 各播 Act_11（伸手）→ Act_12（两手相碰保持循环），
-             * 第 4/5 行 ani=4 idle=4 在游戏里是「回 AVG_Idle」（手分开）。
-             * 旧实现把 ani==4 整行当"纯表情路"跳过（连 idle 都不排）→ 停在 Act_12 永不分开。
-             * 现在 ani==4 仍执行 idle → 两副骨都必须回到 AVG_Idle。 */
+            /* 【2026-12-04 真值复核：剪裁之红姐妹 grp12】
+             * cb12001 grp12：10034/10035 各 (ani=11, idle=12) → Act_11（伸手）播完由
+             * GTwins.PlayAni 的 AddAnimation 接 **Act_12**（两手相碰，loop:true）；第三行
+             * (10034, ani=12, idle=12) 命中 current==act 分支（不重启、不换轨）；第 4/5 行
+             * ani=4 在 NextInteract @0x244AC74 **整块跳过**（不是"回 AVG_Idle"）。
+             * ⇒ 组结束后两副骨应停在 Act_12 循环。12-04 那版让 ani=4 执行 idle，把 Act_12
+             * 换回 AVG_Idle（手分开）——这才是"动作播一半停了"的实机现象，已回滚。 */
             {
                 int gi12 = viewer.TouchGroupIndexForTest(0, 12);
                 Check("v5-redblue-grp12-found", gi12 >= 0, $"gi={gi12}");
@@ -1213,14 +1236,16 @@ public static class CgCharaViewerSmoke
                 {
                     int g12 = 0;
                     while (g12 < 2400
-                           && !(viewer.TwinAnimationOf(10034) == "AVG_Idle"
-                                && viewer.TwinAnimationOf(10035) == "AVG_Idle"))
+                           && !(viewer.TwinAnimationOf(10034) == "Act_12" && viewer.TwinLoopOf(10034)
+                                && viewer.TwinAnimationOf(10035) == "Act_12" && viewer.TwinLoopOf(10035)))
                     { viewer.PumpTouchFrame(1f / 60f); g12++; }
-                    Check("v5-redblue-grp12-returns-idle",
-                          viewer.TwinAnimationOf(10034) == "AVG_Idle"
-                          && viewer.TwinAnimationOf(10035) == "AVG_Idle",
-                          $"34='{viewer.TwinAnimationOf(10034)}' 35='{viewer.TwinAnimationOf(10035)}'"
-                          + $" frames={g12}（ani=4 行必须把 Act_12 换回 AVG_Idle）");
+                    for (int i = 0; i < 120; i++) viewer.PumpTouchFrame(1f / 60f);
+                    Check("v5-redblue-grp12-keeps-act12",
+                          viewer.TwinAnimationOf(10034) == "Act_12" && viewer.TwinLoopOf(10034)
+                          && viewer.TwinAnimationOf(10035) == "Act_12" && viewer.TwinLoopOf(10035),
+                          $"34='{viewer.TwinAnimationOf(10034)}'(loop={viewer.TwinLoopOf(10034)}) "
+                          + $"35='{viewer.TwinAnimationOf(10035)}'(loop={viewer.TwinLoopOf(10035)})"
+                          + $" frames={g12}（idleID 原值 + ani=4 跳过：两骨保持 Act_12 循环）");
                 }
             }
 
@@ -1605,10 +1630,12 @@ public static class CgCharaViewerSmoke
                   && Mathf.Abs(pdragP1.y - pdragP0.y) < 1e-3f,
                   $"({pdragP0.x:F1},{pdragP0.y:F1})->({pdragP1.x:F1},{pdragP1.y:F1})（pinch 后 DragSpineForTest 可用）");
 
-            /* ---- 13f) 【2026-12-03 实机修复】cb12020 动作（ani=idle=19）播完必须回 AVG_Idle。
-             * 探针实测旧实现会在 Act_19 结束处 t 跳回 0.27 无限重播（idleID 当 Act 排队），
-             * 表现为"动作播放完成后没有复原到待机动作"。这里用确定性组：touch 2 / 第 1 组
-             * = 2 句（首句 ani=19 有声、次句动作句），泵到动作结束断言语义。 */
+            /* ---- 13f) 【2026-12-04 真值复核】cb12020 动作（ani=19, idle=19）：
+             * GTwinsSpineCharObj.PlayAni @0x2862C64 是 SetAnimation(Act_19, loop:false) +
+             * AddAnimation(Act_19, loop:true, delay:0) ⇒ **第一遍播完接同一段循环**；
+             * 下一行 ani=4 在 NextInteract 里整块跳过，循环继续。12-03 的
+             * "Act_19 在 3.75s 处 t 跳回 0.27" 就是这条循环边界，不是卡死/重播 bug。
+             * 这里用确定性组：touch 2 / 第 1 组 = (19,19) + (4,4)。 */
             {
                 viewer.SetIdleEnabledForTest(false);
                 viewer.SelectTwins(12020);
@@ -1621,17 +1648,49 @@ public static class CgCharaViewerSmoke
                       $"started={started} anim='{viewer.TwinAnimationOf(12020)}' frames={f20}");
                 float actDur20 = viewer.SkelOfNpc(12020)?.skeleton?.Data?.FindAnimation("Act_19")?.Duration ?? -1f;
                 int f21 = 0;
-                while (f21 < 1200 && viewer.TwinAnimationOf(12020) == "Act_19")
+                while (f21 < 1200 && !viewer.TwinLoopOf(12020))
                 { viewer.PumpTouchFrame(1f / 60f); f21++; }
-                Check("v6-twins12020-act-return-idle",
-                      actDur20 > 0f && viewer.TwinAnimationOf(12020) == "AVG_Idle",
-                      $"actDur={actDur20:F2} now='{viewer.TwinAnimationOf(12020)}' frames={f21}"
-                      + "（旧实现此处循环 Act_19）");
-                /* 再泵 3 秒：待机循环必须持续（不允许再次跳回 Act_19） */
+                Check("v6-twins12020-act-loops",
+                      actDur20 > 0f && viewer.TwinAnimationOf(12020) == "Act_19"
+                      && viewer.TwinLoopOf(12020),
+                      $"actDur={actDur20:F2} anim='{viewer.TwinAnimationOf(12020)}' "
+                      + $"loop={viewer.TwinLoopOf(12020)} frames={f21}"
+                      + "（idleID=ani=19 → 接同名 loop，不是回 AVG_Idle）");
+                /* 再泵 3 秒：同名循环必须持续（不允许被 ani=4 行顶掉） */
                 for (int i = 0; i < 180; i++) viewer.PumpTouchFrame(1f / 60f);
-                Check("v6-twins12020-idle-stays",
-                      viewer.TwinAnimationOf(12020) == "AVG_Idle",
-                      $"anim='{viewer.TwinAnimationOf(12020)}'");
+                Check("v6-twins12020-loop-stays",
+                      viewer.TwinAnimationOf(12020) == "Act_19" && viewer.TwinLoopOf(12020),
+                      $"anim='{viewer.TwinAnimationOf(12020)}' loop={viewer.TwinLoopOf(12020)}");
+            }
+
+            /* ---- 13g) 【2026-12-04】待机两档阈值：
+             * UI_ChaInfo.SetGobjActive(true) @0x21E8AD4 写 0xBE2068=(0.0, **5.0**)
+             * → 页面刚显示 5 s 后首播 touchID=100；OnInteractEnd @0x21E9D3C / UI_Home
+             * @0x232577C 写 0xBE2060=(0.0, 180.0) → 一次交互结束后的下一轮是 180 s。
+             * 旧实现把 180 当唯一阈值（且显示时从 -4 冷却起算），实机首播要等 184 s。 */
+            {
+                viewer.SelectChar(10001);                  // ResetTouchState → 0/5
+                viewer.SetIdleEnabledForTest(true);
+                Check("v7-idle-show-wait-5",
+                      Mathf.Abs(viewer.IdleWaitForTest - 5f) < 1e-3f,
+                      $"wait={viewer.IdleWaitForTest:F2}s（UI_ChaInfo.SetGobjActive = 0xBE2068）");
+                for (int i = 0; i < 270; i++) viewer.PumpTouchFrame(1f / 60f);   // 4.5 s
+                Check("v7-idle-not-before-5s", !viewer.InteractActive,
+                      $"active={viewer.InteractActive} counter={viewer.IdleCounterForTest:F2}"
+                      + $" spine={viewer.SpineLoaded} voice={viewer.VoicePageVisible}"
+                      + $" wait={viewer.IdleWaitForTest:F2}");
+                for (int i = 0; i < 90; i++) viewer.PumpTouchFrame(1f / 60f);    // +1.5 s
+                Check("v7-idle-fires-at-5s",
+                      viewer.InteractActive && viewer.LastReactZone == 100,
+                      $"active={viewer.InteractActive} zone={viewer.LastReactZone}");
+                int idleGuard = 0;
+                while (idleGuard < 3600 && viewer.InteractActive)
+                { viewer.PumpTouchFrame(1f / 60f); idleGuard++; }
+                Check("v7-idle-end-wait-180",
+                      Mathf.Abs(viewer.IdleWaitForTest - 180f) < 1e-3f,
+                      $"wait={viewer.IdleWaitForTest:F2}s after end（OnInteractEnd = 0xBE2060）"
+                      + $" frames={idleGuard}");
+                viewer.SetIdleEnabledForTest(false);
             }
 
             if (fails.Count == 0) result["result"] = "PASS";

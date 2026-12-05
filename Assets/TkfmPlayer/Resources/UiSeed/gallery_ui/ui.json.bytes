@@ -363,7 +363,7 @@
   },
   "screen_cum": {
    "file": "screen_cum.png",
-   "name": "EF_ScreenCum_001",
+   "name": "EF_ScreenCum_001_rgb",
    "atlas": "EF_ScreenCum_001_rgb",
    "w": 1024,
    "h": 1024,
@@ -372,7 +372,7 @@
   },
   "screen_water": {
    "file": "screen_water.png",
-   "name": "EF_ScreenWater_001",
+   "name": "EF_ScreenWater_001_rgb",
    "atlas": "EF_ScreenWater_001_rgb",
    "w": 1024,
    "h": 1024,
@@ -381,11 +381,47 @@
   },
   "screen_smoke": {
    "file": "screen_smoke.png",
-   "name": "EF_ScreenSmoke_001",
+   "name": "EF_ScreenSmoke_001_rgb",
    "atlas": "EF_ScreenSmoke_001_rgb",
    "w": 1024,
    "h": 1024,
    "pathId": -3136915540868714613,
+   "texture": true
+  },
+  "ef_gradient2": {
+   "file": "ef_gradient2.png",
+   "name": "Ef_gradient2_rgb",
+   "atlas": "Ef_gradient2_rgb",
+   "w": 64,
+   "h": 64,
+   "pathId": 5998399623672032779,
+   "texture": true
+  },
+  "ef_water_002": {
+   "file": "ef_water_002.png",
+   "name": "EF_Water_002_rgb",
+   "atlas": "EF_Water_002_rgb",
+   "w": 1024,
+   "h": 1024,
+   "pathId": 5311854170650905378,
+   "texture": true
+  },
+  "smoke_sheet": {
+   "file": "smoke_sheet.png",
+   "name": "smoke_sheet_rgb",
+   "atlas": "smoke_sheet_rgb",
+   "w": 512,
+   "h": 512,
+   "pathId": -2754957760362624758,
+   "texture": true
+  },
+  "ef_s4": {
+   "file": "ef_s4.png",
+   "name": "White",
+   "atlas": "White",
+   "w": 128,
+   "h": 128,
+   "pathId": 5959847187152528258,
    "texture": true
   }
  },
@@ -673,6 +709,30 @@
    0
   ],
   "screen_smoke": [
+   0,
+   0,
+   0,
+   0
+  ],
+  "ef_gradient2": [
+   0,
+   0,
+   0,
+   0
+  ],
+  "ef_water_002": [
+   0,
+   0,
+   0,
+   0
+  ],
+  "smoke_sheet": [
+   0,
+   0,
+   0,
+   0
+  ],
+  "ef_s4": [
    0,
    0,
    0,
