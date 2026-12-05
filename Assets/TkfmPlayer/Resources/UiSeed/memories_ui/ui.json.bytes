@@ -1,0 +1,150 @@
+{
+ "source": "uis.bundle / UI_Memories",
+ "sprites": {
+  "panel": {
+   "file": "ui/panel.png",
+   "name": "UIbak_001",
+   "w": 24,
+   "h": 24,
+   "pathId": -6867594264066169696
+  },
+  "shadow": {
+   "file": "ui/shadow.png",
+   "name": "UIbak_021",
+   "w": 340,
+   "h": 340,
+   "pathId": 6261278301343776684
+  },
+  "tab_up": {
+   "file": "ui/tab_up.png",
+   "name": "UIbtn_012",
+   "w": 36,
+   "h": 44,
+   "pathId": 3731172217485938811
+  },
+  "tab_title": {
+   "file": "ui/tab_title.png",
+   "name": "UIbak_036",
+   "w": 48,
+   "h": 48,
+   "pathId": -7423312293254095868
+  },
+  "tab_icon": {
+   "file": "ui/tab_icon.png",
+   "name": "UIicon_023",
+   "w": 129,
+   "h": 122,
+   "pathId": -845563163891725587
+  },
+  "title_bg": {
+   "file": "ui/title_bg.png",
+   "name": "UIbak_024",
+   "w": 72,
+   "h": 72,
+   "pathId": -8549883494052492718
+  },
+  "sub_item": {
+   "file": "ui/sub_item.png",
+   "name": "UIbtn_007",
+   "w": 108,
+   "h": 108,
+   "pathId": -6914983880272532461
+  },
+  "btn_back": {
+   "file": "ui/btn_back.png",
+   "name": "UIbtn_043",
+   "w": 276,
+   "h": 120,
+   "pathId": -7574418279455531252
+  },
+  "scrollbar": {
+   "file": "ui/scrollbar.png",
+   "name": "UIbak_022",
+   "w": 24,
+   "h": 24,
+   "pathId": 2467214300071069559
+  },
+  "handle": {
+   "file": "ui/handle.png",
+   "name": "UIbak_035",
+   "w": 24,
+   "h": 24,
+   "pathId": 7642260421299221710
+  },
+  "banner_back2": {
+   "file": "ui/banner_back2.png",
+   "name": "UIbak_014",
+   "w": 86,
+   "h": 86,
+   "pathId": 249409579675217209
+  }
+ },
+ "borders": {
+  "panel": [
+   10,
+   10,
+   10,
+   10
+  ],
+  "shadow": [
+   169,
+   169,
+   169,
+   169
+  ],
+  "tab_up": [
+   0,
+   0,
+   0,
+   0
+  ],
+  "tab_title": [
+   0,
+   0,
+   0,
+   0
+  ],
+  "tab_icon": [
+   0,
+   0,
+   0,
+   0
+  ],
+  "title_bg": [
+   35,
+   35,
+   35,
+   35
+  ],
+  "sub_item": [
+   50,
+   86,
+   50,
+   18
+  ],
+  "btn_back": [
+   0,
+   0,
+   0,
+   0
+  ],
+  "scrollbar": [
+   10,
+   10,
+   10,
+   10
+  ],
+  "handle": [
+   10,
+   10,
+   10,
+   10
+  ],
+  "banner_back2": [
+   40,
+   40,
+   40,
+   40
+  ]
+ }
+}

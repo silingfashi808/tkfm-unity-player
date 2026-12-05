@@ -1,14 +1,15 @@
-// 「回忆」板块出图/冒烟（2026-12-03）：真实 UI 渲染链 + 像素统计。
+// 「回忆」板块出图/冒烟（2026-12-05 v2）：按 UI_Memories prefab 真值的几何 + 真实渲染。
 //   Unity.exe -batchmode -projectPath D:/Unity/exp/p3895 \
 //     -executeMethod CgMemoriesShot.Run -logFile out/memories_shot.log
 // 产物：
-//   D:/Unity/exp/out/memories_shot/list_main.png    主线章节列表
+//   D:/Unity/exp/out/memories_shot/list_main.png    主线章节列表（720×1600，9:20）
 //   D:/Unity/exp/out/memories_shot/main_chapter.png 章节关卡列表（第一章）
 //   D:/Unity/exp/out/memories_shot/list_event.png   活动 banner 列表
-//   D:/Unity/exp/out/memories_shot/event_detail.png 活动详情（最新活动，子剧情+横幅）
+//   D:/Unity/exp/out/memories_shot/event_detail.png 活动详情（最新活动，子剧情）
 //   D:/Unity/exp/out/memories_shot/result.json      断言/像素统计
-// 断言口径：画布 720×1600、白面板在中央（像素近白占比 > 25%）；每页内容区有非白/非背景像素；
-//   活动列表页有彩色 banner 像素；事件详情页 ≥ 3 行子条目。
+// 断言口径：设计基准 1142×2588（CanvasScaler 按高度适配）；标题条 122 高、中心距顶 440；
+//   列表 1242×1858、中心距顶 1409；页签 420×128 @ x=±275,y=280；返回 276×120；
+//   活动 banner 928×284、行距 400；子剧情 1000×134、行距 150；滚动条 10/把手 20。
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -20,12 +21,17 @@ using UnityEngine.UI;
 
 public static class CgMemoriesShot
 {
+    static bool Near(float a, float b, float eps = 0.75f) => Mathf.Abs(a - b) <= eps;
+
     public static int Run()
     {
         var result = new Dictionary<string, object>();
         var fails = new List<string>();
         void Check(string name, bool ok, object detail = null)
         {
+            if (detail is Vector2 v) detail = $"({v.x:0.##},{v.y:0.##})";
+            else if (detail is Vector3 v3) detail = $"({v3.x:0.##},{v3.y:0.##},{v3.z:0.##})";
+            else if (detail is Vector4 v4) detail = $"({v4.x:0.##},{v4.y:0.##},{v4.z:0.##},{v4.w:0.##})";
             result[name] = new { ok, detail };
             if (!ok) fails.Add(name + " => " + (detail ?? ""));
             Debug.Log($"[memories-shot] {(ok ? "PASS" : "FAIL")} {name} {detail}");
@@ -46,7 +52,27 @@ public static class CgMemoriesShot
             ui.ForceLayoutForTest();
             cam = BuildCam();
             var canvas = ui.GetComponentInChildren<Canvas>(true);
+            var scaler = canvas.GetComponent<CanvasScaler>();
             Check("canvas-1150", canvas != null && canvas.sortingOrder == 1150, canvas != null ? canvas.sortingOrder : -1);
+            Check("canvas-1142x2588", scaler != null && Near(scaler.referenceResolution.x, 1142)
+                  && Near(scaler.referenceResolution.y, 2588) && Near(scaler.matchWidthOrHeight, 1f),
+                  scaler != null ? $"{scaler.referenceResolution}/{scaler.matchWidthOrHeight}" : "(null)");
+            var canvasW = DesignCanvasWidth(scaler);
+            Check("canvas-height-fit-width", Near(canvasW, 1164.6f, 2f), canvasW);
+
+            // ---- 共用骨架几何（prefab 真值）
+            Check("back-size", Near(ui.BackButtonSize.x, 276) && Near(ui.BackButtonSize.y, 120), ui.BackButtonSize);
+            Check("tab-size", Near(ui.TabSize.x, 420) && Near(ui.TabSize.y, 128), ui.TabSize);
+            Check("tab-centers", Near(ui.TabCenterFromTop(0).x, -275) && Near(ui.TabCenterFromTop(1).x, 275)
+                  && Near(ui.TabCenterFromTop(0).y, 280), $"{ui.TabCenterFromTop(0)}/{ui.TabCenterFromTop(1)}");
+            Check("tab-now-initial", ui.TabNowVisible(0) && !ui.TabNowVisible(1),
+                  $"{ui.TabNowVisible(0)}/{ui.TabNowVisible(1)}");
+            var tbs = ui.TitleBarSize;
+            Check("title-bar", Near(tbs.y, 122) && tbs.x > canvasW - 4f, tbs);
+            Check("title-bar-center", Near(ui.TitleBarCenterFromTop.y, 440), ui.TitleBarCenterFromTop);
+            var ls = ui.ListSize;
+            Check("list-size", Near(ls.x, 1242) && Near(ls.y, 1858), ls);
+            Check("list-center", Near(ui.ListCenterFromTop.y, 1294 + 115), ui.ListCenterFromTop);
 
             var shotDir = "D:/Unity/exp/out/memories_shot";
             Directory.CreateDirectory(shotDir);
@@ -55,8 +81,10 @@ public static class CgMemoriesShot
             WritePng(tex, Path.Combine(shotDir, "list_main.png"));
             var st = Stats(tex);
             Check("main-list-rows", ui.NowRowCount >= 20, ui.NowRowCount);
-            Check("main-panel-white", st.whiteFrac > 0.25f, st.whiteFrac);
-            Check("main-content-ink", st.inkFrac > 0.02f, st.inkFrac);
+            Check("main-row-size", ui.RowForTest(0) != null
+                  && Near(ui.RowForTest(0).rect.width, 1000) && Near(ui.RowForTest(0).rect.height, 134),
+                  ui.RowForTest(0) != null ? ui.RowForTest(0).rect.size : Vector2.zero);
+            Check("main-white-plates", st.whiteFrac > 0.03f, st.whiteFrac);
             UnityEngine.Object.DestroyImmediate(tex);
 
             ui.ShowChapterForTest(1);
@@ -66,28 +94,47 @@ public static class CgMemoriesShot
             st = Stats(tex);
             Check("chapter-rows", ui.NowRowCount >= 5, ui.NowRowCount);
             Check("chapter-title", ui.NowTitle == "第一章", ui.NowTitle);
-            Check("chapter-content-ink", st.inkFrac > 0.015f, st.inkFrac);
+            Check("chapter-row-size", ui.RowForTest(0) != null
+                  && Near(ui.RowForTest(0).rect.width, 1000) && Near(ui.RowForTest(0).rect.height, 134),
+                  ui.RowForTest(0) != null ? ui.RowForTest(0).rect.size : Vector2.zero);
             UnityEngine.Object.DestroyImmediate(tex);
 
             ui.PressBack();
             ui.SwitchTabForTest(1);
             ui.ForceLayoutForTest();
+            Check("event-tab-now", !ui.TabNowVisible(0) && ui.TabNowVisible(1),
+                  $"{ui.TabNowVisible(0)}/{ui.TabNowVisible(1)}");
+            Check("event-rows", ui.NowRowCount >= 50, ui.NowRowCount);
+            Check("banner-item-size", Near(ui.BannerItemSize.x, 928) && Near(ui.BannerItemSize.y, 284), ui.BannerItemSize);
+            var r0 = ui.RowForTest(0); var r1 = ui.RowForTest(1);
+            Check("banner-row-size", r0 != null && Near(r0.rect.width, 928) && Near(r0.rect.height, 284),
+                  r0 != null ? r0.rect.size : Vector2.zero);
+            Check("banner-step", r0 != null && r1 != null
+                  && Near(Mathf.Abs(r1.anchoredPosition.y - r0.anchoredPosition.y), 400),
+                  r0 != null && r1 != null ? Mathf.Abs(r1.anchoredPosition.y - r0.anchoredPosition.y) : -1);
             tex = Capture(canvas, cam, 720, 1600);
             WritePng(tex, Path.Combine(shotDir, "list_event.png"));
             st = Stats(tex);
-            Check("event-tab", ui.NowTab == 1, ui.NowTab);
-            Check("event-rows", ui.NowRowCount >= 50, ui.NowRowCount);
-            Check("event-banners-color", st.colorFrac > 0.02f, st.colorFrac);
+            Check("event-banners-color", st.colorFrac > 0.15f, st.colorFrac);
             UnityEngine.Object.DestroyImmediate(tex);
 
             ui.ShowEventForTest(0);
             ui.ForceLayoutForTest();
+            Check("event-detail-title", ui.NowTitle == "飙雪女郎", ui.NowTitle);
+            Check("event-detail-rows", ui.NowRowCount >= 3, ui.NowRowCount);
+            Check("sub-item-size", Near(ui.SubItemSize.x, 1000) && Near(ui.SubItemSize.y, 134), ui.SubItemSize);
+            var s0 = ui.RowForTest(0); var s1 = ui.RowForTest(1);
+            Check("sub-row-size", s0 != null && Near(s0.rect.width, 1000) && Near(s0.rect.height, 134),
+                  s0 != null ? s0.rect.size : Vector2.zero);
+            Check("sub-step", s0 != null && s1 != null
+                  && Near(Mathf.Abs(s1.anchoredPosition.y - s0.anchoredPosition.y), 150),
+                  s0 != null && s1 != null ? Mathf.Abs(s1.anchoredPosition.y - s0.anchoredPosition.y) : -1);
+            Check("scroll-track", Near(ui.ScrollTrackSize.x, 10) && Near(ui.ScrollTrackSize.y, 1818), ui.ScrollTrackSize);
+            Check("scroll-handle-width", Near(ui.ScrollHandleSize.x, 20), ui.ScrollHandleSize);
             tex = Capture(canvas, cam, 720, 1600);
             WritePng(tex, Path.Combine(shotDir, "event_detail.png"));
             st = Stats(tex);
-            Check("event-detail-title", !string.IsNullOrEmpty(ui.NowTitle), ui.NowTitle);
-            Check("event-detail-rows", ui.NowRowCount >= 3, ui.NowRowCount);
-            Check("event-detail-banner-color", st.colorFrac > 0.01f, st.colorFrac);
+            Check("event-detail-white-plates", st.whiteFrac > 0.05f, st.whiteFrac);
             UnityEngine.Object.DestroyImmediate(tex);
 
             ui.Close();
@@ -114,6 +161,13 @@ public static class CgMemoriesShot
         return fails.Count;
     }
 
+    // 720×1600（9:20）屏、按高度适配 1142×2588 时的画布逻辑宽（= 720*2588/1600 = 1164.6）
+    static float DesignCanvasWidth(CanvasScaler scaler)
+    {
+        if (scaler == null) return 0f;
+        return 720f * scaler.referenceResolution.y / 1600f;
+    }
+
     static Camera BuildCam()
     {
         var go = new GameObject("MemoriesShotCam", typeof(Camera));
@@ -133,16 +187,36 @@ public static class CgMemoriesShot
         var scaler = canvas.GetComponent<CanvasScaler>();
         var rt = new RenderTexture(w, h, 24, RenderTextureFormat.ARGB32);
         rt.Create();
+        var cr = canvas.GetComponent<RectTransform>();
         var prevMode = canvas.renderMode;
         var prevCam = canvas.worldCamera;
         var prevScaler = scaler != null && scaler.enabled;
         var prevScale = canvas.scaleFactor;
+        var prevPos = cr.position;
+        var prevLocalScale = cr.localScale;
+        var prevSize = cr.sizeDelta;
+        var prevPivot = cr.pivot;
+        var prevAmin = cr.anchorMin;
+        var prevAmax = cr.anchorMax;
+        var prevApos = cr.anchoredPosition;
         if (scaler != null) scaler.enabled = false;
-        canvas.renderMode = RenderMode.ScreenSpaceCamera;
-        canvas.worldCamera = cam;
-        canvas.scaleFactor = 1f;
+
+        /* 【2026-12-05】batchmode 的屏幕是 640×480，CanvasScaler/相机 RT 的自动口径会把
+         * 画布算成 1035×776（UI 被压扁）。这里改成 WorldSpace 画布 + 手动逻辑尺寸：
+         * 设计高 2588、宽 = 720*2588/1600 = 1164.6（= 按高度适配），1 world unit = 1 RT 像素，
+         * 画布中心对齐相机中心、相机正交半高 1294 —— 与 9:20 真机（720×1600 逻辑）的渲染口径一致。 */
+        float designW = w * 2588f / h;
+        const float designH = 2588f;
+        canvas.renderMode = RenderMode.WorldSpace;
+        cr.anchorMin = cr.anchorMax = cr.pivot = new Vector2(0.5f, 0.5f);
+        cr.sizeDelta = new Vector2(designW, designH);
+        cr.anchoredPosition = Vector2.zero;
+        cr.localScale = Vector3.one;
+        cr.position = Vector3.zero;   // 画布中心对齐相机中心
         Canvas.ForceUpdateCanvases();
 
+        float prevOrtho = cam.orthographicSize;
+        cam.orthographicSize = designH * 0.5f;   // 整幅 2588 设计高映射到 RT 1600px
         cam.targetTexture = rt;
         cam.Render();
 
@@ -154,9 +228,14 @@ public static class CgMemoriesShot
         RenderTexture.active = prevActive;
 
         cam.targetTexture = null;
+        cam.orthographicSize = prevOrtho;
         canvas.renderMode = prevMode;
         canvas.worldCamera = prevCam;
         canvas.scaleFactor = prevScale;
+        cr.anchorMin = prevAmin; cr.anchorMax = prevAmax; cr.pivot = prevPivot;
+        cr.sizeDelta = prevSize; cr.anchoredPosition = prevApos;
+        cr.localScale = prevLocalScale;
+        cr.position = prevPos;
         if (scaler != null) scaler.enabled = prevScaler;
         Canvas.ForceUpdateCanvases();
         rt.Release();
