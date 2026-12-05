@@ -378,14 +378,32 @@ public static class CgPlayerProbe
         Check("op12 mode13 生成 10 条竖向色柱且已盖住",
             b1.layers == 1 && b1.bars == 10 && b1.vertical && b1.covered,
             $"layers={b1.layers} bars={b1.bars} vert={b1.vertical} covered={b1.covered}");
+        /* 几何回归（CameraEff.Initial/InitByEffType/DrawByEffType 真值）：
+         * 第 0 片 offsetMin.x = mOffset.x = -1；pivot 只决定缩放方向，不能挪 rect。
+         * 旧实现先 offset 再改 pivot，offsetMin.x 会读成约 +36（半条宽），左缘露裸边。
+         * 注意读 offsetMin/offsetMax，不能读 rect（rect 是 pivot 相对量，测不出平移）。 */
+        var o13 = fx.BlindBarOffset(0);
+        Check("op12 mode13 首片 offsetMin.x=-1（pivot 不挪 rect）",
+            Mathf.Abs(o13.min.x + 1f) < 0.1f,
+            $"min=({o13.min.x:F2},{o13.min.y:F2}) max=({o13.max.x:F2},{o13.max.y:F2})");
         ex(12, new[] { 14, 0, 300, 0 });
-        s.Pump(450);
+        s.Pump(100);
+        var o14 = fx.BlindBarOffset(0);   // In 复用同一层，改 pivot 0→1 也不能挪 rect
+        Check("op12 mode14 In 首片 offsetMin.x 仍=-1（复用层不整体左移）",
+            Mathf.Abs(o14.min.x + 1f) < 0.1f,
+            $"min=({o14.min.x:F2},{o14.min.y:F2}) max=({o14.max.x:F2},{o14.max.y:F2})");
+        s.Pump(350);
         var b2 = fx.BlindState();
         Check("op12 mode14 退开后色带层移除", b2.layers == 0, $"layers={b2.layers}");
         ex(12, new[] { 15, 0, 300, 0 });
         s.Pump(450);
         var b3 = fx.BlindState();
         Check("op12 mode15 是横向色行（Comb）", !b3.vertical && b3.bars == 10, $"vert={b3.vertical} bars={b3.bars}");
+        var o15 = fx.BlindBarOffset(0);
+        // 本地坐标向上为正：真值 screen top=-1 → offsetMax.y=-top=+1；旧实现会读成约 -80（下移半行）
+        Check("op12 mode15 首行 offsetMax.y=+1（Comb pivot.y 不挪 rect）",
+            Mathf.Abs(o15.max.y - 1f) < 0.1f,
+            $"min=({o15.min.x:F2},{o15.min.y:F2}) max=({o15.max.x:F2},{o15.max.y:F2})");
         ex(12, new[] { 16, 0, 300, 0 });
         s.Pump(450);
 

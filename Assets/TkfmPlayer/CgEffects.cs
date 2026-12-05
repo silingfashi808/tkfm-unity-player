@@ -31,6 +31,7 @@ namespace TkfmPlayer
             public bool comb;                       // true = Comb 横向色行；false = Venetian 竖向色柱
             public double step, t0;
             public bool dirOut;
+            public float gapW, gapH;                // 真值 mGap（mOffset.width/height * 0.1），In 复用层时也要用
             public float[] scaleFrom = new float[BlindCount];
             public float[] scaleTarget = new float[BlindCount];
             public double[] barStart = new double[BlindCount];
@@ -393,36 +394,17 @@ namespace TkfmPlayer
                 go.AddComponent<RectMask2D>();       // 对应 web 的 overflow:hidden（+2px 重叠会越界）
                 float gapW = (stage.ViewW + 2f) * 0.1f;   // 真值 mGap = mOffset.width*0.1
                 float gapH = (stage.ViewH + 2f) * 0.1f;   // Comb 用高度算
+                layer.gapW = gapW;
+                layer.gapH = gapH;
                 for (int i = 0; i < BlindCount; i++)
                 {
                     var b = new GameObject("bar" + i, typeof(RectTransform));
                     b.layer = CgStage.LayerUi;
                     b.transform.SetParent(rt, false);
                     var brt = (RectTransform)b.transform;
-                    if (!comb)
-                    {
-                        // Venetian：竖向色柱，全高；宽 = gapW+2，left = -1 + i*gapW
-                        float left = -1f + i * gapW;
-                        float width = gapW + 2f;
-                        brt.anchorMin = new Vector2(0, 0);
-                        brt.anchorMax = new Vector2(0, 1);
-                        brt.offsetMin = new Vector2(left, 0);
-                        brt.offsetMax = new Vector2(left + width, 0);
-                        brt.pivot = new Vector2(0, 0.5f);
-                        brt.localScale = new Vector3(0, 1, 1);
-                    }
-                    else
-                    {
-                        // Comb：横向色行，全宽；高 = gapH+2，top = -1 + i*gapH
-                        float top = -1f + i * gapH;
-                        float height = gapH + 2f;
-                        brt.anchorMin = new Vector2(0, 1);
-                        brt.anchorMax = new Vector2(1, 1);
-                        brt.offsetMin = new Vector2(0, -(top + height));
-                        brt.offsetMax = new Vector2(0, -top);
-                        brt.pivot = new Vector2((i % 2 == 0) ? 0 : 1, 1);
-                        brt.localScale = new Vector3(0, 1, 1);
-                    }
+                    // 几何/pivot 由 SetBarRect 统一落位（必须 pivot 先于 offset）；
+                    // 这里只定初始缩放，Out/In 的 scaleFrom 会在下方循环里按真值写。
+                    brt.localScale = new Vector3(0, 1, 1);
                     var img = b.AddComponent<Image>();
                     img.raycastTarget = false;
                     img.color = color;
@@ -432,13 +414,14 @@ namespace TkfmPlayer
                 blindLayers.Add(layer);
             }
             /* 真值节奏（InitByEffType / UpdateEffValAy @0x234c8b4）：
-             * 每根带填满 mGapTime=ms*0.3125，相邻带起始间隔 mGapTime*0.2=ms*0.0625，
-             * 首条带在一个间隔后开始；最后一条在 0.9375*ms 完成，mEffTime=ms 时结束。
-             * 注：Comb 的 mGapTime 在 InitByEffType 里没有写入（初值 0），这里沿用同一节奏，
-             * 避免 10 行在同一帧瞬切；语料里 op9 eff=3 只有 2 条、op12 15/16 也很少。 */
+             * Venetian：每片填满 mGapTime=ms*0.3125，第 i 片在 (i+1)*0.2*mGapTime
+             *   = (i+1)*0.0625*ms 开始，第 9 片 0.9375*ms 完成，ms 时结束；
+             *   首片确实延迟一个 stagger（UpdateEffValAy 的 mNowGapTime 从 0 开始）。
+             * Comb：InitByEffType 的 Comb 分支不写 mGapTime、也不置 mIsUpdateEffValAy；
+             *   DrawByEffType 读的是整段 mFadeValue —— 10 行同步、全程线性，没有 stagger。 */
             layer.dirOut = dirOut;
             layer.t0 = Now;
-            double fillMs = Math.Max(8, ms * 0.3125);
+            double fillMs = comb ? Math.Max(1, ms) : Math.Max(8, ms * 0.3125);
             double staggerMs = Math.Max(2, ms * 0.0625);
             layer.step = fillMs;
             for (int i = 0; i < layer.bars.Count; i++)
@@ -447,10 +430,10 @@ namespace TkfmPlayer
                 bool originLeft = comb
                     ? (dirOut ? (i % 2 == 0) : (i % 2 == 1))
                     : dirOut;                       // Venetian：Out 左 / In 右
-                brt.pivot = new Vector2(originLeft ? 0f : 1f, brt.pivot.y);
+                SetBarRect(layer, i, originLeft);   // 必须先 pivot 后 offset（见方法注释）
                 layer.scaleFrom[i] = dirOut ? 0 : 1;
                 layer.scaleTarget[i] = dirOut ? 1 : 0;
-                layer.barStart[i] = staggerMs * (i + 1);
+                layer.barStart[i] = comb ? 0 : staggerMs * (i + 1);
                 var s = brt.localScale;
                 s.x = layer.scaleFrom[i]; s.y = 1; s.z = 1;
                 brt.localScale = s;
@@ -465,6 +448,38 @@ namespace TkfmPlayer
                 // 是同步语义，这里用 DestroyImmediate 对齐。
                 UnityEngine.Object.DestroyImmediate(layer.root.gameObject);
                 blindLayers.Remove(layer);
+            }
+        }
+
+        /* 叶片落位：**必须先写 anchor/pivot、再写 offsetMin/Max**。
+         * Unity 的 RectTransform.pivot setter 只改 m_Pivot，不会保持矩形位置；
+         * 旧实现先 offset 再改 pivot，固定锚点的轴会整体平移半个条宽（Venetian X）/
+         * 半行高（Comb Y），第 0 片被推出自己的格子（左缘/顶缘裸边），
+         * In 复用层再次只改 pivot 还会整体左移一条宽，右侧露边。
+         * 真值几何（CameraEff.Initial @0x234D1E0 / InitByEffType @0x234D020 /
+         * DrawByEffType @0x234C9E4）：mOffset=(-1,-1,W+2,H+2)，mGap=对应边*0.1，
+         * 第 i 片起点 = -1 + i*mGap，条宽/高 = mGap+2；
+         * Venetian Out 左锚 / In 右锚；Comb Out 偶左奇右 / In 偶右奇左（读 mFadeValue）。 */
+        void SetBarRect(BlindLayer l, int i, bool originLeft)
+        {
+            var brt = l.bars[i].rectTransform;
+            if (!l.comb)
+            {
+                float left = -1f + i * l.gapW;
+                brt.anchorMin = new Vector2(0f, 0f);
+                brt.anchorMax = new Vector2(0f, 1f);
+                brt.pivot = new Vector2(originLeft ? 0f : 1f, 0.5f);
+                brt.offsetMin = new Vector2(left, 0f);
+                brt.offsetMax = new Vector2(left + l.gapW + 2f, 0f);
+            }
+            else
+            {
+                float top = -1f + i * l.gapH;
+                brt.anchorMin = new Vector2(0f, 1f);
+                brt.anchorMax = new Vector2(1f, 1f);
+                brt.pivot = new Vector2(originLeft ? 0f : 1f, 1f);
+                brt.offsetMin = new Vector2(0f, -(top + l.gapH + 2f));
+                brt.offsetMax = new Vector2(0f, -top);
             }
         }
 
@@ -519,6 +534,18 @@ namespace TkfmPlayer
             }
             // vertical = 竖条（Venetian）；Comb 是横向色行，vertical=false
             return (alive.Count, last.bars.Count, !last.comb, covered);
+        }
+
+        /// <summary>探针用：当前最后一层第 index 片的 offsetMin/offsetMax（相对锚点）。
+        /// 真值几何下 Venetian 的 offsetMin.x 恒为 -1+i*gap（与 pivot 朝左/朝右无关），
+        /// Comb 的 offsetMax.y 恒为 -top = 1-i*gap。旧实现 pivot 后置会把这两个值
+        /// 平移半条宽/半行（`rect` 是 pivot 相对量，测不出该偏移，必须读 offset）。</summary>
+        public (Vector2 min, Vector2 max) BlindBarOffset(int index)
+        {
+            var l = blindLayers.LastOrDefault(x => x.root != null);
+            if (l == null || index < 0 || index >= l.bars.Count) return (Vector2.zero, Vector2.zero);
+            var brt = l.bars[index].rectTransform;
+            return (brt.offsetMin, brt.offsetMax);
         }
 
         public void ResetOverlays()
