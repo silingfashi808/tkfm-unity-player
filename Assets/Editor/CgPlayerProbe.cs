@@ -430,6 +430,32 @@ public static class CgPlayerProbe
         Check("op12 mode11 阻塞（约 args[2]）", el11 >= 350 && el11 <= 600, $"elapsed={el11:F0}ms");
         Check("op12 mode12 不阻塞（cb=null）", el12 <= 200, $"elapsed={el12:F0}ms");
 
+        // ---------------- 【2026-12-05】op12 颜色 = GColor.GetColorFromBGR @0x2792678（低字节 = R）
+        {
+            var cRed = CgEffects.ProbeColorFromBgr(0x0000FF);
+            var cBlue = CgEffects.ProbeColorFromBgr(0xFF0000);
+            var cGreen = CgEffects.ProbeColorFromBgr(0x00FF00);
+            Check("op12 GetColorFromBGR 通道：0xFF=红、0xFF0000=蓝、0x00FF00=绿（旧实现 R/B 互换）",
+                  cRed.r > 0.999f && cRed.g < 0.001f && cRed.b < 0.001f
+                  && cBlue.b > 0.999f && cBlue.r < 0.001f && cBlue.g < 0.001f
+                  && cGreen.g > 0.999f && cGreen.r < 0.001f && cGreen.b < 0.001f,
+                  $"0xFF→({cRed.r:F2},{cRed.g:F2},{cRed.b:F2}) 0xFF0000→({cBlue.r:F2},{cBlue.g:F2},{cBlue.b:F2}) "
+                  + $"0x00FF00→({cGreen.r:F2},{cGreen.g:F2},{cGreen.b:F2})");
+            var cMix = CgEffects.ProbeColorFromBgr(0x5A5A5B);
+            Check("op12 GetColorFromBGR 混合样例 0x5A5A5B → r=0x5B g=0x5A b=0x5A",
+                  Mathf.Abs(cMix.r - 0x5B / 255f) < 1e-4f && Mathf.Abs(cMix.g - 0x5A / 255f) < 1e-4f
+                  && Mathf.Abs(cMix.b - 0x5A / 255f) < 1e-4f,
+                  $"({cMix.r:F3},{cMix.g:F3},{cMix.b:F3})");
+            var tRed = (Task)ex(12, new[] { 11, 0x0000FF, 400, 0 });   // 淡出到实色 0xFF（= 红）
+            Spin(tRed);
+            var fc = fx.FadeRgb;
+            Check("op12 mode11 淡出覆盖层 = 红（args[1]=0xFF）",
+                  fc.r > 0.99f && fc.g < 0.01f && fc.b < 0.01f && fx.FadeAlpha > 0.99f,
+                  $"rgb=({fc.r:F2},{fc.g:F2},{fc.b:F2}) a={fx.FadeAlpha:F2}");
+            fx.ClearFadeOverlay();
+            s.Pump(100);
+        }
+
         // ---------------- op12 17 横向位移震动
         // D10（docs §10.1）：抖动时长 = args[1]/1000，args[3]/1000 只是推进延迟。
         // 用 [17, 800, 200, 900]：800ms 抖动（1.4s 后必然结束归位）、900ms 推进延迟。
@@ -1030,16 +1056,49 @@ public static class CgPlayerProbe
         Check("op16 重显示分支执行 HideAllActor（门开）", !a0.visible && !a0.Root.activeSelf,
             $"visible={a0.visible} active={a0.Root.activeSelf}");
 
-        // 渲染检查：点亮 cb10009_0 + 移到画面中央 → 有像素、无品红
+        /* 【2026-12-05】OpenCGMode @0x216E898 真值：mIsCgMode=true → SetGobjActive(mActorObj, false)，
+         * 整块角色根对象关闭。CG 可见期间即使 op2/ProbeShow 把某个角色 gObj 置活也画不出来
+         * （旧实现：角色照常画在 CG 上，游戏里不存在这条路径）。
+         * 像素级证明：不泵帧、只切角色显隐，连抓两帧（CG 动画状态完全相同）——painted 必须相等；
+         * 退出 CG 模式（op16 id=0）后同法再比，RGB 和必须变化（角色重新进画面）。 */
+        var actorRootGo = runner.actors.ActorParentTransform.gameObject;
+        Check("OpenCGMode(true)：角色根对象 mActorObj 关闭", runner.cgModeOpen && !actorRootGo.activeSelf,
+            $"open={runner.cgModeOpen} active={actorRootGo.activeSelf}");
         runner.actors.ProbeShow(0);
+        ex(17, new[] { 10, 0, 0, 100, 0, 1 });                // 瞬移回原点、scale 1.0
+        s.Pump(300);
+        int renInCg = 0;                                     // 只数 activeInHierarchy：
+        foreach (var r in actorRootGo.GetComponentsInChildren<Renderer>(true))   // 子物体 activeSelf 可能为 true，
+            if (r.gameObject.activeInHierarchy) renInCg++;   // 但父节点 inactive 时不算“画出”
+        var fsShowCg = s.Stage.Capture();
+        runner.actors.SetVisible(10, false);                  // actorIdx 是 10 基（InRange 内部 -10）；0 是 no-op
+        var fsHideCg = s.Stage.Capture();
+        runner.actors.SetVisible(10, true);
+        Check("CG 模式下 op2/Show 点亮的角色不渲染（层级里 0 个活跃渲染器）",
+              renInCg == 0 && a0.visible, $"activeRenderers={renInCg} visible={a0.visible}");
+        Check("CG 模式下点亮角色前后像素数不变（被 mActorObj 根对象挡住）",
+              fsShowCg.painted == fsHideCg.painted, $"show={fsShowCg.painted} hide={fsHideCg.painted}");
+        ex(16, new[] { 0, 0, 0 });                            // 卸载 → OpenCGMode(false)：根对象重新激活
+        s.Pump(100);
+        Check("OpenCGMode(false)：角色根对象恢复激活（此前被点亮的角色随之出现，真值如此）",
+              !runner.cgModeOpen && actorRootGo.activeSelf && a0.visible,
+              $"open={runner.cgModeOpen} active={actorRootGo.activeSelf} visible={a0.visible}");
+
+        // 渲染检查：点亮 cb10009_0 + 移到画面中央 → 有像素、无品红（CG 已卸载，非 CG 模式）
+        runner.actors.SetVisible(10, true);
         ex(17, new[] { 10, 0, 0, 100, 0, 1 });                // 瞬移回原点、scale 1.0
         s.Pump(300);
         var fsA = s.Stage.Capture(withPng: true);
         File.WriteAllBytes(@"D:/Unity/exp/out/probe/probe_actor.png", fsA.png);
-        Check("op17 渲染：角色立绘进画面（painted>0）", fsA.painted > 0, $"painted={fsA.painted}");
+        runner.actors.SetVisible(10, false);                  // 同上：Capture 自带相机 Render，不需要泵帧
+        var fsNoActor = s.Stage.Capture();
+        runner.actors.SetVisible(0, true);
+        long rgbShow = fsA.rSum + fsA.gSum + fsA.bSum, rgbHide = fsNoActor.rSum + fsNoActor.gSum + fsNoActor.bSum;
+        Check("op17 渲染：退出 CG 模式后角色立绘进画面（点亮/隐藏 RGB 和不同）",
+              Math.Abs(rgbShow - rgbHide) > 2000, $"show={rgbShow} hide={rgbHide}");
         Check("op17 渲染：无品红（spine 材质管线复用）", fsA.magenta == 0, $"magenta={fsA.magenta}");
 
-        // ---------------- op2 ShowActor（docs §5.9，9 种 kind）
+        // ---------------- op2 ShowActor（docs §5.9；2026-12-05 按 DoShowActor @0x2166214 半字跳表逐块重核）
         double exWaitMs = 0;
         var r2 = (double)ex(2, new[] { 10, 1, 1 });                       // kind1 Show，posIdx=1
         Check("op2 kind1 Show：立即可见 + 真值机位（0,0）（PosMiddle，2026-11-07 取证）", a0.visible
@@ -1051,19 +1110,55 @@ public static class CgPlayerProbe
             $"A={a0.SAnim.skeleton.A:F3}");
         ex(2, new[] { 10, 2, 1 });                                        // kind2 Hide
         Check("op2 kind2 Hide：立即隐藏", !a0.visible && !a0.Root.activeSelf);
-        ex(2, new[] { 10, 3, 1, 0, 600 });                                // kind3 RtoLShow
+        ex(2, new[] { 10, 3, 1, 100, 600 });                              // kind3 RtoLShow
         Check("op2 kind3 RtoLShow：从屏右起点出发", a0.visible
             && MathF.Abs(a0.transChar.localPosition.x - CgActors.OffscreenX) < 1e-3,
             $"pos.x={a0.transChar.localPosition.x:F0}");
-        s.Pump(750);
+        Check("op2 kind3 起点即不透明（Show→set_Alpha(1.0) 直设，没有 FadeAlpha 补间）",
+              a0.fader == null && a0.SAnim.skeleton.A > 0.999f,
+              $"fader={a0.fader != null} A={a0.SAnim.skeleton.A:F3}");
+        s.Pump(300);
+        Check("op2 kind3 滑入中（线性 600ms：300ms 处 x≈1000，全程不透明）",
+              a0.mover != null && MathF.Abs(a0.transChar.localPosition.x - 1000f) < 40f && a0.SAnim.skeleton.A > 0.999f,
+              $"pos.x={a0.transChar.localPosition.x:F1} A={a0.SAnim.skeleton.A:F3}");
+        s.Pump(450);
         Check("op2 kind3 滑入到位（x→0）+ 不透明", MathF.Abs(a0.transChar.localPosition.x) < 1f
-            && a0.mover == null && a0.SAnim.skeleton.A > 0.98f,
+            && a0.mover == null && a0.SAnim.skeleton.A > 0.999f,
             $"pos.x={a0.transChar.localPosition.x:F1} A={a0.SAnim.skeleton.A:F3}");
-        ex(2, new[] { 10, 5, 1, 0, 400 });                                // kind5 HideToR
+        ex(2, new[] { 10, 4, 1, 100, 600 });                              // kind4 LtoRShow：起点 POS_ACTOR_HIDEL=(-2000,0)
+        Check("op2 kind4 LtoRShow：从屏左起点出发且不透明",
+              a0.visible && MathF.Abs(a0.transChar.localPosition.x + CgActors.OffscreenX) < 1e-3
+              && a0.fader == null && a0.SAnim.skeleton.A > 0.999f,
+            $"pos.x={a0.transChar.localPosition.x:F0} A={a0.SAnim.skeleton.A:F3}");
+        s.Pump(700);
+        Check("op2 kind4 滑入到位（x→0）", MathF.Abs(a0.transChar.localPosition.x) < 1f && a0.mover == null,
+            $"pos.x={a0.transChar.localPosition.x:F1}");
+        /* kind5/6：LocalMove(当前位置 → POS_ACTOR_HIDER/HIDEL=(±2000,0,0)) 后 Hide，**不改 alpha**。
+         * 先把角色挪到 y=300：落点 y 必须回到 0（旧实现沿用当前 y 且叠了淡出）。 */
+        ex(17, new[] { 10, 0, 300, 100, 0, 1 });
+        s.Pump(50);
+        Check("op2 kind5 前置：角色在 (0,300)", MathF.Abs(a0.transChar.localPosition.y - 300f) < 0.5f,
+            $"pos.y={a0.transChar.localPosition.y:F1}");
+        ex(2, new[] { 10, 5, 1, 100, 400 });                              // kind5 HideToR
+        Check("op2 kind5 HideToR 起步：无淡出（fader 为空、alpha 保持 1）",
+              a0.fader == null && a0.SAnim.skeleton.A > 0.999f && a0.mover != null,
+            $"fader={a0.fader != null} A={a0.SAnim.skeleton.A:F3}");
         s.Pump(550);
-        Check("op2 kind5 HideToR：滑出后落幕隐藏", !a0.visible
-            && MathF.Abs(a0.transChar.localPosition.x - CgActors.OffscreenX) < 1f,
-            $"visible={a0.visible} pos.x={a0.transChar.localPosition.x:F0}");
+        Check("op2 kind5 HideToR：滑到屏右锚点 (2000,0) 后落幕隐藏", !a0.visible
+            && MathF.Abs(a0.transChar.localPosition.x - CgActors.OffscreenX) < 1f
+            && MathF.Abs(a0.transChar.localPosition.y) < 1f,
+            $"visible={a0.visible} pos=({a0.transChar.localPosition.x:F0},{a0.transChar.localPosition.y:F0})");
+        ex(2, new[] { 10, 1, 1, 100, 0, 0, 1 });                          // kind1 isGoNext 立即回到 (0,0)
+        ex(17, new[] { 10, 0, 300, 100, 0, 1 });
+        s.Pump(300);
+        ex(2, new[] { 10, 6, 1, 100, 400 });                              // kind6 HideToL
+        Check("op2 kind6 HideToL 起步：无淡出", a0.fader == null && a0.SAnim.skeleton.A > 0.999f,
+            $"fader={a0.fader != null} A={a0.SAnim.skeleton.A:F3}");
+        s.Pump(550);
+        Check("op2 kind6 HideToL：滑到屏左锚点 (-2000,0) 后落幕隐藏", !a0.visible
+            && MathF.Abs(a0.transChar.localPosition.x + CgActors.OffscreenX) < 1f
+            && MathF.Abs(a0.transChar.localPosition.y) < 1f,
+            $"visible={a0.visible} pos=({a0.transChar.localPosition.x:F0},{a0.transChar.localPosition.y:F0})");
         exWaitMs = (double)ex(2, new[] { 10, 7, 1, 0, 0, 800, 0 });       // kind7 FadeIn + nextEvent=800ms
         Check("op2 kind7 nextEvent>0 → 阻塞 800ms（DelayedCall 推进）", MathF.Abs((float)exWaitMs - 800) < 1e-3,
             $"wait={exWaitMs}");
@@ -1071,10 +1166,22 @@ public static class CgPlayerProbe
         exWaitMs = (double)ex(2, new[] { 10, 7, 1, 0, 0, 800, 1 });       // isGoNext=1 → 立即
         Check("op2 isGoNext=1 → 立即推进", MathF.Abs((float)exWaitMs) < 1e-3, $"wait={exWaitMs}");
         s.Pump(200);
-        ex(2, new[] { 10, 9, 1, 0, 400 });                                // kind9 HideToD
-        s.Pump(550);
-        Check("op2 kind9 HideToD：滑向屏下并落幕", !a0.visible
-            && MathF.Abs(a0.transChar.localPosition.y - CgActors.OffscreenY) < 1f,
+        /* kind9 HideToD：LocalMove 到 (cur.x, cur.y − UI_HEIGHT(2688), cur.z) 后 Hide，不改 alpha；
+         * actionSec<=0 的缺省时长 = 0.4s（0xBE19E4；旧实现 0.3s + 落点 -2000）。 */
+        ex(17, new[] { 10, 0, 200, 100, 0, 1 });
+        s.Pump(50);
+        float aBefore9 = a0.SAnim.skeleton.A;   // 上一段 kind7 FadeIn 可能仍有残留；kind9 真值不改 alpha
+        ex(2, new[] { 10, 9, 1, 100, 0 });                                // 缺省时长
+        Check("op2 kind9 HideToD 起步：无淡出（不新建 fader、不改 alpha）",
+            a0.fader == null && Mathf.Abs(a0.SAnim.skeleton.A - aBefore9) < 0.01f,
+            $"fader={a0.fader != null} A={a0.SAnim.skeleton.A:F3} before={aBefore9:F3}");
+        s.Pump(200);
+        Check("op2 kind9 缺省 0.4s：200ms 时仍在下滑（线性半程 y≈200−1344）",
+              a0.mover != null && MathF.Abs(a0.transChar.localPosition.y - (200f - CgActors.DropHeight * 0.5f)) < 40f,
+            $"mover={a0.mover != null} pos.y={a0.transChar.localPosition.y:F1}");
+        s.Pump(300);
+        Check("op2 kind9 HideToD：滑到 cur.y−2688 并落幕", !a0.visible
+            && MathF.Abs(a0.transChar.localPosition.y - (200f - CgActors.DropHeight)) < 1f,
             $"visible={a0.visible} pos.y={a0.transChar.localPosition.y:F0}");
         var rOob2 = ex(2, new[] { 99, 1, 1 });
         Check("op2 越界 actorIdx 静默（返回 -1）", rOob2 is double db9 && db9 == -1, $"ret={rOob2}");
@@ -1121,9 +1228,20 @@ public static class CgPlayerProbe
         Check("op1 soundID=1 CG 模式且 CG 已创建 → 3D 人声、未创建 → 2D（Play3DVoice(textID, actorIdx)）",
               CgRunner.VoiceKindOf(1, true, true) == CgRunner.Voice3D && CgRunner.VoiceKindOf(1, true, false) == CgRunner.Voice2D,
               $"created→{CgRunner.VoiceKindOf(1, true, true)} not→{CgRunner.VoiceKindOf(1, true, false)}");
-        Check("op1 soundID>=100001：门只查 CG 模式（不要求 CG 已创建）、走 3D 槽（2969 条）",
-              CgRunner.VoiceKindOf(100001, true, false) == CgRunner.Voice3D && CgRunner.VoiceKindOf(100001, false, true) == CgRunner.VoiceNone,
-              $"mode→{CgRunner.VoiceKindOf(100001, true, false)} nomode→{CgRunner.VoiceKindOf(100001, false, true)}");
+        /* 【2026-12-05 修正】DoTalk @0x21652a4 起：>=100001 与 ==1 走**同一道门**（mIsCgMode 且
+         * mCgDic 命中 → Play3DVoice(soundID, actorIdx)），未命中/非 CG 模式 → PlayVoice(soundID) 2D
+         * （非 CG 分支 cbz [0xf4] → 0x2165418 `mov w1,w20`）。旧断言"非 CG 模式不出声"是错的：
+         * 2969 条里凡不在 CG 下的全被静音。 */
+        Check("op1 soundID>=100001：CG 模式且 CG 已创建 → 3D；未创建/非 CG 模式 → 2D（PlayVoice(soundID)，2969 条）",
+              CgRunner.VoiceKindOf(100001, true, true) == CgRunner.Voice3D
+              && CgRunner.VoiceKindOf(100001, true, false) == CgRunner.Voice2D
+              && CgRunner.VoiceKindOf(100001, false, true) == CgRunner.Voice2D
+              && CgRunner.VoiceKindOf(100001, false, false) == CgRunner.Voice2D,
+              $"mode+created→{CgRunner.VoiceKindOf(100001, true, true)} mode→{CgRunner.VoiceKindOf(100001, true, false)} "
+              + $"nomode→{CgRunner.VoiceKindOf(100001, false, true)}");
+        Check("op1 语音名：>=100001 → se<soundID>（2D/3D 同名），==1 → se<textID>",
+              CgRunner.VoiceAssetOf(100166, "110357") == "se100166" && CgRunner.VoiceAssetOf(1, "110357") == "se110357",
+              $"{CgRunner.VoiceAssetOf(100166, "110357")} / {CgRunner.VoiceAssetOf(1, "110357")}");
 
         // 快进期间一律不出声（真值 PlayVoice 在 mGoSpeedMode=true 时直接 return），
         // 但仍返回 manifest 时长 —— 推进门的节奏不能跟着变。
@@ -1469,13 +1587,33 @@ public static class CgPlayerProbe
             Check("op19 SetCharSkin 2 → Lv2 真正换肤", hasLv2 && sk.Skin != null && sk.Skin.Name == "Lv2",
                 $"hasLv2={hasLv2} skin={sk.Skin?.Name}");
 
-            // op18：aniID<=9 走 AVG_Idle，>9 走 Act_XX（骨架里有 Act_11 则用它）
+            /* op18（2026-12-05 按 GSpineCharObj.PlayAni @0x2861350 / PlayIdle @0x28610A8 重核）：
+             *   aniID<=9（含 0/负）→ CHAR_HIT_NAME="AVG_Hit"（受击，不循环），>9 → Act_{D2}；
+             *   idleID<=9 → "AVG_Idle"（循环），>9 → Act_{D2}；playMain → idle 以 AddAnimation 排在后面。
+             * 旧实现 aniID<=9 回退成 AVG_Idle，505+145 条受击指令全被播成待机。 */
+            bool hasHit = sk.Data.FindAnimation("AVG_Hit") != null;
             bool hasAct11 = sk.Data.FindAnimation("Act_11") != null;
-            int ani = hasAct11 ? 11 : 1;
-            ex(18, new[] { actorArg, ani, 0 });
-            string want = hasAct11 ? "Act_11" : "AVG_Idle";
+            Check("op18 骨架含 AVG_Hit（aniID<=9 的真值动画名，CHAR_HIT_NAME）", hasHit,
+                $"{ac.assetName} anims={sk.Data.Animations.Count}");
+            ex(18, new[] { actorArg, 1, 0 });
             string got = ac.SAnim.state.GetCurrent(0)?.Animation?.Name;
-            Check("op18 PlayCharAni 真正改动画", got == want, $"want={want} got={got}");
+            var nextEntry = ac.SAnim.state.GetCurrent(0)?.Next;
+            bool nextLoop = nextEntry != null && nextEntry.Loop;
+            Check("op18 aniID=1 → 主动画 AVG_Hit（不循环）", hasHit && got == "AVG_Hit"
+                && !(ac.SAnim.state.GetCurrent(0)?.Loop ?? true),
+                $"got={got} loop={ac.SAnim.state.GetCurrent(0)?.Loop}");
+            Check("op18 idleID=0 → 排队 AVG_Idle（循环）", nextEntry?.Animation?.Name == "AVG_Idle" && nextLoop,
+                $"next={nextEntry?.Animation?.Name} loop={nextLoop}");
+            ex(18, new[] { actorArg, 11, 0 });
+            got = ac.SAnim.state.GetCurrent(0)?.Animation?.Name;
+            Check("op18 aniID>9 → Act_XX 真正改动画", !hasAct11 || got == "Act_11", $"want={(hasAct11 ? "Act_11" : "缺 Act_11 → 保持")} got={got}");
+            ex(18, new[] { actorArg, 0, 13 });
+            got = ac.SAnim.state.GetCurrent(0)?.Animation?.Name;
+            bool hasAct13 = sk.Data.FindAnimation("Act_13") != null;
+            Check("op18 idleID>9 → Act_13 循环待机（idleID<=0 时 playMain 也走 AVG_Hit）",
+                !hasAct13 || (got == "Act_13" && ac.SAnim.state.GetCurrent(0).Loop),
+                $"got={got} hasAct13={hasAct13}");
+            ex(18, new[] { actorArg, 0, 0 });                 // 收尾回 AVG_Idle 循环（与旧用例的起点一致）
 
             // op3：找出一个 Emo_XX 槽，切到它后 Slot.A 必须为 1，旧表情槽归 0
             int emoSlot = -1, emoId = -1;
@@ -1531,11 +1669,14 @@ public static class CgPlayerProbe
             if (spSlot >= 0)
             {
                 ex(4, new[] { actorArg, spId, 0 });
-                bool hidden = sk.Slots.Items[spSlot].A < 0.001f;
+                // 【2026-12-05】SetSlot hide @0x286170C：A=0 **且 Attachment=null**（旧实现只置 A=0，
+                // 动作动画的 AttachmentTimeline 会把附件装回来）
+                bool hidden = sk.Slots.Items[spSlot].A < 0.001f && sk.Slots.Items[spSlot].Attachment == null;
                 ex(4, new[] { actorArg, spId, 1 });
                 bool shown = sk.Slots.Items[spSlot].A >= 0.999f && sk.Slots.Items[spSlot].Attachment != null;
-                Check("op4 SetSpItem hide/show 真正切槽", hidden && shown,
-                    $"slot={sk.Slots.Items[spSlot].Data.Name} hidden={hidden} shown={shown}");
+                Check("op4 SetSpItem hide/show 真正切槽（hide 同时摘 Attachment）", hidden && shown,
+                    $"slot={sk.Slots.Items[spSlot].Data.Name} hidden={hidden} shown={shown} "
+                    + $"att={(sk.Slots.Items[spSlot].Attachment == null ? "null" : "set")}");
             }
             else Check("op4 SetSpItem", false, "骨架无 Slot_ 槽");
 
@@ -1568,6 +1709,16 @@ public static class CgPlayerProbe
             float dx = ac.transChar.localPosition.x - ac.oriPos.x;
             Check("op13 kind2 LocalMove 到 oriPos+100 且等待推进", moverSet && Mathf.Abs(dx - 100f) < 1f && w13 >= 190,
                 $"mover={moverSet} dx={dx:F1} wait={w13:F0}ms");
+            /* 【2026-12-05】kind1：先 SetToOri 回 oriPos，再补间到 (ori.x, ori.y − 100.0, ori.z)
+             * （DoActorMovement @0x2169FD0 常量 0xC2C80000；旧实现 −0.045，语料 4244 条几乎原地不动）。 */
+            ex(13, new[] { actorArg, 1, 0, 400, 0 });
+            bool mover1 = ac.mover != null;
+            Vec to1 = ac.mover?.to ?? Vec.Of(0f, 0f, 0f);
+            for (int k = 0; k < 30; k++) s.Frame(1f / 60f);   // 0.5s > 400ms
+            float dy1 = ac.transChar.localPosition.y - ac.oriPos.y;
+            Check("op13 kind1 补间到 oriPos.y − 100（真值常量 100，旧值 0.045）",
+                mover1 && Mathf.Abs(to1.y - (ac.oriPos.y - 100f)) < 1e-3 && Mathf.Abs(dy1 + 100f) < 1f,
+                $"mover={mover1} to.y={to1.y:F2} ori.y={ac.oriPos.y:F2} dy={dy1:F1}");
             ex(13, new[] { actorArg, 3, 500, 300, 0 });
             Check("op13 kind3 一次性震动状态", ac.shaking && Mathf.Abs(ac.shakeRange - 5f) < 0.01f,
                 $"shaking={ac.shaking} range={ac.shakeRange:F2}");
@@ -1693,6 +1844,67 @@ public static class CgPlayerProbe
         s.Stage.ScreenFit = false;
         s.Stage.ApplyScreenFit(1080, 1920);       // 还原全屏，避免污染同进程后续用例
         s.Stage.cgCamera.ResetAspect();
+
+        // ---------------- 【2026-12-05】SpecialPic / op31 layer / op11 基数 / 字面 \n
+        /* op8 资源：playerdata/specialpic/item63001.png（导出器产物）。Direct 模式只定位不走补间；
+         * 这里验证“贴图真载入 + SetNativeSize + 位置/缩放/旋转指令落到同一图层”。 */
+        ex(8, new[] { 63001, 0, 0, 1, 0, 0, 100, 300 });
+        var sp = fx.specialPic;
+        Check("op8 SpecialPic 载入 item63001（RawImage + 原生尺寸）",
+              sp.PicID == 63001 && sp.HasTexture && sp.TexPath != null && sp.TexPath.Contains("item63001")
+              && sp.Rt.sizeDelta.x > 1f && sp.Rt.sizeDelta.y > 1f,
+              $"pic={sp.PicID} tex={sp.TexPath} size={sp.Rt.sizeDelta}");
+        Check("op8 Direct 位置 (0,0) / scale 1 / alpha 1",
+              Mathf.Abs(sp.AnchoredPos.x) < 0.01f && Mathf.Abs(sp.AnchoredPos.y) < 0.01f
+              && Mathf.Abs(sp.LocalScale.x - 1f) < 0.01f && sp.Alpha > 0.999f,
+              $"pos={sp.AnchoredPos} scale={sp.LocalScale} a={sp.Alpha:F2}");
+        ex(57, new[] { 100, 50, 0, 0, 1, 0 });                  // x/100=1, y/100=0.5, mode0
+        Check("op57 SpecialPicPos mode0 直设 (1,0.5)",
+              Mathf.Abs(sp.AnchoredPos.x - 1f) < 0.01f && Mathf.Abs(sp.AnchoredPos.y - 0.5f) < 0.01f,
+              $"pos={sp.AnchoredPos}");
+        ex(58, new[] { 1, 0, 0, 0 });                           // kind1 UpAndDown，moveTime=0
+        Check("op58 SpecialPicMovement kind1 → y−100（参数 next 用 args[3]，不是 args[3] 当毫秒）",
+              Mathf.Abs(sp.AnchoredPos.y - (0.5f - CgSpecialPic.MoveDelta)) < 0.01f,
+              $"pos={sp.AnchoredPos}");
+        ex(59, new[] { 9000, 0, 1, 0, 0 });                     // angle 90°, mode0
+        Check("op59 SpecialPicRotate mode0 直设 Z=90°", Mathf.Abs(Mathf.DeltaAngle(sp.AngleZ, 90f)) < 0.1f,
+              $"angle={sp.AngleZ:F1}");
+        ex(60, new[] { 50, 0, 0, 1, 0 });                       // scale 0.5
+        Check("op60 SpecialPicScale mode0 直设 0.5", Mathf.Abs(sp.LocalScale.x - 0.5f) < 0.01f,
+              $"scale={sp.LocalScale}");
+        fx.specialPic.Reset();
+        Check("SpecialPic Reset 清图层（贴图摘除、disabled）", !sp.HasTexture && !sp.Img.enabled,
+              $"tex={sp.TexName} enabled={sp.Img.enabled}");
+
+        ex(11, new[] { 133 });
+        Check("op11 音效基数 = 1.0（SoundBox.PlaySound 复位 1.0，旧实现 0.8）",
+              Mathf.Abs(s.Audio.LastSfxVolume - 1f) < 1e-4f, $"vol={s.Audio.LastSfxVolume}");
+        ex(31, new[] { 1953, 1 });
+        Check("op31 layer=1 建独立槽（旧实现 layer 被丢弃）",
+              Array.IndexOf(s.Audio.LoopSoundKeys(), "se:1") >= 0,
+              string.Join(",", s.Audio.LoopSoundKeys()));
+        ex(31, new[] { 0, 1 });
+        Check("op31 layer=1 stop 只关该层", Array.IndexOf(s.Audio.LoopSoundKeys(), "se:1") < 0,
+              string.Join(",", s.Audio.LoopSoundKeys()));
+        ex(31, new[] { 1953, 0 });
+        ex(31, new[] { 0, 0 });
+        Check("CgText 字面反斜杠+n → 换行（ChkEolSymbol @0x234C19C）",
+              CgText.StripTags("a\\nb") == "a\nb", "a\\nb");
+        Check("op1 args[5]=waitTick 优先于 max(1400, 语音+300)",
+              Mathf.Abs((float)CgRunner.AutoWaitMsOf(new[] { 10, 0, 1, 0, 0, 800 }, 5.0) - 800f) < 1e-3f,
+              $"{CgRunner.AutoWaitMsOf(new[] { 10, 0, 1, 0, 0, 800 }, 5.0)}");
+
+        // op65535 FadeDoStop：1s 淡出后 EndKind=fade-do-stop（放在最后，终止本剧本状态）。
+        // 此前 op7 AbortScript 用例可能已把 EndKind 置成 "skipped"，所以中途只断言“还不是
+        // fade-do-stop”，不要求 null。
+        ex(65535, new int[0]);
+        s.Pump(500);
+        Check("op65535 FadeDoStop 淡出中（未立即结束）",
+              s.Runner.EndKind != "fade-do-stop" && fx.FadeAlpha > 0.05f,
+              $"end={s.Runner.EndKind} a={fx.FadeAlpha:F2}");
+        s.Pump(700);
+        Check("op65535 FadeDoStop 1s 后终止", s.Runner.EndKind == "fade-do-stop",
+              $"end={s.Runner.EndKind} a={fx.FadeAlpha:F2}");
 
         // ---------------- 汇总
         Debug.Log($"[PROBE-SUMMARY] pass={Pass.Count} fail={Fail.Count}");

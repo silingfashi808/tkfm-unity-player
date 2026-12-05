@@ -113,6 +113,22 @@ namespace TkfmPlayer
 
         Transform actorParent;                 // mActorParentTrans（0x1C8）
         public Transform ActorParentTransform => actorParent;   // 探针/单测读取 op12 mode20 落点
+        /* 【CG 模式门】OpenCGMode(bool isCgMode) @0x216E898（2026-12-05 逐指令核对）：
+         *   strb w20,[x19,#0xf4]（mIsCgMode）→ SetGobjActive(mActorObj(0x1C0), !isCgMode)
+         *   → SetGobjActive(mCgObj(0x260), isCgMode) → ProcCgSafeMode()
+         * CG 模式把**整块角色根对象**关掉。所以 CG 可见期间的 op2 即使把某个角色的 gObj 置活
+         * 也画不出来；退出 CG 模式（op16 id=0 / 同 id 隐藏）时根对象重新激活，此前被 op2
+         * 点亮的角色随之出现（真值如此，不做额外清理）。
+         * 播放器等价物 = mActorParentTrans：所有 transChar 都挂在它下面，关父节点即整块关闭。
+         * 由 CgRunner.cgModeOpen 的 setter 驱动（HandleCg / ClearCg 里每一处 mIsCgMode 写入）。 */
+        bool cgMode;
+        public bool CgMode => cgMode;
+        public void SetCgMode(bool on)
+        {
+            if (cgMode == on) return;
+            cgMode = on;
+            if (actorParent != null) actorParent.gameObject.SetActive(!on);
+        }
         // op12 mode20（MoveAndScale）的 mActorParentTrans 补间槽。游戏给父节点写
         // localPosition/localScale，播放器的父节点带 1600/2688 桥接缩放，所以存进来的
         // 数值在写入前统一乘 UiK（见 MoveAndScale）。
@@ -1240,10 +1256,18 @@ namespace TkfmPlayer
                 if (!match) continue;
                 if (show)
                 {
+                    // SetSlot @0x28616E8：A=1；Attachment 为空才 SetToSetupAttachment
                     if (s.Attachment == null) SetupAttachment(a, i);
                     s.A = 1f;
                 }
-                else s.A = 0f;
+                else
+                {
+                    /* SetSlot hide @0x286170C：A=0 **且 Attachment=null**（尾调 set_Attachment(null)）。
+                     * 旧实现只置 A=0：动作动画的 AttachmentTimeline 会把附件重新装回来。
+                     * 目标槽都是 Slot_/Item_/Sp_/Other_ 部件（不进表情守卫表），不会被守卫装回。 */
+                    s.A = 0f;
+                    s.Attachment = null;
+                }
                 LogFn($"[op4] {a.assetName} slot={slotID}({name}) {(show ? "show" : "hide")}");
                 return 0;   // ++ 后 return
             }
@@ -1279,47 +1303,49 @@ namespace TkfmPlayer
             LogFn($"[actor] {a.assetName} {tag} 装载期起播 {anim.Name}（真值 PlayIdle(0)）");
         }
 
-        // GSpineCharObj.PlayAni @0x2861350：aniID>9 走 string.Format("Act_{0:D2}", aniID)；
-        // <=9 走骨架自带的默认待机动画（元数据里同时存在 AVG_Idle / Idle / Idle_02 字面量）。
-        static string FindAni(CgActor a, int aniID, bool allowDefault)
-        {
-            var data = a.SAnim?.skeleton?.Data;
-            if (data == null) return null;
-            string[] names = aniID <= 9
-                ? new[] { "AVG_Idle", "Idle", "Idle_02", $"Act_{aniID:D2}", $"Act_{aniID}" }
-                : new[] { $"Act_{aniID:D2}", $"Act_{aniID}" };
-            foreach (var n in names)
-                if (data.FindAnimation(n) != null) return n;
-            return allowDefault && data.Animations.Count > 0 ? data.Animations.Items[0].Name : null;
-        }
+        /* GSpineCharObj.PlayAni @0x2861350（2026-12-05 逐指令核对）：
+         *   ldr x20,[x20,#0x30](charAnimation) → cmp w21,#9 → b.le 0x28613fc
+         *   >9  → String.Format("Act_{0:D2}", aniID)
+         *   <=9 → CHAR_HIT_NAME = "AVG_Hit"（槽 0x4F4FEE0；含 0 与负值）
+         *   → SetAnimation(0, name, loop = isLoop&1, delay 0)。
+         * 旧实现 <=9 回退 AVG_Idle/Idle/Idle_02 —— 真值是受击动作 AVG_Hit（语料 op18 aniID<=9
+         * 共 788 行：ani=1 占 505、ani=0 占 145），全部被播成了待机。 */
+        static string MainAniName(int aniID) => aniID > 9 ? $"Act_{aniID:D2}" : "AVG_Hit";
+        /* GSpineCharObj.PlayIdle @0x28610A8：idleID>9 → Act_{0:D2}；<=9 → CHAR_IDLE_NAME = "AVG_Idle"
+         * （槽 0x4F32A58）。isAdd → AddAnimation(0, name, loop:true, delay 0)；否则 SetAnimation 直切。 */
+        static string IdleAniName(int idleID) => idleID > 9 ? $"Act_{idleID:D2}" : "AVG_Idle";
 
         /* op18 DoActorPlayAni @0x2167424 → DoActorPlayAni(actorIdx, aniID, idleID)：
          * 【2026-11-20 idleID=0 修复】反汇编 0x21674b0-b4/e0-e4 真值：
          *   bool playMain = (aniID > 0) || (idleID < 1);
          *   playMain → PlayAni(aniID, loop=false) **再无条件** PlayIdle(idleID, isAdd=true)；
          *   否则     → 跳过 PlayAni，只 PlayIdle(idleID, isAdd=false)。
-         * 两条路径**都会补循环 idle**（GSpineCharObj.PlayIdle：idleID<=9 恒用 CHAR_IDLE_NAME
-         * ="AVG_Idle"、loop=true；isAdd=true 走 AddAnimation 排队、false 走 SetAnimation 直切）。
-         * 旧实现用 `idleID > 0 ? ... : null` 把 idleID=0 判成"不补" → 主动画播完停末帧
-         * （雪姬初华 h2 savg10742 的 [7] op18=[10,1,0] 就是这条；全量 474 条 idleID=0 受影响）。
-         * FindAni(a, 0, false) 首候选 AVG_Idle 与真值固定名一致。块尾 ++ 后 return。 */
+         * 两条路径**都会补循环 idle**（旧实现用 `idleID > 0 ? ... : null` 把 idleID=0 判成"不补"
+         * → 主动画播完停末帧，全量 474 条 idleID=0 受影响）。
+         * 骨架里没有对应动画名时：真值 SetAnimation 会抛异常，播放器按宽容口径记日志跳过。 */
         public double PlayAni(int actorIdx, int aniID, int idleID)
         {
             var a = InRange(actorIdx);
             if (a?.SAnim?.state == null) return -1;
             bool playMain = aniID > 0 || idleID < 1;
+            string mainName = null;
             if (playMain)
             {
-                string name = FindAni(a, aniID, false);
-                if (name == null) LogFn($"[op18] {a.assetName} 缺动画 Act_{aniID:D2}，忽略");
+                mainName = MainAniName(aniID);
+                if (a.SAnim.skeleton.Data.FindAnimation(mainName) == null)
+                {
+                    LogFn($"[op18] {a.assetName} 缺动画 {mainName}（aniID={aniID}），忽略主动画");
+                    mainName = null;
+                }
                 else
                 {
-                    var e = a.SAnim.state.SetAnimation(0, name, false);
+                    var e = a.SAnim.state.SetAnimation(0, mainName, false);
                     if (e != null) e.TimeScale = 1f;
                 }
             }
             // 无条件补 idle：idleID=0 → AVG_Idle；playMain 排队、否则直切（loop 恒 true）。
-            string iname = FindAni(a, idleID, false);
+            string iname = IdleAniName(idleID);
+            if (a.SAnim.skeleton.Data.FindAnimation(iname) == null) iname = null;
             if (iname != null)
             {
                 if (playMain)
@@ -1333,7 +1359,7 @@ namespace TkfmPlayer
                     if (ie != null) ie.MixDuration = 0f;
                 }
             }
-            LogFn($"[op18] {a.assetName} main={(playMain ? aniID.ToString() : "-")} idle={(iname ?? "-")} queue={playMain}");
+            LogFn($"[op18] {a.assetName} main={(playMain ? mainName ?? "缺" : "-")} idle={(iname ?? "缺")} queue={playMain}");
             return 0;   // ++ 后 return
         }
 
@@ -1495,8 +1521,14 @@ namespace TkfmPlayer
                     a.mover = null;
                     a.shaking = false;
                     var from = Vec.Of(a.oriPos.x, a.oriPos.y, a.oriPos.z);
+                    /* DoActorMovement @0x2169FD0（2026-12-05 逐指令核对，表 0xC1C142 基 0x216A1BC）：
+                     *   kind1 → 先 SetToOri 回 oriPos，再 LocalMove 到 (ori.x, ori.y - 100.0, ori.z)
+                     *           （常量 0xC2C80000 = -100.0f，**不是** -0.045）；
+                     *   kind2 → (ori.x + 100.0 [0x42C80000], ori.y, ori.z)。
+                     * moveTime<=0 → 1.0s、next<=0 → 0.2s。旧值 -0.045 是按"呼吸"猜的，导致
+                     * kind1（语料 4244 行）几乎是原地不动。 */
                     var to = actKind == 1
-                        ? Vec.Of(a.oriPos.x, a.oriPos.y - 0.045f, a.oriPos.z)
+                        ? Vec.Of(a.oriPos.x, a.oriPos.y - 100f, a.oriPos.z)
                         : Vec.Of(a.oriPos.x + 100f, a.oriPos.y, a.oriPos.z);
                     a.transChar.localPosition = new Vector3(from.x, from.y, from.z);   // 先归位
                     a.mover = new CgTween
@@ -1608,11 +1640,14 @@ namespace TkfmPlayer
         // （uis bundle 序列化真值；语料 op17 终点 (6,0)≈PosMiddle 佐证）。
         // 滑入/滑出锚（UI_Avg.POS_ACTOR_HIDER/HIDEL [实测]）：(±2000, 0, 0)（cctor rodata
         // 0xbe2188 / 0xbe2708）；kind3/4 的滑入起点经 SetPosScale(POS_ACTOR_HIDER) 把 y 一并
-        // 复位为 0。kind9 的屏下落点 [未取到]，仍按 -2000 校准。
+        // 复位为 0。kind9 HideToD 的落点 = 当前位置 y 减 UI_HEIGHT = 2688（DoShowActor
+        // @0x2166214 块内常量 0xC2580000，2026-12-05 核对），缺省时长 0.4s（0xBE19E4）。
         public static readonly (float x, float y)[] PosPresets = { (-400f, 0f), (0f, 0f), (400f, 0f) };
-        public const float OffscreenX = 2000f, OffscreenY = -2000f;
+        public const float OffscreenX = 2000f, DropHeight = 2688f;
 
-        // DoShowActor @0x2166214（docs §5.9）。actionSec/nextSec 单位秒（op 块已 /1000）。
+        // DoShowActor @0x2166214（docs §5.9；2026-12-05 按半字跳表 0xC1C0F0 逐块重核）。
+        // ECharShowKind：None0 Show1 Hide2 RtoLShow3 LtoRShow4 HideToR5 HideToL6 FadeIn7 FadeOut8 HideToD9。
+        // actionSec/nextSec 单位秒（op 块已 /1000）。
         // 返回阻塞 ms：nextSec>0 且 !isGoNext → nextSec*1000（DelayedCall 推进）；否则 0（立即）。
         public double ShowActor(int actorIdx, int kind, int posIdx, float scaleX, float actionSec, float nextSec, bool isGoNext)
         {
@@ -1625,10 +1660,10 @@ namespace TkfmPlayer
             }
             var (px, py) = PosPresets[posIdx];
             // actionSecond：kind1 强制 0.2（0x21663a4 块的 fcsel s8, 0.2, arg，常量 0xbe1a38）；
-            // 其余 >0 取 arg，<=0 缺省：kind9 的合并点常量 [未取到] 按 0.3、其它 1.0（0x21649c4）
+            // 其余 >0 取 arg，<=0 缺省：kind9 0.4（0xBE19E4）、其它 1.0（0x21649c4）
             float dur = kind == 1 ? 0.2f
                       : actionSec > 0 ? actionSec
-                      : kind == 9 ? 0.3f : 1.0f;
+                      : kind == 9 ? 0.4f : 1.0f;
             a.mover = null; a.scaler = null; a.fader = null; a.pendingHide = false;
             var cur = a.transChar.localPosition;
             Vec slideFrom = Vec.Of(cur.x, cur.y, 0), slideTo = Vec.Of(px, py, 0);
@@ -1644,23 +1679,27 @@ namespace TkfmPlayer
                     a.Root.SetActive(false);
                     a.visible = false;
                     break;
+                /* kind3/4（0x21666xx）：SetPosScale(POS_ACTOR_HIDER/HIDEL) → 记 oriPos=入参位置
+                 * → Show() → **set_Alpha(1.0) 直设（没有 FadeAlpha 补间）** → LocalMove 到入参位置。
+                 * 旧实现叠了 0→1 淡入：角色从半透明滑入，与游戏"整幅实体滑入"不符。 */
                 case 3: // RtoLShow：SetPosScale(POS_ACTOR_HIDER=(2000,0)) → y 复位 0，从屏右滑入
                     PlaceAndShow(a, OffscreenX, 0f, scaleX, Vec.Of(px, py, 0));
-                    StartFade(a, 0f, 1f, dur);
+                    if (a.SAnim != null && a.SAnim.skeleton != null) a.SAnim.skeleton.A = 1f;
                     slideFrom = Vec.Of(OffscreenX, 0f, 0);
                     break;
                 case 4: // LtoRShow：同上，起点 = POS_ACTOR_HIDEL=(-2000,0)
                     PlaceAndShow(a, -OffscreenX, 0f, scaleX, Vec.Of(px, py, 0));
-                    StartFade(a, 0f, 1f, dur);
+                    if (a.SAnim != null && a.SAnim.skeleton != null) a.SAnim.skeleton.A = 1f;
                     slideFrom = Vec.Of(-OffscreenX, 0f, 0);
                     break;
-                case 5: // HideToR：滑向屏右 + 淡出 + 落幕 Hide
-                case 6: // HideToL：滑向屏左
+                /* kind5/6：LocalMove(当前位置 → POS_ACTOR_HIDER/HIDEL=(±2000,0,0))，回调 Hide；
+                 **不改 alpha**（旧实现叠了淡出）。落点 y=0 不是当前 y。 */
+                case 5: // HideToR：滑向屏右锚点，到位后 Hide（无淡出）
+                case 6: // HideToL：滑向屏左锚点
                 {
                     float sx = kind == 5 ? OffscreenX : -OffscreenX;
                     slideFrom = Vec.Of(cur.x, cur.y, 0);
-                    slideTo = Vec.Of(sx, cur.y, 0);
-                    StartFade(a, 1f, 0f, dur);
+                    slideTo = Vec.Of(sx, 0f, 0);
                     a.pendingHide = true;
                     break;
                 }
@@ -1668,10 +1707,11 @@ namespace TkfmPlayer
                     StartFade(a, 1f, 0f, dur);
                     a.pendingHide = true;
                     break;
-                case 9: // HideToD：滑向屏下 + 淡出 + 落幕 Hide
+                /* kind9 HideToD：LocalMove(当前位置 → (cur.x, cur.y - UI_HEIGHT(2688), cur.z))，
+                 * 回调 Hide；**不改 alpha**。缺省时长 0.4s。 */
+                case 9:
                     slideFrom = Vec.Of(cur.x, cur.y, 0);
-                    slideTo = Vec.Of(cur.x, OffscreenY, 0);
-                    StartFade(a, 1f, 0f, dur);
+                    slideTo = Vec.Of(cur.x, cur.y - DropHeight, 0);
                     a.pendingHide = true;
                     break;
                 default:
@@ -1814,7 +1854,17 @@ namespace TkfmPlayer
                         f.x + (a.moverTo.x - f.x) * s.k,
                         f.y + (a.moverTo.y - f.y) * s.k,
                         f.z + (a.moverTo.z - f.z) * s.k);
-                    if (s.done) a.mover = null;
+                    if (s.done)
+                    {
+                        a.mover = null;
+                        // op2 kind5/6/9：LocalMove 到位 → 回调 Hide（没有淡出，不走 fader 分支的落幕）
+                        if (a.pendingHide && a.fader == null)
+                        {
+                            a.Root.SetActive(false);
+                            a.visible = false;
+                            a.pendingHide = false;
+                        }
+                    }
                     touched = true;
                 }
                 if (a.scaler != null && a.transChar != null)

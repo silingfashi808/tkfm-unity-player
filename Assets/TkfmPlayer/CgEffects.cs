@@ -2,6 +2,7 @@
 // UI 落点 = UiCanvas（UiCamera 渲染，1 unit = 1 逻辑像素）。阻塞/非阻塞语义与 web 播放器一致。
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -17,6 +18,10 @@ namespace TkfmPlayer
         public Func<double, Task> SleepMs;           // Runner 注入（快进压缩语义）
         public Action ClearTalkText;                 // op9 的 ClearTalk 等价物
         public Action<string> LogFn = s => { };
+        /* op8 / op57–60 的 SpecialPic 独立图层（UI_Avg.mImgSpecial+mTransImgSpecial 的等价物）。
+         * 挂在本类下：它的位移/旋转/缩放/淡入淡出补间都走 Fx.Tick 的模拟时钟，无头泵帧与
+         * Bootstrap 两条驱动路径都不需要额外接线；ResetOverlays（剧本边界）里一并复位。 */
+        public readonly CgSpecialPic specialPic;
 
         Image fadeImage, flashImage;
         RectTransform fadeRt, flashRt;
@@ -48,6 +53,8 @@ namespace TkfmPlayer
         public int BulletCount => bullets.Count;
         public bool MaskTweenBusy => maskTween != null;
         public float FadeAlpha => fadeImage != null && fadeImage.enabled ? fadeImage.color.a : 0f;
+        /// <summary>淡出/淡入覆盖层的 RGB（探针验 op12 颜色通道：GetColorFromBGR 低字节 = R）。</summary>
+        public Color FadeRgb => fadeImage != null ? fadeImage.color : Color.clear;
         public float FlashAlpha => flashImage != null && flashImage.enabled ? flashImage.color.a : 0f;
 
         // op33 BgMask 状态
@@ -85,6 +92,7 @@ namespace TkfmPlayer
         {
             this.stage = stage; this.camFx = camFx; this.uiFont = font;
             BuildOverlays();
+            specialPic = new CgSpecialPic(stage) { LogFn = s => LogFn(s) };   // LogFn 由调用方事后注入，这里延迟读
         }
 
         void BuildOverlays()
@@ -115,12 +123,15 @@ namespace TkfmPlayer
             var c = img.color; c.a = a; img.color = c;
         }
 
-        static Color FromBgrHex(int c)
-        {
-            // web: '#'+((args|0)>>>0 & 0xffffff) —— 取低 24 位按 RRGGBB 用（未验证项，与 web 一致）
-            int r = ((c & 0xffffff) >> 16) & 0xff, g = ((c & 0xffffff) >> 8) & 0xff, b = c & 0xff;
-            return new Color(r / 255f, g / 255f, b / 255f, 1f);
-        }
+        /* op12 / op61 的颜色走 GColor.GetColorFromBGR @0x2792678（2026-12-05 逐指令核对）：
+         *   ubfx w8,w0,#0,#0xff → s0 = R；ubfx w8,w0,#8,#8 → s1 = G；ubfx w8,w0,#0x10,#8 → s2 = B
+         * 即 r = v & 0xff、g = (v>>8) & 0xff、b = (v>>16) & 0xff —— **R 在低字节**（int = R|G<<8|B<<16）。
+         * 旧实现把低 24 位当 RRGGBB 取高字节当 R（web 同款未验证项）：R≠B 的颜色 R/B 互换，
+         * 0xFF 真值是红、旧实现画成蓝。op63/op66/op9/op16 与 op33 早已按真值解，只有这里漏了。 */
+        static Color FromBgrHex(int c) => CgActors.ColorFromBGR(c);
+
+        /// <summary>探针入口：op12 / op61 的颜色解码结果（GetColorFromBGR 真值）。</summary>
+        public static Color ProbeColorFromBgr(int c) => FromBgrHex(c);
 
         static double Now => CgCameraFx.ClockMs;
 
@@ -483,9 +494,10 @@ namespace TkfmPlayer
             }
         }
 
-        // Tick：色带缩放 + fade/flash 的 alpha 补间 + 弹幕推进
+        // Tick：SpecialPic 图层补间 + 色带缩放 + fade/flash 的 alpha 补间 + 弹幕推进
         public void Tick(double now, float dt)
         {
+            specialPic?.Tick(now);
             for (int i = uiTweens.Count - 1; i >= 0; i--)
             {
                 var (img, t0, dur, from, to) = uiTweens[i];
@@ -553,6 +565,8 @@ namespace TkfmPlayer
             if (fadeImage != null) { var c = fadeImage.color; c.a = 0; fadeImage.color = c; }
             if (flashImage != null) { var c = flashImage.color; c.a = 0; flashImage.color = c; }
             uiTweens.Clear();
+            // SpecialPic 图层随剧本边界复位（杀补间、摘贴图；pngCache 里的贴图留着复用）
+            specialPic?.Reset();
             camFx.StopCameraShake();
             camFx.StopAllMotion();
             camFx.StopVibrate(null);
@@ -753,5 +767,423 @@ namespace TkfmPlayer
         }
 
         static string Trunc(string s, int n) => string.IsNullOrEmpty(s) ? "" : (s.Length <= n ? s : s.Substring(0, n));
+    }
+
+    /* ================================================================
+     * SpecialPic 图层（op8 / op57–60）= UI_Avg.mImgSpecial（UITexture : RawImage）
+     * + mTransImgSpecial。真值（2026-12-05 逐指令核对，2.3.0 dump.cs + 2-binary）：
+     *
+     *   prefab：UI_Avg/CanvasButton/ImgSpecial —— anchor(0.5,0.5)-(0.5,0.5)、
+     *     sizeDelta(100,100)、pivot(0.5,0.5)；CanvasButton 自带嵌套 Canvas（排在
+     *     CanvasTextBack 之后 ⇒ 图层压在对白框之上、弹窗画布之下）。
+     *   资源名 AVG_SP_PIC_NAME = "item{0:D5}"：独立 Texture2D（GTextureSys.SetTextureAsync
+     *     @0x286A034 → RawImage.texture），不是 Sprite/Prefab/Spine。本地导出
+     *     specialpic/itemNNNNN.png（36 张/29 id，缺 item00162）。
+     *
+     *   <DoShowSpecialPic>d__229.MoveNext @0x2187CE0（op8）：
+     *     SetTextureAsync → SetNativeSize → (showTime<0 ? 1 : showTime)、(scale<0 ? 1 : scale)
+     *     → localScale = (scale, scale, z)
+     *     → showEff（EItemShowEff，跳表 0xC1C199）：Show=0 α=1 / Hide=1 α=0 /
+     *       FadeIn=2 α=0→1(showTime) / FadeOut=3 α=1→0(showTime)
+     *     → KillSpecialMover → showKind（EItemShowKind）：
+     *       Direct=0（及越界）：anchoredPosition=(x,y)，showEff∈{0,2} 时 eulerAngles 归零，
+     *         尾 GoNextWait(showTime, chkZero:true)
+     *       UtoD/DtoU/LtoR/RtoLShow=1..4：eulerAngles 归零，起点 = SetSpecialPos(kind,x,y)，
+     *         DOAnchorPos 到 (x,y)，OnComplete = GoNext
+     *       HideToU/D/L/R=5..8：DOAnchorPos 到 SetSpecialPos(kind,x,y)，OnComplete = GoNext
+     *     SetSpecialPos @0x216FF68（跳表 0xC1C176；常量 0xBE179C=1.1 / 0xBE18CC=−1.1）：
+     *       纵向 kind → (showX, ±(全屏H + 图H)/2 × 1.1)；横向 kind → (±(全屏W + 图W)/2 × 1.1, showY)
+     *       （全屏 = mTransFullScreen.rect，图 = mTransImgSpecial.sizeDelta）
+     *
+     *   DoSpecialPicPos @0x21679B4（op57：posX/100, posY/100, setMode, moveTime/1000,
+     *     ease, nextCmdTime/1000）：mode 0 直设 / 1 单次 / 2 Restart / 3 Yoyo / 4 Incremental
+     *     （跳表 0xC1C102），尾 GoNextWait(next, true)。
+     *   DoSpecialPicMovement @0x2167BD8（op58：actKind=args[0], praVal=args[1],
+     *     moveTime=args[2]/1000, nextCmdTime=args[3]/1000 —— DoAvgEvt 块 @0x2164060 的
+     *     ldp s0,s1,[x20,#0x28] / ldp w1,w2,[x20,#0x20]）：
+     *       UpAndDown=1 → (cur.x, cur.y − 100.0)（0xC2C80000）；LeftAndRight=2 → (cur.x + 100.0, cur.y)
+     *         （0x42C80000），ease = mTweenEaseCurveAy[praVal]（曲线数组未导出 → 线性）；
+     *       Shake=3 → SetShakeDuration(moveTime, praVal==0 ? 1.5 : praVal/100, cb) 后
+     *         GoNextWait(next, true)；Vibrate=4 → SetVibrateSwitch(同, 0.2, 5) 后立即 ++ 递归。
+     *   DoSpecialPicRotate @0x216802C（op59：angle/100, setMode, ease, moveTime/1000,
+     *     next/1000）：moveTime<=0 → 视作 mode 0；mode 0 直设 / 1、4 单次 / 2 Restart / 3 Yoyo
+     *     （跳表 0xC1C10B）；Z 欧拉角。
+     *   DoSpecialPicScale @0x2168214（op60：scale/100, setMode, moveTime/1000, ease, next/1000）：
+     *     mode 0 直设 / 1 单次 / 2、4 Restart / 3 Yoyo（跳表 0xC1C110）；localScale 的 x=y。
+     * ================================================================ */
+    public class CgSpecialPic
+    {
+        public const float OffscreenMargin = 1.1f;       // SetSpecialPos：屏外留 10% 余量
+        public const float MoveDelta = 100f;             // DoSpecialPicMovement 的 ±100
+        public const float ShakeDefaultRange = 1.5f;     // praVal==0 的缺省幅度
+        public const float VibrateSecs = 0.2f;           // Vibrate=4：SetVibrateSwitch(·, 0.2, 5)
+        /* CanvasButton 嵌套 Canvas 的 sortingOrder 未从 prefab 取到；取"紧贴 CanvasTextBack(6)
+         * 之上、弹窗画布(20)之下"，与真值的层序关系（在对白框之后）一致。 */
+        public const int CanvasSortOrder = 7;
+
+        public readonly RectTransform Rt;                // mTransImgSpecial
+        public readonly RawImage Img;                    // mImgSpecial（UITexture : RawImage）
+        readonly CgStage stage;
+        public Action<string> LogFn = s => { };
+
+        public int PicID { get; private set; } = -1;     // 当前贴图 picID（-1 = 未装载）
+        public string TexName => Img != null && Img.texture != null ? Img.texture.name : null;
+        public string TexPath { get; private set; }       // 实际载入的 png 路径（LoadPng 不写 texture.name）
+        public bool HasTexture => Img != null && Img.texture != null;
+        public bool Visible => HasTexture && Img.enabled && Img.color.a > 0f;
+        public float Alpha => Img != null ? Img.color.a : 0f;
+        public Vector2 AnchoredPos => Rt != null ? Rt.anchoredPosition : Vector2.zero;
+        public Vector3 LocalScale => Rt != null ? Rt.localScale : Vector3.one;
+        public float AngleZ => Rt != null ? Rt.localEulerAngles.z : 0f;
+
+        CgTween mover, rotater, scaler;                  // mSpecialMover / mSpecialRotaoer / mSpecialScaler
+        Vec moverTo, rotaterTo, scalerTo;
+        CgTween fader;                                   // showEff FadeIn/FadeOut 的 DOFade
+        float fadeFrom, fadeTo;
+        bool shaking;                                    // mSpecialVibrateEff
+        double shakeT0, shakeDur;
+        float shakeRange;
+        Vector2 shakeBase;
+
+        public bool MoverBusy => mover != null;
+        public bool RotaterBusy => rotater != null;
+        public bool ScalerBusy => scaler != null;
+        public bool FaderBusy => fader != null;
+        public bool Shaking => shaking;
+        public int MoveLoop => mover != null ? mover.loop : CgLoop.None;
+        public int RotLoop => rotater != null ? rotater.loop : CgLoop.None;
+        public int ScaleLoop => scaler != null ? scaler.loop : CgLoop.None;
+        public Vec MoveTo => moverTo;
+
+        public CgSpecialPic(CgStage stage)
+        {
+            this.stage = stage;
+            var go = new GameObject("ImgSpecial", typeof(RectTransform));
+            go.layer = CgStage.LayerUi;
+            Rt = (RectTransform)go.transform;
+            Rt.SetParent(stage.UiRoot, false);
+            Rt.anchorMin = Rt.anchorMax = new Vector2(0.5f, 0.5f);
+            Rt.pivot = new Vector2(0.5f, 0.5f);
+            Rt.anchoredPosition = Vector2.zero;
+            Rt.sizeDelta = new Vector2(100f, 100f);
+            var canvas = go.AddComponent<Canvas>();          // UI_Avg/CanvasButton 自带嵌套 Canvas
+            canvas.overrideSorting = true;
+            canvas.sortingOrder = CanvasSortOrder;
+            Img = go.AddComponent<RawImage>();
+            Img.raycastTarget = false;
+            // 无贴图时 RawImage 会画一块白 quad（UGUI 对 null texture 用 s_WhiteTexture），必须关掉
+            Img.enabled = false;
+        }
+
+        void SetAlpha(float a)
+        {
+            var c = Img.color; c.a = a; Img.color = c;      // UITexture.set_Alpha
+        }
+
+        /* 资源路径：dataRoot/specialpic/itemNNNNN.png（设备端自包含布局与 PC playerdata 同份）
+         * → webPublic/specialpic/（PC 导出目录）。返回 false = 本地缺该资源（记日志、不出图）。 */
+        public bool TryLoad(int picID)
+        {
+            if (picID <= 0) return HasTexture;              // picID=0："item00000" 装不到，沿用上一张
+            string rel = $"item{picID:D5}.png";
+            string p = Path.Combine(stage.Data.dataRoot, "specialpic", rel);
+            if (!File.Exists(p) && !string.IsNullOrEmpty(stage.Data.webPublic)
+                && !string.Equals(stage.Data.webPublic, stage.Data.dataRoot, StringComparison.OrdinalIgnoreCase))
+                p = Path.Combine(stage.Data.webPublic, "specialpic", rel);
+            if (!File.Exists(p))
+            {
+                LogFn($"[op8] SpecialPic item{picID:D5} 本地缺资源（{rel}），跳过显示");
+                return false;
+            }
+            var tex = stage.LoadPng(p);
+            if (tex == null) { LogFn($"[op8] SpecialPic item{picID:D5} 解码失败（{p}）"); return false; }
+            Img.texture = tex;                              // RawImage.set_texture
+            Img.SetNativeSize();                            // SetNativeSize：sizeDelta = 贴图原生像素
+            Img.enabled = true;
+            PicID = picID;
+            TexPath = p;
+            return true;
+        }
+
+        // GoNextWait(waitTime, chkZero:true)：t<=0 立即推进，否则 DelayedCall（下限 0.2s）
+        public static double GoNextWaitMs(double ms) => ms > 0 ? Math.Max(200.0, ms) : 0.0;
+
+        Vector2 FullSize()
+        {
+            var r = stage.UiRoot != null ? ((RectTransform)stage.UiRoot).rect.size : Vector2.zero;
+            return (r.x > 1f && r.y > 1f) ? r : new Vector2(stage.ViewW, stage.ViewH);
+        }
+
+        /* SetSpecialPos(showKind, showX, showY)：滑入起点 / 滑出终点的屏外位。
+         * 1、5（上）→ y = +(全屏H+图H)/2×1.1；2、6（下）→ ×(−1.1)；
+         * 3、7（左）→ x = −(全屏W+图W)/2×1.1；4、8（右）→ +1.1。 */
+        public Vector2 OffscreenPos(int kind, Vector2 show)
+        {
+            var full = FullSize();
+            var pic = Rt.sizeDelta;
+            switch (kind)
+            {
+                case 1: case 5: return new Vector2(show.x, (full.y + pic.y) * 0.5f * OffscreenMargin);
+                case 2: case 6: return new Vector2(show.x, (full.y + pic.y) * 0.5f * -OffscreenMargin);
+                case 3: case 7: return new Vector2((full.x + pic.x) * 0.5f * -OffscreenMargin, show.y);
+                default: return new Vector2((full.x + pic.x) * 0.5f * OffscreenMargin, show.y);
+            }
+        }
+
+        void KillMover() => mover = null;                   // KillSpecialMover @0x216E214
+        void KillRotater() => rotater = null;               // KillSpecialRotator @0x216F390
+        void KillScaler() => scaler = null;                 // KillSpecialScaler @0x216E248
+
+        // DOAnchorPos(target, end, duration) + SetEase：duration<=0 直接到位
+        void StartMove(Vector2 end, double durSec, int ease, int loop = CgLoop.None)
+        {
+            var cur = Rt.anchoredPosition;
+            if (durSec <= 0) { Rt.anchoredPosition = end; mover = null; return; }
+            mover = new CgTween
+            {
+                t0 = CgCameraFx.ClockMs, dur = durSec * 1000.0, ease = ease, loop = loop,
+                from = Vec.Of(cur.x, cur.y, 0), to = Vec.Of(end.x, end.y, 0),
+            };
+            moverTo = mover.to;
+        }
+
+        void StartFade(float from, float to, double durSec)
+        {
+            if (durSec <= 0) { SetAlpha(to); fader = null; return; }
+            fadeFrom = from; fadeTo = to;
+            fader = new CgTween { t0 = CgCameraFx.ClockMs, dur = durSec * 1000.0, ease = 1, loop = CgLoop.None };
+        }
+
+        void StartShake(float range, double durSec)
+        {
+            shakeBase = Rt.anchoredPosition;
+            shakeRange = Math.Max(0f, range);
+            shakeT0 = CgCameraFx.ClockMs;
+            shakeDur = Math.Max(1, durSec * 1000.0);
+            shaking = true;
+        }
+
+        /* op8 DoShowSpecialPic(picID, showKind, showEff, ease, x, y, scale, showTime)：
+         * x/y/scale 已 /100、showTime 已 /1000。返回阻塞毫秒：
+         *   Show(1..4)/Hide(5..8) = showTime（OnComplete=GoNext）；Direct = GoNextWait(showTime,true)。 */
+        public double Show(int picID, int kind, int eff, int ease, float x, float y, float scale, float timeSec)
+        {
+            bool loaded = TryLoad(picID);
+            if (timeSec < 0) timeSec = 1f;
+            if (scale < 0) scale = 1f;
+            var ls = Rt.localScale;
+            Rt.localScale = new Vector3(scale, scale, ls.z);
+            KillMover();
+            fader = null;
+            switch (eff)                                     // EItemShowEff（跳表 0xC1C199）
+            {
+                case 1: SetAlpha(0f); break;                 // Hide
+                case 2: SetAlpha(0f); StartFade(0f, 1f, timeSec); break;    // FadeIn
+                case 3: SetAlpha(1f); StartFade(1f, 0f, timeSec); break;    // FadeOut
+                default: SetAlpha(1f); break;                // Show（0）与越界值同块
+            }
+            double wait;
+            if (kind >= 1 && kind <= 4)
+            {
+                Rt.localEulerAngles = Vector3.zero;
+                var end = new Vector2(x, y);
+                Rt.anchoredPosition = OffscreenPos(kind, end);        // 起点 = SetSpecialPos(kind,x,y)
+                StartMove(end, timeSec, ease);
+                wait = Math.Max(1.0, timeSec * 1000.0);
+            }
+            else if (kind >= 5 && kind <= 8)
+            {
+                StartMove(OffscreenPos(kind, new Vector2(x, y)), timeSec, ease);
+                wait = Math.Max(1.0, timeSec * 1000.0);
+            }
+            else
+            {
+                Rt.anchoredPosition = new Vector2(x, y);
+                if (eff == 0 || eff == 2) Rt.localEulerAngles = Vector3.zero;
+                wait = GoNextWaitMs(timeSec * 1000.0);
+            }
+            LogFn($"[op8] SpecialPic id={picID} kind={kind} eff={eff} ease={ease} pos=({x:F0},{y:F0}) "
+                  + $"scale={scale:F2} time={timeSec:F3}s tex={(loaded ? TexName : "无")} "
+                  + $"rect=({Rt.sizeDelta.x:F0}x{Rt.sizeDelta.y:F0}) wait={wait:F0}ms");
+            return wait;
+        }
+
+        /* op57 DoSpecialPicPos：mode 0 直设 / 1 单次 / 2 Restart / 3 Yoyo / 4 Incremental。
+         * 返回 GoNextWait(nextCmdTime, true)。 */
+        public double SetPos(float x, float y, int setMode, double moveSec, int ease, double nextSec)
+        {
+            KillMover();
+            if (shaking) shaking = false;                    // 位置指令优先：停掉在途震动，避免它写回旧基准位
+            var end = new Vector2(x, y);
+            if (setMode == 0 || moveSec <= 0) Rt.anchoredPosition = end;
+            else if (setMode >= 1 && setMode <= 4)
+            {
+                int loop = setMode == 1 ? CgLoop.None : setMode == 2 ? CgLoop.Restart
+                         : setMode == 3 ? CgLoop.Yoyo : CgLoop.Incr;
+                StartMove(end, moveSec, ease, loop);
+            }
+            LogFn($"[op57] SpecialPicPos ({x:F0},{y:F0}) mode={setMode} ease={ease} move={moveSec:F3}s next={nextSec:F3}s");
+            return GoNextWaitMs(nextSec * 1000.0);
+        }
+
+        /* op58 DoSpecialPicMovement(actKind=args[0], praVal=args[1], moveTime=args[2]/1000,
+         * nextCmdTime=args[3]/1000)。返回阻塞毫秒。 */
+        public double Move(int actKind, int praVal, double moveSec, double nextSec)
+        {
+            double wait;
+            var cur = Rt.anchoredPosition;
+            switch (actKind)
+            {
+                case 1:                                     // UpAndDown：真值常量 0xC2C80000 = −100.0
+                    KillMover();
+                    StartMove(new Vector2(cur.x, cur.y - MoveDelta), moveSec, 1);
+                    wait = GoNextWaitMs(nextSec * 1000.0);
+                    break;
+                case 2:                                     // LeftAndRight：0x42C80000 = +100.0
+                    KillMover();
+                    StartMove(new Vector2(cur.x + MoveDelta, cur.y), moveSec, 1);
+                    wait = GoNextWaitMs(nextSec * 1000.0);
+                    break;
+                case 3:                                     // Shake：SetShakeDuration(moveTime, range, cb)
+                    StartShake(praVal == 0 ? ShakeDefaultRange : praVal * 0.01f, moveSec);
+                    wait = GoNextWaitMs(nextSec * 1000.0);
+                    break;
+                case 4:                                     // Vibrate：SetVibrateSwitch(·, 0.2, 5) 后立即递归
+                    StartShake(praVal == 0 ? ShakeDefaultRange : praVal * 0.01f, VibrateSecs);
+                    wait = 0;
+                    break;
+                default:
+                    wait = 0;
+                    break;
+            }
+            LogFn($"[op58] SpecialPicMovement kind={actKind} praVal={praVal} move={moveSec:F3}s next={nextSec:F3}s wait={wait:F0}ms");
+            return wait;
+        }
+
+        /* op59 DoSpecialPicRotate(rotateAngle, setMode, easeType, moveTime, nextCmdTime)：
+         * moveTime<=0 → 视作 mode 0；mode 0 直设 / 1、4 单次 / 2 Restart / 3 Yoyo。 */
+        public double Rotate(float angleZ, int setMode, int ease, double moveSec, double nextSec)
+        {
+            if (moveSec <= 0) setMode = 0;
+            KillRotater();
+            if (setMode == 0 || setMode > 4)
+            {
+                if (setMode == 0) Rt.localEulerAngles = new Vector3(0f, 0f, angleZ);
+            }
+            else
+            {
+                int loop = setMode == 2 ? CgLoop.Restart : setMode == 3 ? CgLoop.Yoyo : CgLoop.None;
+                float from = Rt.localEulerAngles.z;
+                rotater = new CgTween
+                {
+                    t0 = CgCameraFx.ClockMs, dur = Math.Max(1, moveSec * 1000.0), ease = ease, loop = loop,
+                    from = Vec.Of(0f, 0f, from), to = Vec.Of(0f, 0f, angleZ),
+                };
+                rotaterTo = rotater.to;
+            }
+            LogFn($"[op59] SpecialPicRotate z={angleZ:F1}° mode={setMode} ease={ease} move={moveSec:F3}s next={nextSec:F3}s");
+            return GoNextWaitMs(nextSec * 1000.0);
+        }
+
+        /* op60 DoSpecialPicScale(picScale, setMode, moveTime, easeType, nextCmdTime)：
+         * mode 0 直设 / 1 单次 / 2、4 Restart / 3 Yoyo。 */
+        public double Scale(float s, int setMode, double moveSec, int ease, double nextSec)
+        {
+            KillScaler();
+            if (setMode == 0 || setMode > 4)
+            {
+                if (setMode == 0)
+                {
+                    var ls = Rt.localScale;
+                    Rt.localScale = new Vector3(s, s, ls.z);
+                }
+            }
+            else if (moveSec <= 0)
+            {
+                var ls = Rt.localScale;
+                Rt.localScale = new Vector3(s, s, ls.z);
+            }
+            else
+            {
+                int loop = (setMode == 2 || setMode == 4) ? CgLoop.Restart : setMode == 3 ? CgLoop.Yoyo : CgLoop.None;
+                var ls = Rt.localScale;
+                scaler = new CgTween
+                {
+                    t0 = CgCameraFx.ClockMs, dur = moveSec * 1000.0, ease = ease, loop = loop,
+                    from = Vec.Of(ls.x, ls.y, ls.z), to = Vec.Of(s, s, ls.z),
+                };
+                scalerTo = scaler.to;
+            }
+            LogFn($"[op60] SpecialPicScale {s:F2} mode={setMode} ease={ease} move={moveSec:F3}s next={nextSec:F3}s");
+            return GoNextWaitMs(nextSec * 1000.0);
+        }
+
+        // 剧本边界（fx.ResetOverlays）：杀补间、摘贴图、变换归零。pngCache 里的贴图留着复用。
+        public void Reset()
+        {
+            KillMover(); KillRotater(); KillScaler();
+            fader = null; shaking = false;
+            if (Rt == null) return;
+            Rt.anchoredPosition = Vector2.zero;
+            Rt.localScale = Vector3.one;
+            Rt.localEulerAngles = Vector3.zero;
+            PicID = -1;
+            TexPath = null;
+            if (Img == null) return;
+            // 先摘引用再清缓存：ReleaseForGallery 随后 ClearPngCache 会销毁 pngCache 里的贴图
+            Img.texture = null;
+            Img.enabled = false;
+            SetAlpha(1f);
+        }
+
+        // 每帧（CgEffects.Tick，模拟时钟）
+        public void Tick(double now)
+        {
+            if (Rt == null) return;
+            if (mover != null)
+            {
+                var s = mover.At(now);
+                var f = mover.from;
+                Rt.anchoredPosition = new Vector2(
+                    f.x + (moverTo.x - f.x) * s.k, f.y + (moverTo.y - f.y) * s.k);
+                if (s.done) mover = null;
+            }
+            if (rotater != null)
+            {
+                var s = rotater.At(now);
+                var f = rotater.from;
+                Rt.localEulerAngles = new Vector3(0f, 0f, f.z + (rotaterTo.z - f.z) * s.k);
+                if (s.done) rotater = null;
+            }
+            if (scaler != null)
+            {
+                var s = scaler.At(now);
+                var f = scaler.from;
+                Rt.localScale = new Vector3(
+                    f.x + (scalerTo.x - f.x) * s.k, f.y + (scalerTo.y - f.y) * s.k, f.z + (scalerTo.z - f.z) * s.k);
+                if (s.done) scaler = null;
+            }
+            if (fader != null)
+            {
+                var s = fader.At(now);
+                SetAlpha(fadeFrom + (fadeTo - fadeFrom) * s.k);
+                if (s.done) fader = null;
+            }
+            if (shaking)
+            {
+                // VibrateEff：震动期间随机偏移，结束 SetToOri 回原位（与 op13 同款确定性双正弦）
+                if (now >= shakeT0 + shakeDur)
+                {
+                    Rt.anchoredPosition = shakeBase;
+                    shaking = false;
+                }
+                else
+                {
+                    float ox = Mathf.Sin((float)(now * 0.07) + 1.7f) * shakeRange;
+                    float oy = Mathf.Cos((float)(now * 0.09) + 2.3f) * shakeRange;
+                    Rt.anchoredPosition = new Vector2(shakeBase.x + ox, shakeBase.y + oy);
+                }
+            }
+        }
     }
 }

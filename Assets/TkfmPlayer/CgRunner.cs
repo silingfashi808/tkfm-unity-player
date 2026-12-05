@@ -74,8 +74,20 @@ namespace TkfmPlayer
         int lastSceneEff;
         Color lastSceneColor = Color.black;
         /* D14（docs §10.1）：OpenCGMode 的 mIsCgMode —— op30 的播放门（非 CG 模式直接跳过）。
-         * 真值：op16 装载/重显示 = OpenCGMode(true)、id=0 卸载 / 同 id 隐藏 = OpenCGMode(false)。 */
-        public bool cgModeOpen;
+         * 真值：op16 装载/重显示 = OpenCGMode(true)、id=0 卸载 / 同 id 隐藏 = OpenCGMode(false)。
+         * 【2026-12-05】OpenCGMode @0x216E898 同时 SetGobjActive(mActorObj, !isCgMode)：CG 模式整块
+         * 关闭角色根对象。所以这里改成属性，setter 同步驱动 CgActors.SetCgMode（六处写入点
+         * + ClearCg 全部经此，不会漏）。 */
+        bool cgModeOpenField;
+        public bool cgModeOpen
+        {
+            get => cgModeOpenField;
+            set
+            {
+                cgModeOpenField = value;
+                if (actors != null) actors.SetCgMode(value);
+            }
+        }
         /* mCgDic 的播放器等价物：本会话装载过的 CG id（真值字典随 UI_Avg 实例创建、
          * ChangeAvg 换剧本时重建）。ShowCGPic 的 push 写入（praAy[3]）只在 id 已在字典时执行。 */
         readonly HashSet<int> cgCreated = new HashSet<int>();
@@ -1185,9 +1197,12 @@ namespace TkfmPlayer
                         await OpChangeAvg(args, token);
                         return;
                     case 8:
-                        /* SpecialPic（DoShowSpecialPic @0x21678a8）：picID 630xx/639xx 的特殊图层。
-                         * 本地资源管线没有导出这批对象，显式降级并保留 showTime 时序。 */
-                        await OpSpecialPic(args, token);
+                        /* SpecialPic（DoShowSpecialPic @0x21678a8 → CgSpecialPic.Show）：
+                         * [picID, showKind, showEff, ease, showX/100, showY/100, showScale/100, showTime/1000]。
+                         * 独立图层（RawImage + 贴图 specialpic/itemNNNNN.png），返回值 = GoNextWait 阻塞 ms。 */
+                        await WaitActor(fx.specialPic.Show((int)Arg(args, 0), (int)Arg(args, 1), (int)Arg(args, 2),
+                            (int)Arg(args, 3), Arg(args, 4) * 0.01f, Arg(args, 5) * 0.01f, Arg(args, 6) * 0.01f,
+                            (float)(Arg(args, 7) / 1000.0)));
                         break;
                     case 13:
                         /* ActorMovement（DoActorMovement @0x2169fd0）：
@@ -1212,29 +1227,39 @@ namespace TkfmPlayer
                             (float)(Arg(args, 4) / 1000.0), (float)(Arg(args, 5) / 1000.0)));
                         break;
                     case 57:
-                        await OpSpecialPicMove("op57 SpecialPicPos", args, 5, token);
+                        /* DoSpecialPicPos @0x21679B4：[x/100, y/100, setMode, moveTime/1000, ease, next/1000] */
+                        await WaitActor(fx.specialPic.SetPos(Arg(args, 0) * 0.01f, Arg(args, 1) * 0.01f,
+                            (int)Arg(args, 2), Arg(args, 3) / 1000.0, (int)Arg(args, 4), Arg(args, 5) / 1000.0));
                         break;
                     case 58:
-                        await OpSpecialPicMove("op58 SpecialPicMovement", args, 3, token);
+                        /* DoSpecialPicMovement @0x2167BD8：[actKind, praVal, moveTime/1000, next/1000]
+                         * （DoAvgEvt 块 @0x2164060：ldp s0,s1,[x20,#0x28] = move/next、ldp w1,w2,[x20,#0x20]
+                         * = praVal/actKind）。四参，推进时刻是 args[3]。 */
+                        await WaitActor(fx.specialPic.Move((int)Arg(args, 0), (int)Arg(args, 1),
+                            Arg(args, 2) / 1000.0, Arg(args, 3) / 1000.0));
                         break;
                     case 59:
-                        await OpSpecialPicMove("op59 SpecialPicRotate", args, 4, token);
+                        /* DoSpecialPicRotate @0x216802C：[angle/100, setMode, ease, moveTime/1000, next/1000] */
+                        await WaitActor(fx.specialPic.Rotate(Arg(args, 0) * 0.01f, (int)Arg(args, 1),
+                            (int)Arg(args, 2), Arg(args, 3) / 1000.0, Arg(args, 4) / 1000.0));
                         break;
                     case 60:
-                        await OpSpecialPicMove("op60 SpecialPicScale", args, 4, token);
+                        /* DoSpecialPicScale @0x2168214：[scale/100, setMode, moveTime/1000, ease, next/1000] */
+                        await WaitActor(fx.specialPic.Scale(Arg(args, 0) * 0.01f, (int)Arg(args, 1),
+                            Arg(args, 2) / 1000.0, (int)Arg(args, 3), Arg(args, 4) / 1000.0));
                         break;
                     case 72:
                         OpCgCutRotate(args);
                         break;
                     case 10: audio.PlayBgm(args.Length > 0 ? args[0] : 0); break;
-                    case 11: if (args.Length > 0 && args[0] != 0) audio.PlaySfx($"se{args[0]}", 0.8f); break;
+                    case 11: PlaySfxOp(args); break;
                     case 30:
                         /* D14（docs §10.1）：op30 外层有 mIsCgMode 门 —— 非 CG 模式直接跳过。
                          * 语料 0 条，补齐真值。args[1] = actorIdx（PlayLoopVoice3D 第二参），
                          * 真值归一 @0x216bfc0（<10→0、>=10→-10）在 CgAudioSys.PlayLoopVoice 里。 */
                         if (!cgModeOpen) { LogFn("[voice3d] 非 CG 模式（mIsCgMode=false），跳过"); break; }
                         audio.PlayLoopVoice(args.Length > 0 ? args[0] : 0, (int)Arg(args, 1)); break;
-                    case 31: audio.PlayLoopSound(args.Length > 0 ? args[0] : 0); break;
+                    case 31: PlayLoopSoundOp(args); break;
                     /* B3（docs §B3）：op29 DoSetSoundByPos(posID, idS, idE) @0x216bdac **只登记不发声**：
                      *   idS<1 → 删表项，否则 mSoundByPosDic[posID] = TPosSound(idS,idE)。
                      * 声音由 CG 骨架事件 `…/SE_0N`（posID = N-1）触发，取区间内随机一个播一次。
@@ -1384,21 +1409,50 @@ namespace TkfmPlayer
                         particles.SetParticleSortOrder((int)Arg(args, 0), (int)Arg(args, 1));
                         break;
                     case 65535:
-                        LogFn("[script] fade-do-stop（op65535 = FadeDoStop，游戏里淡出并终止 AVG）");
-                        ShowDialog("— 本段结束 —");
-                        awaitingAdvance = false;
-                        MarkScriptEnd("fade-do-stop");
+                        /* FadeDoStop @0x216CE94（2026-12-05 逐指令核对）：Kill 延迟 → mIsLock=true
+                         * → StartEff(effType=1 淡出, 1.0f, cb → DoStop(true))。即：**黑场淡出 1 秒**
+                         * 后终止 AVG（210/2675 个剧本以它收尾）。旧实现立刻终止并弹"本段结束"占位
+                         * ——占位文本不是游戏内容，去掉；对白框保持最后一句。 */
+                        await OpFadeDoStop(token);
                         return;
                     default: break;
                 }
             }
             if (token == runToken)
             {
+                // 自然走完（表尾 ++ 后越界）：游戏直接 DoStop，不弹任何收尾文本
                 LogFn("[script] end");
-                ShowDialog("— 本段剧本结束 —");
                 awaitingAdvance = false;
                 MarkScriptEnd("natural");
             }
+        }
+
+        /* op65535 = FadeDoStop：StartEff(FadeOut, 1.0s) → DoStop(true)。
+         * 淡出期间剧本处于锁定态（mIsLock=true）：点击不推进、auto 不计时。
+         * 探针入口 ProbeFadeDoStop() 走同一函数。 */
+        async Task OpFadeDoStop(int token)
+        {
+            LogFn("[script] fade-do-stop（op65535 = FadeDoStop：黑场淡出 1.0s 后终止）");
+            awaitingAdvance = false;
+            await fx.FadeEffect(Color.black, 1000, true);
+            if (token != runToken) return;
+            MarkScriptEnd("fade-do-stop");
+        }
+
+        public Task ProbeFadeDoStop() => OpFadeDoStop(runToken);
+
+        // op11：AudioSys.PlaySound(args[0]) → SoundBox.PlaySound @0x24F6828 每次把基数复位 1.0
+        //（旧实现固定 0.8，整条音效偏小）。soundID=0 不发声（沿用既有口径）。
+        void PlaySfxOp(int[] args)
+        {
+            if (args.Length > 0 && args[0] != 0) audio.PlaySfx($"se{args[0]}", SfxBaseVolume);
+        }
+        public const float SfxBaseVolume = 1.0f;
+
+        // op31：DoAvgEvt 块 @0x2163964 —— argc<2 时 layer=0，否则 layer=args[1]。
+        void PlayLoopSoundOp(int[] args)
+        {
+            audio.PlayLoopSound(args.Length > 0 ? args[0] : 0, args.Length > 1 ? args[1] : 0);
         }
 
         static int[] SubArgs(int[] c)
@@ -1442,21 +1496,47 @@ namespace TkfmPlayer
             return charID;
         }
 
-        /* op1 语音分支（DoTalk @0x21652a4 起，w20 = args[3] = soundID；docs §9.2）：
-         *   == 1        句语音；CG 模式且当前 CG 已在 mCgDic → 3D 人声（Play3DVoice(textID, actorIdx)），
-         *                否则 2D（PlayVoice(textID)）
-         *   >= 100001   3D 人声（Play3DVoice(soundID, actorIdx)），门只查 CG 模式（mIsCgMode）——
-         *                §9.2 表「只在 CG 模式出声」，与 == 1 不同、不要求 CG 已创建
+        /* op1 语音分支（DoTalk @0x2164ea0，w20 = args[3] = soundID；docs §9.2；
+         * 2026-12-05 逐指令重核，分支 0x21652a4 起，>=100001 的 2D 回退落点 0x2165418）：
+         *   == 1        句语音；CG 模式（mIsCgMode）且当前 CG 已在 mCgDic → 3D 人声
+         *               （Play3DVoice(textID, actorIdx)），否则 2D（PlayVoice(textID)）
+         *   >= 100001   同一道门：CG 模式且 CG 已在 mCgDic → Play3DVoice(soundID, actorIdx)；
+         *               **否则 PlayVoice(soundID) 2D**（非 CG 模式走 cbz [0xf4] → 0x2165418
+         *               `mov w1,w20`，与 ==1 的回退同构）。旧实现把"非 CG 模式"判成不出声 ——
+         *               2969 条 >=100001 里凡不在 CG 下的全部静音，是错的。
          *   其它        不出声（全量 145931 条里 0 有 115818 条、1 有 27134 条、
-         *                2..100000 只有 10 条、>=100001 有 2969 条）
-         * 两条出声分支都先 StopVoiceBox @0x216d2c0 —— 同一时刻只留一段人声。 */
+         *               2..100000 只有 10 条、>=100001 有 2969 条）
+         * 两条出声分支都先 StopVoiceBox @0x216d2c0 —— 同一时刻只留一段人声。
+         * 语音名：>=100001 用 se<soundID>（2D/3D 都是它），==1 用 se<textID>。 */
         public const int VoiceNone = 0, Voice2D = 1, Voice3D = 2;
+
+        // 最近一句 op1 的语音分支/资产名/auto 等待（探针观测）
+        int lastVoiceKind = VoiceNone;
+        string lastVoiceName;
+        double lastAutoMs = -1;
+        public int LastVoiceKind => lastVoiceKind;
+        public string LastVoiceName => lastVoiceName;
+        public double LastAutoMs => lastAutoMs;
 
         public static int VoiceKindOf(int soundID, bool cgMode, bool cgInDict)
         {
-            if (soundID == 1) return cgMode && cgInDict ? Voice3D : Voice2D;
-            if (soundID >= 100001) return cgMode ? Voice3D : VoiceNone;
+            if (soundID == 1 || soundID >= 100001) return cgMode && cgInDict ? Voice3D : Voice2D;
             return VoiceNone;
+        }
+
+        /// <summary>op1 的语音资产名（探针用）：>=100001 → se&lt;soundID&gt;；==1 → se&lt;textID&gt;。</summary>
+        public static string VoiceAssetOf(int soundID, string textId) =>
+            soundID >= 100001 ? $"se{soundID}" : $"se{textId}";
+
+        /// <summary>op1 的 auto 等待（毫秒）。【2026-12-05】args[5]=waitTick（毫秒）&gt;0 时用它：
+        /// DoTalk @0x2164ea0 argc&gt;5 → mTalkWaitMSecs = args[5]×0.001，打字结束
+        /// TalkTextEndFunc @0x2170900 `mTalkWaitTick&gt;0 → SetAutoNextTick(mTalkWaitTick)`；
+        /// 否则走播放器缺省 max(1400, 语音时长+300)（缺省值本身不动）。
+        /// 只影响"剧本显式给了等待"的句（语料 143/167078）。</summary>
+        public static double AutoWaitMsOf(int[] args, double voiceDurSec)
+        {
+            double waitTickMs = args != null && args.Length > 5 ? args[5] : 0;
+            return waitTickMs > 0 ? waitTickMs : Math.Max(1400, (voiceDurSec > 0 ? voiceDurSec : 2.0) * 1000 + 300);
         }
 
         async Task HandleLine(int[] args, int token)
@@ -1487,25 +1567,26 @@ namespace TkfmPlayer
             actors.SetTalkState(actorIdx, cgModeOpen);
             var t = TypeText(Dialog.BodyText, text, Headless ? 0 : TextTypeMs);
 
-            // 语音分支按真值走（DoTalk @0x21652a4 起，docs §9.2）：
+            // 语音分支按真值走（DoTalk @0x21652a4 起，docs §9.2；2026-12-05 重核见 VoiceKindOf）：
             //   soundID == 1       → 先 StopVoiceBox，CG 模式且 CG 已装载 → 3D 人声（se<textID>），否则 2D 句语音
-            //   soundID >= 100001  → 先 StopVoiceBox，只在 CG 模式下走 3D 人声（se<soundID>；不要求 CG 已创建）
+            //   soundID >= 100001  → 先 StopVoiceBox，CG 模式且 CG 已装载 → 3D 人声，**否则 2D**（都是 se<soundID>）
             //   其它               → 不出声（旧实现把 args[3] 当"非 0 即有语音"，多声了 2..100000 这一段）
             int soundID = (int)Arg(args, 3, 0);
             float voiceDur = 0;
             string voiceName = null;
-            int voiceKind = VoiceKindOf(soundID,
-                cgModeOpen,                                                 // mIsCgMode：>=100001 只查这个
-                cgModeOpen && nowCgId != 0 && cgCreated.Contains(nowCgId)); // ==1 的 3D 还要求 CG 已创建
+            bool cgInDict = cgModeOpen && nowCgId != 0 && cgCreated.Contains(nowCgId);   // mCgDic 命中
+            int voiceKind = VoiceKindOf(soundID, cgModeOpen, cgInDict);
             if (voiceKind != VoiceNone)
             {
                 audio.StopVoiceBox();                 // 真值两条出声分支都先掐掉上一条人声
-                voiceName = voiceKind == Voice3D && soundID >= 100001 ? $"se{soundID}" : $"se{textId}";
+                voiceName = VoiceAssetOf(soundID, textId);
                 if (data.ResolveVoice(voiceName) == null) voiceName = null;
                 // F5b：Play3DVoice(voiceID, actorIdx) @0x216d3a0 带 actorIdx（DoTalk args[0] 原值，
                 // 归一/回退 0 的语义在 Play3DVoice/CgActors 里，真值 @0x216d44c/@0x216d4a0）
                 else voiceDur = voiceKind == Voice2D ? audio.PlayVoice(voiceName) : audio.PlayVoice3D(voiceName, actorIdx);
             }
+            lastVoiceKind = voiceKind;                // 探针观测：本句实际走的语音分支
+            lastVoiceName = voiceName;
             // 已播放剧本（CanvasLog）：一句一条，带说话人、语音与名字色（OnSetLogObj 同样按 GetNameColor 着色）
             Dialog.AddLog(speaker, text, voiceName, nameColor);
             // 【P6 设备端音频名表】bundle 名表条目的 manifest 时长恒 0 —— 打字等待期间
@@ -1515,8 +1596,10 @@ namespace TkfmPlayer
                 var relNow = data.ResolveVoice(voiceName);
                 if (relNow != null) voiceDur = data.DurationOf(relNow);
             }
-            // auto 的等待：max(1400, 语音时长+300)；语音时长用 manifest 实测值（headless 也一致）
-            var autoMs = Math.Max(1400, (voiceDur > 0 ? voiceDur : 2.0) * 1000 + 300);
+            // auto 的等待：max(1400, 语音时长+300)；语音时长用 manifest 实测值（headless 也一致）。
+            // op1 args[5]=waitTick（毫秒）>0 时改用它 —— 见 AutoWaitMsOf。
+            var autoMs = AutoWaitMsOf(args, voiceDur > 0 ? voiceDur : 0);
+            lastAutoMs = autoMs;
             /* 调试加速（CgDebugTweaks.ZeroWait，由 debug.cfg 驱动）：把自动推进门压到 0。
              * 只影响 auto 计时这一处；op15 显式等待、镜头补间、op12 过场仍按剧本真值走，
              * 因此不会让"测到的画面时刻"偏离真实时间轴。 */
@@ -2044,32 +2127,9 @@ namespace TkfmPlayer
             }
         }
 
-        /* op8 SpecialPic（DoShowSpecialPic @0x21678a8）：
-         * [picID, showKind, showEff, ease, showX, showY, showScale, showTime]。
-         * DoAvgEvt 逐参 scvtf 后乘 ObscuredFloat 常量（x/y/scale 均 GConst.DIV_100=0.01，
-         * time 是 0.001 常量 → args7 即毫秒；末尾 GoNextWait(showTime, true)。
-         * 本地 playerdata 没有 630xx/639xx 的 SpecialPic 对象，显式记录并按 showTime 等待。 */
-        async Task OpSpecialPic(int[] args, int token)
-        {
-            int picID = (int)Arg(args, 0);
-            float x = Arg(args, 4) * 0.01f, y = Arg(args, 5) * 0.01f;   // GConst.DIV_100
-            float scale = Arg(args, 6) * 0.01f;
-            double timeMs = Math.Max(0f, Arg(args, 7));   // args7 * 0.001s → ms 原值
-            LogFn($"[op8] SpecialPic id={picID} kind={Arg(args, 1)} eff={Arg(args, 2)} ease={Arg(args, 3)} "
-                  + $"pos=({x:F0},{y:F0}) scale={scale:F2} time={timeMs:F0}ms（本地无 SpecialPic 资源，视觉降级）");
-            /* DoShowSpecialPic 的 d__229.MoveNext 末尾 GoNextWait(showTime, true)：
-             * showTime>0 等 max(t,0.2)s，<=0 立即推进。 */
-            if (timeMs > 0) await Sleep(Math.Max(timeMs, 200));
-        }
-
-        /* op57–60 的 SpecialPic 变换：参数表已恢复，但目标对象同 op8 不在本地数据里。
-         * 记录参数并保留 nextCmdTime 的推进时序，不再落到 default 静默跳过。 */
-        async Task OpSpecialPicMove(string tag, int[] args, int nextIdx, int token)
-        {
-            double nextMs = Math.Max(0f, Arg(args, nextIdx));
-            LogFn($"[{tag}] [{Join(args)}]（本地无 SpecialPic 资源，视觉降级）next={nextMs:F0}ms");
-            if (nextMs > 0) await Sleep(Math.Max(nextMs, 200));
-        }
+        /* op8 / op57–60（SpecialPic 特殊图层）：实现整体在 CgEffects.CgSpecialPic
+         *（贴图 specialpic/itemNNNNN.png + RawImage，补间走 Fx.Tick 的模拟时钟），
+         * Execute 里按参数表直调，见 case 8 / 57 / 58 / 59 / 60。 */
 
         // ================================================================ op61 弹幕
 
@@ -2253,12 +2313,28 @@ namespace TkfmPlayer
                     (float)(Arg(args, 4) / 1000.0), (float)(Arg(args, 5) / 1000.0));
                 case 61: AddBullet(args); break;
                 case 10: audio.PlayBgm(args[0]); break;
-                case 11: if (args[0] != 0) audio.PlaySfx($"se{args[0]}", 0.8f); break;
+                case 11: PlaySfxOp(args); break;
                 case 29: audio.SetSoundByPos(args[0] - 1, args.Length > 1 ? args[1] : 0, args.Length > 2 ? args[2] : 0); break;
                 case 30:
                     if (!cgModeOpen) { LogFn("[voice3d] 非 CG 模式（mIsCgMode=false），跳过"); break; }
                     audio.PlayLoopVoice(args[0], args.Length > 1 ? args[1] : 0); break;
-                case 31: audio.PlayLoopSound(args[0]); break;
+                case 31: PlayLoopSoundOp(args); break;
+                case 65535: _ = OpFadeDoStop(runToken); break;
+                // SpecialPic（同步落地，补间由 Fx.Tick 推进；返回阻塞 ms）
+                case 8:
+                    return fx.specialPic.Show((int)Arg(args, 0), (int)Arg(args, 1), (int)Arg(args, 2), (int)Arg(args, 3),
+                        Arg(args, 4) * 0.01f, Arg(args, 5) * 0.01f, Arg(args, 6) * 0.01f, (float)(Arg(args, 7) / 1000.0));
+                case 57:
+                    return fx.specialPic.SetPos(Arg(args, 0) * 0.01f, Arg(args, 1) * 0.01f, (int)Arg(args, 2),
+                        Arg(args, 3) / 1000.0, (int)Arg(args, 4), Arg(args, 5) / 1000.0);
+                case 58:
+                    return fx.specialPic.Move((int)Arg(args, 0), (int)Arg(args, 1), Arg(args, 2) / 1000.0, Arg(args, 3) / 1000.0);
+                case 59:
+                    return fx.specialPic.Rotate(Arg(args, 0) * 0.01f, (int)Arg(args, 1), (int)Arg(args, 2),
+                        Arg(args, 3) / 1000.0, Arg(args, 4) / 1000.0);
+                case 60:
+                    return fx.specialPic.Scale(Arg(args, 0) * 0.01f, (int)Arg(args, 1), Arg(args, 2) / 1000.0,
+                        (int)Arg(args, 3), Arg(args, 4) / 1000.0);
                 case 2:
                     if (args.Length < 3) { LogFn($"[op2] argc={args.Length} < 3，跳过"); return -1d; }
                     return actors.ShowActor((int)Arg(args, 0), (int)Arg(args, 1), (int)Arg(args, 2),

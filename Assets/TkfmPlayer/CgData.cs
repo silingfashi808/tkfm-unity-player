@@ -544,6 +544,10 @@ namespace TkfmPlayer
             s = System.Text.RegularExpressions.Regex.Replace(s, @"<size=[^>]*>", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
             s = s.Replace("</size>", "");
             s = System.Text.RegularExpressions.Regex.Replace(s, @"</?[01]>", "");
+            // 【2026-12-05】字面量反斜杠+n 也是换行：Com_TypeWriter.ChkEolSymbol @0x234C19C 逐字
+            // 判 '\' 且下一字 'n' → 换行并跳过两字。旧实现原样输出 "\n" 两个字符，对白里直接
+            // 露出反斜杠。
+            s = s.Replace("\\n", "\n");
             return s.Replace("\r", "");
         }
     }

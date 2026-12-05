@@ -68,6 +68,14 @@ namespace TkfmPlayer
         // 真值的 SoundBox 是同步建好的对象（stop 作用在对象上、之后加载完成也只落在该对象），
         // 我们的轨是"加载完才建"，没有这个号就会把 stop 之后才落地的加载又播起来（B3 之一）。
         readonly Dictionary<string, int> loopReq = new Dictionary<string, int>();
+        /* op31 的多 layer（2026-12-05）：真值 DoAvgEvt op31 块 @0x2163964 —— argc<2 时 layer=0，
+         * 否则 w2=args[1]，PlayLoopSound(soundID, layer) 按 layer 取 mLoopSoundBoxList[layer]。
+         * 播放器每 layer 一个槽：layer 0 = "se"（沿用旧键），其余 = "se:<layer>"。
+         * FadeStop（soundID<1）的在途淡出：SoundBox.FadeStop @0x24FAEAC = TargetFadeFactor=-10
+         * 锁存 + Kill 补间 + FadeVolume(0, 0.2s)，0.2s 后 Stop/回收（旧实现是硬切）。 */
+        public const double LoopFadeOutMs = 200.0;
+        sealed class LoopFade { public AudioSource src; public double t0; public float from = 1f; }
+        readonly List<LoopFade> loopFades = new List<LoopFade>();
         // 【F5b】op30 逐角色循环人声槽（真值 mLoopVoiceBoxDic 的等价物；key = 归一 actorIdx）。
         sealed class LoopVoiceSlot { public AudioSource src; public int req; public float duck = 1f; }
         readonly Dictionary<int, LoopVoiceSlot> loopVoiceSlots = new Dictionary<int, LoopVoiceSlot>();
@@ -904,10 +912,16 @@ namespace TkfmPlayer
         }
 
         // ------------------------------------------------- op11 / spine event 音效
+        /// <summary>最近一次 PlaySfx 的基数（探针用；-1 = 还没播过）。op11 真值 = 1.0。</summary>
+        public float LastSfxVolume { get; private set; } = -1f;
+
+        /// <summary>volume 缺省 0.8 只留给既有调用点（角色鉴赏触摸 se133）；op11 由 CgRunner.PlaySfxOp
+        /// 显式传 1.0 —— SoundBox.PlaySound @0x24F6828 每次把基数复位 1.0（2026-12-05）。</summary>
         public void PlaySfx(string name, float volume = 0.8f)
         {
             string rel = data.ResolveSfx(name);
             if (rel == null) { LogFn($"[sfx] 缺少 {name}"); return; }
+            LastSfxVolume = volume;
             if (!Enabled) return;
             int g = gen;
             host.StartCoroutine(LoadClip(rel, clip =>
@@ -1060,7 +1074,7 @@ namespace TkfmPlayer
         /* 真值把"循环"做成一条 SoundBox（对象先建、clip 后到），stop 直接作用在对象上；
          * 我们的轨是"加载完才建 AudioSource"，必须靠 loopReq 请求号把在途加载作废，
          * 否则 stop 落在加载窗口里会被丢掉、加载完成又把循环起来（B3 的次要成因）。
-         * 【F5b】op31 仍是单轨 'se'（真值就是 mLoopSoundBoxList[layer] 单盒、恒 2D，
+         * 【2026-12-05】op31 按 layer 分槽（真值 mLoopSoundBoxList[layer] 逐盒、恒 2D，
          * 见 PlayLoopSound 注释）；op30 升级为逐角色槽 loopVoiceSlots（真值
          * mLoopVoiceBoxDic Dictionary<int,SoundBox>），请求号同理逐槽一份。 */
 
@@ -1151,10 +1165,12 @@ namespace TkfmPlayer
             slot.req++;
             if (slot.src != null)
             {
-                slot.src.Stop();
-                Forget(slot.src);
-                UnityEngine.Object.Destroy(slot.src.gameObject);
+                // 真值就是 FadeStop（0.2s 淡出）：从槽当前的闪避增益起淡到 0 再回收
+                var src = slot.src;
                 slot.src = null;
+                if (Enabled)
+                    loopFades.Add(new LoopFade { src = src, t0 = CgCameraFx.ClockMs, from = slot.duck });
+                else KillSource(src);
             }
             loopVoiceSlots.Remove(idx);
             LogFn($"[loop-voice] stop actor={idx}（{why}，真值 FadeStop @0x216c100）");
@@ -1162,8 +1178,10 @@ namespace TkfmPlayer
 
         /// <summary>op31 PlayLoopSound(soundID, layer)：真值 @0x216c298。
         /// soundID &gt;= 1 → 在该 layer 的 SoundBox 上 Loop(true) + PlaySound；
-        /// soundID &lt; 1 → 对该 layer 的 SoundBox FadeStop。
-        /// 播放器只维护一条 'se' 轨（layer 维度见文档 §B3-次要缺陷：语料 layer 恒 0/缺省）。
+        /// soundID &lt; 1 → 对该 layer 的 SoundBox FadeStop（0.2s 淡出）。
+        /// 【2026-12-05】layer 维度落地：DoAvgEvt op31 块 @0x2163964 `argc<2 → w2=0，否则 w2=args[1]`
+        /// → PlayLoopSound(soundID, w2)，盒子取 mLoopSoundBoxList[layer]。每 layer 独立槽
+        /// （旧实现只有一条 'se' 轨，args[1] 被丢弃）。
         ///
         /// 【F5 音量真值】轨 = **Se（音效滑条）**，基数 1：真值全程不碰 SpVol/UseSpVol
         /// （0x216c298..0x216c4f8 无任何 GPlayerPrefs/SpVol 访问；GetIndependentSoundBox
@@ -1177,28 +1195,55 @@ namespace TkfmPlayer
         /// AudioSys.mSoundBox（@0x216c418 `ldr x21,[x0,#0x40]`——AudioSys 的 2D 盒子根，
         /// Awake 里挂在 AudioSys 自己 GO 下），且 PlaySound_3(box, id, **is3D=0**)
         /// （@0x216c4ec `mov w3, wzr` → SpatialFactor=0）。也不 SetCustomRollOff。
-        /// 所以 op31 保持 2D 单轨不动。</summary>
-        public void PlayLoopSound(int id)
+        /// 所以 op31 保持 2D。</summary>
+        public void PlayLoopSound(int id, int layer = 0)
         {
+            string key = LoopKey(layer);
             if (id < 1)
             {
-                StopLoopInternal("se");
-                LogFn("[loop-se] stop");
+                // 真值 soundID<1 → 该 layer 盒子的 FadeStop @0x24FAEAC：0.2s 淡出后 Stop（不是硬切）
+                loopBook.Remove(key);
+                StopLoopInternal(key, fade: true);
+                LogFn($"[loop-se] stop layer={layer}");
                 return;
             }
             var r = data.ResolveSfx($"se{id}");
             if (r == null) { LogFn($"[loop-se] se{id} 无音频文件"); return; }
-            PlayLoopInternal("se", r);
+            loopBook.Add(key);
+            PlayLoopInternal(key, r, layer);
         }
+
+        /// <summary>op31 的 layer → 槽键（layer 0 = 旧键 "se"，探针/日志口径不变）。</summary>
+        public static string LoopKey(int layer) => layer <= 0 ? "se" : "se:" + layer;
+
+        // 槽位记账（headless 也写）：当前"已请求播放、未被 stop"的 op31 槽键
+        readonly HashSet<string> loopBook = new HashSet<string>();
+
+        /// <summary>循环槽观测（探针用）：当前在播/在途/已记账的 op31 槽键集合（排序）。</summary>
+        public string[] LoopSoundKeys()
+        {
+            var keys = new SortedSet<string>(loopBook, StringComparer.Ordinal);
+            foreach (var k in loopSources.Keys) keys.Add(k);
+            var a = new string[keys.Count];
+            keys.CopyTo(a);
+            return a;
+        }
+
+        /// <summary>循环槽观测（探针用）：该 op31 槽是否有音源在播。</summary>
+        public bool LoopSoundPlaying(int layer) =>
+            loopSources.TryGetValue(LoopKey(layer), out var s) && s != null && s.isPlaying;
+
+        /// <summary>循环槽观测（探针用）：在途 FadeStop 淡出中的音源条数。</summary>
+        public int LoopFadeCount => loopFades.Count;
 
         /// <summary>循环槽 → 分轨映射（F5 真值）：op31 "se" → Se(音效)；op30 循环人声已改为
         /// 逐角色槽（loopVoiceSlots，恒挂 Ambient），不再走字符串 key 的单轨。
         /// 保留 "voice"→Ambient 映射供探针对账。</summary>
         public static Track LoopTrackOf(string key) => key == "voice" ? Track.Ambient : Track.Se;
 
-        void PlayLoopInternal(string key, string rel)
+        void PlayLoopInternal(string key, string rel, int layer = 0)
         {
-            if (!Enabled) { LogFn($"[loop-{key}] (headless 记账: {rel})"); return; }
+            if (!Enabled) { LogFn($"[loop-se] (headless 记账: {rel} layer={layer})"); return; }
             int g = gen;
             int req = NextReq(key);
             host.StartCoroutine(LoadClip(rel, clip =>
@@ -1220,16 +1265,32 @@ namespace TkfmPlayer
         int CurrentReq(string key) => loopReq.TryGetValue(key, out var v) ? v : 0;
         int NextReq(string key) { int v = CurrentReq(key) + 1; loopReq[key] = v; return v; }
 
-        void StopLoopInternal(string key, bool bumpReq = true)
+        /* 槽停：bumpReq 作废在途加载；有音源时 fade=true 走 0.2s 淡出（FadeStop），否则立即回收。
+         * 淡出中的音源已从 loopSources 摘除——同槽新的 PlayLoopSound 可以立刻起新源，
+         * 与真值"FadeStop 的 DOTween 作用于被回收的旧盒引用"互不打架。 */
+        void StopLoopInternal(string key, bool bumpReq = true, bool fade = false)
         {
             if (bumpReq) NextReq(key);                   // 作废在途加载
             if (loopSources.TryGetValue(key, out var src) && src != null)
             {
-                src.Stop();
-                Forget(src);
-                UnityEngine.Object.Destroy(src.gameObject);
+                loopSources.Remove(key);
+                if (fade && Enabled)
+                {
+                    loopFades.Add(new LoopFade { src = src, t0 = CgCameraFx.ClockMs });
+                    return;
+                }
+                KillSource(src);
+                return;
             }
             loopSources.Remove(key);
+        }
+
+        void KillSource(AudioSource src)
+        {
+            if (src == null) return;
+            src.Stop();
+            Forget(src);
+            UnityEngine.Object.Destroy(src.gameObject);
         }
 
         public void StopAllLoops()
@@ -1237,7 +1298,9 @@ namespace TkfmPlayer
             // 含"只有在途加载、还没建音源"的槽（只靠 loopReq 记得住），否则它会在 stop 之后落地又响起来
             var keys = new HashSet<string>(loopSources.Keys);
             foreach (var k in loopReq.Keys) keys.Add(k);
-            foreach (var k in keys) StopLoopInternal(k);
+            foreach (var k in keys) StopLoopInternal(k);   // 剧本边界：立即回收，不淡出
+            foreach (var f in loopFades) KillSource(f.src);
+            loopFades.Clear();
             // F5b：逐角色循环人声槽一并停（真值 DoStop @0x216f854 起遍历 mLoopVoiceBoxDic
             // 逐盒停/回收）；静默清理（不刷 stop 日志，剧本边界不该吵）
             foreach (var kv in new List<int>(loopVoiceSlots.Keys))
@@ -1291,6 +1354,7 @@ namespace TkfmPlayer
             }
             live.Clear();
             oneShots.Clear();
+            loopFades.Clear();     // 淡出中的循环源也在上面的 live 遍历里一并销毁了
         }
 
         /// <summary>
@@ -1457,6 +1521,16 @@ namespace TkfmPlayer
                     bgmSource = null;
                     bgmFadeT0 = 0;
                 }
+            }
+
+            // op30/op31 停循环的 FadeStop：SoundBox.FadeVolume(0, 0.2s) 线性淡到 0 后 Stop/回收
+            for (int i = loopFades.Count - 1; i >= 0; i--)
+            {
+                var f = loopFades[i];
+                if (f.src == null) { loopFades.RemoveAt(i); continue; }
+                float t = Mathf.Min(1f, (float)((now - f.t0) / LoopFadeOutMs));
+                SetFade(f.src, f.from * (1f - t));
+                if (t >= 1) { KillSource(f.src); loopFades.RemoveAt(i); }
             }
         }
 
