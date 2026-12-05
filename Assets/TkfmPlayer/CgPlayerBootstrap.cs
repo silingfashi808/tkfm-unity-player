@@ -891,9 +891,28 @@ namespace TkfmPlayer
         {
             if (Runner == null || Headless) return;
             storyQueue.Clear();                 // 跳过 = 整段剧情结束，不再续播后续剧本
-            // 确认后的落点：AbortScript 登记 skipped 终态；消费后统一清场回图鉴。
-            Runner.AbortScript();
-            Runner.TryConsumeScriptEnd(out var kind);
+            /* R9（2026-12-05）：DoSkipClick @0x217165C 尾部 b 0x216CE94 = FadeDoStop ——
+             * SKIP 也要先 1 s 黑场淡出再终止（终态 kind 保持 "skipped"）。
+             * 淡出期间按真值 mIsLock=true（点击/auto 不推进），结束后再 AbortScript 清场。 */
+            StartCoroutine(SkipFadeCo());
+        }
+
+        bool skipFadeRunning;
+
+        IEnumerator SkipFadeCo()
+        {
+            if (skipFadeRunning) yield break;
+            if (Runner == null) yield break;
+            skipFadeRunning = true;
+            var r = Runner;
+            int token = r.RunToken;             // 淡出期间若外部 StartScript/换剧本，旧协程不得再 Abort 新播放
+            r.BeginSkipFade();
+            var fade = r.FadeTask;
+            while (fade != null && !fade.IsCompleted) yield return null;
+            skipFadeRunning = false;
+            if (Runner != r || r.RunToken != token) yield break;
+            r.AbortScript();
+            r.TryConsumeScriptEnd(out var kind);
             HandleScriptEnd(kind ?? "skipped");
         }
 

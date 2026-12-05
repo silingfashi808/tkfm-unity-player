@@ -42,6 +42,10 @@ public static class CgFfCameraAudit
     class Pass
     {
         public List<Row> rows = new List<Row>();
+        /* 帧级相机采样（2026-12-05）：只在 camFx.AnyTween 时记录。op 边界采样对 yoyo 补间的
+         * 折返点（target 只在 t=dur 一瞬间精确出现）分辨率不足：正常速度 33ms/帧能碰巧采到，
+         * 快进 333ms/帧就采不到 → 误报"快进独有的未走到"。这里补上补间期间的真实轨迹。 */
+        public List<Row> frames = new List<Row>();
         public Snap snap = new Snap();
         public Dictionary<int, int> opCounts = new Dictionary<int, int>();
         public bool autoBeforeFf, autoDuringFf, autoAfterExit;
@@ -72,8 +76,8 @@ public static class CgFfCameraAudit
             var n = Measure(sid, false);
             var f = Measure(sid, true);
 
-            var missN = Unreached(sid, n.rows);
-            var missF = Unreached(sid, f.rows);
+            var missN = Unreached(sid, n.rows, n.frames);
+            var missF = Unreached(sid, f.rows, f.frames);
             var ffOnly = missF.Except(missN).ToList();
             Check($"savg{sid}-cam-miss-no-worse", ffOnly.Count == 0,
                   $"正常未走到={missN.Count} 快进未走到={missF.Count} 快进独有=[{string.Join(",", ffOnly)}]");
@@ -167,6 +171,13 @@ public static class CgFfCameraAudit
                 if (stage.Page.SAnim != null) stage.Page.SAnim.Update(dt * scale);
             }
             runner.Tick(clock);
+            if (camFx.AnyTween)
+                p.frames.Add(new Row
+                {
+                    pc = runner.pc, op = -1,
+                    x = camFx.st.x, y = camFx.st.y, z = camFx.st.z, rot = camFx.st.rot, fov = camFx.st.fov,
+                    simMs = clock,
+                });
         }
         if (fastForward)
         {
@@ -215,13 +226,17 @@ public static class CgFfCameraAudit
 
     // 剧本最后一条 op1 的正文长度。拍平后的 cmds 是 [i, op, args...]，
     // op1 的 textId 在 args[2]（= 下标 4），不是 args[0]。
+    // A3（2026-12-05）：日志逐页一条（AddLog 在 SetText @0x2164E4C 内）→ 末页才是最后一条。
     static int ExpectedLastLine(CgData data, string sid)
     {
         int lastId = 0;
         foreach (var c in data.LoadScript(sid))
             if (c[1] == 1 && c.Length > 4) lastId = c[4];
         var raw = lastId > 0 ? data.GetText(lastId.ToString()) : null;
-        return raw == null ? 0 : CgText.StripTags(raw).Length;
+        if (raw == null) return 0;
+        var pages = CgText.SplitPages(raw);
+        string lastPage = pages.Length > 0 ? pages[pages.Length - 1] : raw;
+        return CgText.StripTags(lastPage).Length;
     }
 
     static string DiffOps(Dictionary<int, int> a, Dictionary<int, int> b)
@@ -267,7 +282,7 @@ public static class CgFfCameraAudit
 
     // 镜头指令的目标值在剧本结束前有没有被走到（偏离 > 1 单位才算没走到；
     // 中途被下一条同通道指令接管是游戏也有的正常行为，两边都会算 miss）
-    static List<string> Unreached(string sid, List<Row> rows)
+    static List<string> Unreached(string sid, List<Row> rows, List<Row> frames)
     {
         var cmds = CmdCache[sid];
         var bad = new List<string>();
@@ -286,6 +301,14 @@ public static class CgFfCameraAudit
                 var n = rows[j];
                 if (Reached(n, tx, ty, tz, trot)) { arrived = true; break; }
                 if (j == rows.Count - 1) gap = Diff(n, tx, ty, tz, trot);
+            }
+            /* 补间期间帧级轨迹（yoyo 折返点/快进稀疏采样）：目标只要在之后的补间轨迹里出现过
+             * 就算"走到了"（op 边界那一刻没采到不代表补间没到）。 */
+            if (!arrived && frames != null)
+            {
+                for (int j = 0; j < frames.Count; j++)
+                    if (frames[j].simMs > r.simMs && Reached(frames[j], tx, ty, tz, trot)) { arrived = true; break; }
+                if (!arrived && frames.Count > 0) gap = Diff(frames[frames.Count - 1], tx, ty, tz, trot);
             }
             if (!arrived && gap > 1f) bad.Add($"op{r.op}@{r.pc}");
         }

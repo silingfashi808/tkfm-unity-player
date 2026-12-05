@@ -46,6 +46,18 @@ namespace TkfmPlayer
 
         public Func<double, Task> SleepRawMs;        // 不受快进压缩（web 的 setTimeout 语义，弹幕用）
 
+        /* R5（2026-12-05）：op12 震动落点。真值 DoCameraEff @0x21686CC 的 mode 4/5/6/9 先读
+         * mIsCgMode(0xF4)：CG → mCGCameraViEff(0x3F0) 挂 CG 相机；非 CG → mAvgViEff(0x3E8) 挂
+         * mActorParentTrans(0x1C8)。CgRunner 构造时注入这两个值（它持有 actors/cgModeOpen）。 */
+        public Func<bool> CgModeProvider;
+        public Transform ActorParentTransform;
+
+        void SetVibrateTarget()
+            => camFx.SetVibrateTarget((CgModeProvider != null && CgModeProvider()) ? null : ActorParentTransform);
+
+        /// <summary>GEffect.IsEffing 的近似：自带补间/色带/遮罩仍在跑（A8 CanNextClick / auto 门用）。</summary>
+        public bool AnyEffectBusy => uiTweens.Count > 0 || blindLayers.Count > 0 || maskTween != null;
+
         // ---- 验收探针（只读）：op12 色带/淡化/闪光、op33 遮罩、op61 弹幕的落地状态。
         //      快进体检要用它判断"特效有没有在剧本结束时还挂着"（详见 CgFfCameraAudit）。
         public int BlindLayerCount => blindLayers.Count;
@@ -230,18 +242,23 @@ namespace TkfmPlayer
                     /* D10（docs §10.1）：PlayCameraShake @0x216e9d8 ——
                      *   抖动时长 = args[1]/1000（LocalMove_5 的 duration），
                      *   args[3]/1000 只是**推进延迟**（DelayedCall，<=0 立即推进）。
-                     * 旧实现把 args[3] 当抖动时长、args[1] 不用，正好装反。 */
+                     * 旧实现把 args[3] 当抖动时长、args[1] 不用，正好装反。
+                     * R5：落点 = mActorParentTrans（0x1C8，无 mIsCgMode 分支，0x216EA9C 起）；
+                     * CG 模式下角色根被关，抖动自然不可见（不再平移 UiCamera）。 */
                     float amount = Math.Abs(args.Length > 2 ? args[2] : 0);
                     float durMs = Math.Max(0, args.Length > 1 ? args[1] : 0);
                     float delayMs = Math.Max(0, args.Length > 3 ? args[3] : 0);
+                    camFx.shakeTarget = ActorParentTransform;
                     camFx.StartCameraShake(mode == 17, amount, durMs);
-                    LogFn($"[eff] {name} 位移={amount}px 抖动时长={durMs}ms 推进延迟={delayMs}ms");
+                    LogFn($"[eff] {name} 位移={amount}px 抖动时长={durMs}ms 推进延迟={delayMs}ms"
+                        + $"（落点 {(ActorParentTransform != null ? "mActorParentTrans" : "UiCamera")}）");
                     if (delayMs > 0) await Sleep(delayMs);
                     return;
                 }
                 case 9:
                 {
                     float ms = (args.Length > 2 ? args[2] : 0) != 0 ? args[2] : 200;
+                    SetVibrateTarget();
                     camFx.StartVibrate(0, (args.Length > 1 ? args[1] : 0) / 100f, ms);
                     LogFn($"[eff] {name} 震动 {ms}ms（NoWait：不阻塞）");
                     return;
@@ -249,6 +266,7 @@ namespace TkfmPlayer
                 case 4:
                 {
                     float ms = (args.Length > 2 ? args[2] : 0) != 0 ? args[2] : 200;
+                    SetVibrateTarget();
                     camFx.StartVibrate(0, (args.Length > 1 ? args[1] : 0) / 100f, ms);
                     LogFn($"[eff] {name} 震动 {ms}ms（阻塞）");
                     await Sleep(ms);
@@ -257,6 +275,7 @@ namespace TkfmPlayer
                 case 5:
                 {
                     float ms = (args.Length > 2 ? args[2] : 0) != 0 ? args[2] : 1300;
+                    SetVibrateTarget();
                     camFx.StartVibrate(1, (args.Length > 1 ? args[1] : 0) / 100f, ms, 5, 0.2f);
                     LogFn($"[eff] {name} 震动 {ms}ms（TweenVibrate speed=5 interval=0.2s，阻塞）");
                     await Sleep(ms);
@@ -266,6 +285,7 @@ namespace TkfmPlayer
                 {
                     float ms = (args.Length > 2 ? args[2] : 0) != 0 ? args[2] : 200;
                     float speed = (args.Length > 3 ? args[3] : 0) / 100f;
+                    SetVibrateTarget();
                     camFx.StartVibrate(1, (args.Length > 1 ? args[1] : 0) / 100f, ms, speed, ms / 1000f);
                     LogFn($"[eff] {name} 震动 {ms}ms（speed={speed}, interval={(ms / 1000f):F2}s，不阻塞）");
                     return;

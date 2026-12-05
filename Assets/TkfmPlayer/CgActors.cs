@@ -113,6 +113,9 @@ namespace TkfmPlayer
 
         Transform actorParent;                 // mActorParentTrans（0x1C8）
         public Transform ActorParentTransform => actorParent;   // 探针/单测读取 op12 mode20 落点
+        /// <summary>mActorMover(0x1F8) 在飞（op12 mode20 的父节点补间）。get_CanNextClick
+        /// @0x21620EC 要求它 == null 才允许点击推进（A8）。</summary>
+        public bool ActorMoverBusy => parentMover != null || parentScaler != null;
         /* 【CG 模式门】OpenCGMode(bool isCgMode) @0x216E898（2026-12-05 逐指令核对）：
          *   strb w20,[x19,#0xf4]（mIsCgMode）→ SetGobjActive(mActorObj(0x1C0), !isCgMode)
          *   → SetGobjActive(mCgObj(0x260), isCgMode) → ProcCgSafeMode()

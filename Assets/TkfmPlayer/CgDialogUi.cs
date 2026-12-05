@@ -67,6 +67,8 @@ namespace TkfmPlayer
 
         public static readonly Color NameColor = new Color(0.8980392f, 0.6627451f, 0.8274510f, 1f); // #E5A9D3
         static readonly Color BodyColor = Color.white;
+        /// <summary>正文默认色（mTalkTextOriColor 的播放器等价物）。</summary>
+        public static Color DefaultBodyColor => BodyColor;
         static readonly Color OutlineColor = new Color(0f, 0f, 0f, 0.5f);
 
         /* 名字颜色真值 UI_Avg.GetNameColor(charID, setClr) @0x216CFB8（docs §9.1）。
@@ -893,6 +895,22 @@ namespace TkfmPlayer
         {
             if (BodyText != null) BodyText.text = s ?? "";
         }
+
+        /// <summary>正文颜色。op1 args[6] = GetColorFromBGR（DoAvgEvt 0x2162DA4-0x2162DD0 写
+        /// UI_Avg.mTalkTextColor(0xB0)，UI_Avg.SetText @0x2164DC0 读它 → Com_TypeWriter.SetColor）。
+        /// 无 args[6] 的句子回到 prefab 默认白（mTalkTextOriColor 拷贝路径 @0x2162D98）。</summary>
+        public void SetBodyColor(Color c)
+        {
+            if (BodyText != null) BodyText.color = c;
+        }
+
+        /// <summary>op1 args[1] 的气泡态（UI_Avg.SetTalkBallon @0x216D128）：
+        /// 仅 `args[1] ∈ {1,2}` 且 mLogDataList.Count > 1（0x216D198-0x216D1C0 的合并条件）时
+        /// 创建 mBallonVibrateEff(0x408) 挂到对白根 mTalkObj(0x168) 播一次。
+        /// 播放器不做 VibrateEff 视觉，只记录状态供探针/后续接特效。</summary>
+        public bool BalloonActive { get; private set; }
+
+        public void SetBalloonState(bool on) => BalloonActive = on;
 
         public void ClearTalk()
         {

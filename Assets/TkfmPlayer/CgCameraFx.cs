@@ -85,6 +85,7 @@ namespace TkfmPlayer
             KillTweens();
             StopAllMotion();
             StopVibrate(null);
+            StopCameraShake();
             st.fov = FovDefault;
             cgOffX = cgOffY = 0;
             ApplyTransform();
@@ -266,8 +267,14 @@ namespace TkfmPlayer
              * !active（有页未收到机位）时按 st 初始值落地 = 真值装载前状态 (0,0,fov60)；
              * 无页（对白段/图鉴预览）保持"不动"旧行为（return，相机停在上一次机位）。 */
             if (!active && boundsProvider != null && !boundsProvider().HasValue) return;
-            float mx = st.x + motionPos.a + vib.a;
-            float my = st.y + motionPos.b + vib.b;              // Unity y-up，与游戏一致，不取反
+            /* R5（2026-12-05）：震动落点分流。真值 DoCameraEff @0x21686CC 的 mode 4/5/6/9 先读
+             * mIsCgMode(0xF4)：CG 模式用 mCGCameraViEff(0x3F0) 挂 CG 相机 mCgCameraTrans(0x270)；
+             * 非 CG 用 mAvgViEff(0x3E8) 挂角色父节点 mActorParentTrans(0x1C8)。
+             * vibrateTarget 非空（= 角色父节点）时位移写父节点，不再加进相机。 */
+            float vibX = vibrateTarget == null ? vib.a : 0f;
+            float vibY = vibrateTarget == null ? vib.b : 0f;
+            float mx = st.x + motionPos.a + vibX;
+            float my = st.y + motionPos.b + vibY;               // Unity y-up，与游戏一致，不取反
             float rotDeg = st.rot + motionAng.a;
             float pushZ = st.z + motionPush.a;
             camT.SetPositionAndRotation(
@@ -411,6 +418,35 @@ namespace TkfmPlayer
 
         public VibrateState vib = new VibrateState();
 
+        /* R5：震动/画面抖动的落点。
+         *   vibrateTarget = mActorParentTrans（非 CG 的 mAvgViEff）；null = 抖 CG 相机（mCGCameraViEff）。
+         *   shakeTarget = mActorParentTrans（PlayCameraShake @0x216E9D8 恒挂 0x1C8）；null = 旧 UI 相机位移。
+         * 目标位姿在起震时记下基线，停止时复位（VibrateEff 也是写 localPosition 偏移）。 */
+        public Transform vibrateTarget, shakeTarget;
+        Vector3 vibTargetBase, shakeTargetBase;
+        bool vibTargetBaseSet, shakeTargetBaseSet;
+
+        void ApplyVibrateOffset()
+        {
+            if (vibrateTarget == null) return;
+            if (!vibTargetBaseSet) { vibTargetBase = vibrateTarget.localPosition; vibTargetBaseSet = true; }
+            vibrateTarget.localPosition = vibTargetBase + new Vector3(vib.a, vib.b, 0f);
+        }
+
+        void RestoreVibrateOffset()
+        {
+            if (vibrateTarget != null && vibTargetBaseSet) vibrateTarget.localPosition = vibTargetBase;
+            vibTargetBaseSet = false;
+        }
+
+        /// <summary>切换震动落点：先把旧目标的偏移复位，避免振荡残留（CG ↔ 非 CG 切换）。</summary>
+        public void SetVibrateTarget(Transform t)
+        {
+            if (vibrateTarget == t) return;
+            RestoreVibrateOffset();
+            vibrateTarget = t;
+        }
+
         public void StartVibrate(int kind, float range, double ms, float speed = 0, float interval = 0)
         {
             vib.kind = kind;
@@ -422,6 +458,7 @@ namespace TkfmPlayer
             vib.last = -1;
             vib.nextT = 0;
             vib.a = vib.b = vib.tx = vib.ty = 0;
+            RestoreVibrateOffset();             // 旧偏移复位后重新采基线（重触发不叠加）
         }
 
         public bool StopVibrate(string reason)
@@ -430,6 +467,7 @@ namespace TkfmPlayer
             vib.on = false;
             vib.a = vib.b = 0;
             vib.tx = vib.ty = 0;
+            RestoreVibrateOffset();
             return true;
         }
 
@@ -460,6 +498,7 @@ namespace TkfmPlayer
                 vib.a += (vib.tx - vib.a) * k;
                 vib.b += (vib.ty - vib.b) * k;
             }
+            ApplyVibrateOffset();      // 非 CG 的 mAvgViEff：位移写角色父节点，不写相机
             return true;
         }
 
@@ -477,8 +516,9 @@ namespace TkfmPlayer
             shakeActive = true;
             shakePeak = 0;
             shakeH = horizontal; shakeMs = ms; shakeT0 = ClockMs;
-            // web: px = max(0, amount/1000) * 720（逻辑宽）；UiCamera 1 单位 = 1px
+            // web: px = max(0, amount/1000) * 720（逻辑宽）
             shakePx = MathF.Max(0, amount / 1000f) * 720f;
+            shakeTargetBaseSet = false;
         }
 
         public bool UpdateScreenShake(double now)
@@ -488,8 +528,25 @@ namespace TkfmPlayer
             float amp = shakePx * MathF.Sin(t * MathF.PI * 6) * (1 - t);
             if (MathF.Abs(amp) > MathF.Abs(shakePeak)) shakePeak = amp;
             float dx = shakeH ? amp : 0, dy = shakeH ? 0 : amp;
-            screenShake?.Invoke(dx, dy);
-            if (t >= 1) { shakeActive = false; screenShake?.Invoke(0, 0); }
+            /* R5：PlayCameraShake @0x216E9D8 的落点恒为 mActorParentTrans(0x1C8)（0x216EA9C/
+             * 0x216EAE4/0x216EB08 都读 0x1C8，无 mIsCgMode 分支）→ CG 模式下角色根被
+             * SetGobjActive(false)，抖动自然不可见。旧实现平移 UiCamera（连对白框一起抖）是错的。 */
+            if (shakeTarget != null)
+            {
+                if (!shakeTargetBaseSet) { shakeTargetBase = shakeTarget.localPosition; shakeTargetBaseSet = true; }
+                shakeTarget.localPosition = shakeTargetBase + new Vector3(dx, dy, 0f);
+            }
+            else screenShake?.Invoke(dx, dy);
+            if (t >= 1)
+            {
+                shakeActive = false;
+                if (shakeTarget != null)
+                {
+                    if (shakeTargetBaseSet) shakeTarget.localPosition = shakeTargetBase;
+                    shakeTargetBaseSet = false;
+                }
+                else screenShake?.Invoke(0, 0);
+            }
             return true;
         }
 
@@ -498,7 +555,12 @@ namespace TkfmPlayer
             shakeGen++;
             shakeActive = false;
             shakePeak = 0;
-            screenShake?.Invoke(0, 0);
+            if (shakeTarget != null)
+            {
+                if (shakeTargetBaseSet) shakeTarget.localPosition = shakeTargetBase;
+                shakeTargetBaseSet = false;
+            }
+            else screenShake?.Invoke(0, 0);
         }
 
         static float Arg(int[] a, int i) => a.Length > i ? a[i] : 0;

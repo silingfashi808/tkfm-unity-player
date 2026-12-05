@@ -534,6 +534,27 @@ namespace TkfmPlayer
     // 富文本剥离（web stripTags 同款：<p/> 换行、去 i/b/u/s/color/size/0/1 标签）
     public static class CgText
     {
+        /* GConst.TALK_PAGE_SPLIT（dump.cs GConst 字段 0x190，string[]）。
+         * 静态链（2026-12-05）：
+         *   GConst..cctor @0x2853084 → 0x2853F30 `mov w1,#1` + il2cpp_array_new → **长度 1**，
+         *   唯一元素从元数据字面量槽 0x4F4FB88 取（运行时 String*，镜像里解不出内容）。
+         *   UI_Avg.GetPageText @0x2682D6C：`String.Split(TALK_PAGE_SPLIT, RemoveEmptyEntries)`
+         *   （x1 = [GConst+0xB8]+0x190，w2 = 1）。
+         * 字面量值**不能**静态直读（槽里是运行时堆指针；metadata usage pair 表未定位）。
+         * 语料证据（public/text/{jp,sc}.json，15.4 万条）：
+         *   '<p/>' jp 524 / sc 128 条，且都是句中分段标记（「…。<p/>大半是…」）；
+         *   '/' 的 524 条全部来自 '<p/>'；全角 '／' 仅 4/5 条；字面 '\n' 0 条。
+         *   若原样显示 '<p/>' 会露出标签（不可能），代码里也没有第二个分段入口 ⇒ 取 '<p/>'。
+         * **标注为不确定**：值是按语料推定的，不是反汇编直读。 */
+        public const string TalkPageSplit = "<p/>";
+
+        /// <summary>GetPageText 等价：Split(TALK_PAGE_SPLIT, RemoveEmptyEntries)。返回原始页（未剥标签）。</summary>
+        public static string[] SplitPages(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return System.Array.Empty<string>();
+            return raw.Split(new[] { TalkPageSplit }, System.StringSplitOptions.RemoveEmptyEntries);
+        }
+
         public static string StripTags(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";

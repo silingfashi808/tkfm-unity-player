@@ -59,6 +59,8 @@ namespace TkfmPlayer
         public int pc;
         public string scriptId;
         int runToken;
+        /// <summary>播放代号（探针/异步收尾守卫：新剧本/跳过会 ++，旧协程不得再动新播放）。</summary>
+        public int RunToken => runToken;
         public bool running;
         public bool autoMode;
         public bool Paused;              // 探针：暂停在两条指令之间
@@ -176,6 +178,10 @@ namespace TkfmPlayer
             particles = new CgParticles(stage, data.ParticleBundleFiles()) { LogFn = s => LogFn(s) };
             actors = new CgActors(stage, stage.UiRoot) { LogFn = s => LogFn(s) };
             fx.actors = actors;                 // op12 mode20 写 mActorParentTrans（docs §5.3）
+            /* R5：op12 震动落点注入（DoCameraEff 的 mIsCgMode 分支：CG→CG 相机，非 CG→角色父节点；
+             * 17/18 PlayCameraShake 恒挂角色父节点）。 */
+            fx.CgModeProvider = () => cgModeOpen;
+            fx.ActorParentTransform = actors.ActorParentTransform;
             // F5b 3D 空间化音频接线：语音挂点来源 + 当前剧本 actorAy 长度（真值 transVoiceAy
             // 的 actorNum = mAvgData.actorAy.Length，CreateCgItem @0x21705f8）+ listener 跟随
             // CG 相机（真值 UI_Avg.Update 每帧 AudioSys.UpdatePos(mCgCameraTrans.position)）。
@@ -284,7 +290,10 @@ namespace TkfmPlayer
                  * 不额外加 AutoNextTime（与真值相同）。 */
                 if (audio == null || !audio.IsVoicePlaying)
                 {
-                    autoTimerAt = -1;
+                    /* autoTimerAt 只在真正推进（CompleteAdvance）时清 -1：AdvanceByAutoTimer
+                     * 还会被「特效/角色父节点补间在飞」挡住，若在这里先清掉，下一次循环
+                     * 条件 `autoTimerAt>=0` 不再成立 → 永久卡在等待态（savg11302 op65534
+                     * 与 op12 1500ms 淡出并行时实测）。保持"到期态"逐帧复查，与真值一致。 */
                     AdvanceByAutoTimer();   // 绕过 F4 的点击门 —— 自动推进是 auto 自身的行为，见 Advance 注释
                 }
             }
@@ -422,6 +431,7 @@ namespace TkfmPlayer
         // ================================================================ 推进门（点击推进）
 
         TaskCompletionSource<bool> advanceTcs;
+        double nextClickLockAt = -1;   // mBtnNextLock 的播放器等价物（模拟时刻）
 
         /* op7 ChangeAvg 的切换锁（真值 DoStop @0x216f3c4 开头 mIsLock=true）。
          * 从收到 ChangeAvg 到新剧本反向过场结束，旧剧本的推进/点击/自动门全部冻结；
@@ -457,7 +467,10 @@ namespace TkfmPlayer
                 return tcs.Task;
             }
             if (fastForward) autoMs = FfAdvanceMs(autoMs);
-            if (autoMode && autoMs > 0 && !Modal) autoTimerAt = CgCameraFx.ClockMs + autoMs;
+            /* A18 zerowait（调试）：autoMs<=0 时 autoTimerAt 置当前时刻（下一帧即到期），
+             * 不能因为 `autoMs > 0` 的守卫而永远不推进。autoMode 关时仍不建定时器。 */
+            if (autoMode && !Modal)
+                autoTimerAt = CgCameraFx.ClockMs + Math.Max(0, autoMs);
             return tcs.Task;
         }
 
@@ -475,8 +488,43 @@ namespace TkfmPlayer
              * 在 Bootstrap 里就提前返回 —— 两者都不经过这里。 */
             if (autoMode && !ClickAdvancesInAuto) return;
             if (!awaitingAdvance) return;
+            /* A8 mBtnNextLock（UI_Avg.NextStepClick @0x21714AC 0x21715BC-0x2171608）：
+             *   ldr s8,[this+0x90]; fcmp Time.time; b.hi return  → 锁未到期点击直接丢弃；
+             *   通过后再 `mBtnNextLock = Time.time + TIME_BTN_NEXT_LOCK(0.3)`（常量 0xBE1000+0xAEC）
+             *   才 tail DoAvgEvt。锁在打字补全之后判（打字补全不受锁影响）。
+             * get_CanNextClick @0x21620EC = !mIsLock(0xC9) && mActorMover(0x1F8)==null
+             *   && !GEffect.IsEffing（0x234D3D0 取反）；NextStepClick 在置锁前调用它（0x21715D0）。 */
+            if (CgCameraFx.ClockMs < nextClickLockAt) return;
+            if (!CanNextClick()) return;
+            nextClickLockAt = CgCameraFx.ClockMs + ButtonLockMs;
             CompleteAdvance();
         }
+
+        /// <summary>真值 TIME_BTN_NEXT_LOCK = 0.3s（UI_Avg 常量，值来自 0xBE1000+0xAEC）。</summary>
+        public const double ButtonLockMs = 300;
+
+        /// <summary>下一次点击最早可用的模拟时刻（探针）。</summary>
+        public double NextClickLockAt => nextClickLockAt;
+
+        /// <summary>auto 定时器到期时刻（-1 = 未设；探针验 A18 zerowait 立即到期）。</summary>
+        public double AutoTimerAt => autoTimerAt;
+
+        /// <summary>get_CanNextClick 的等价查询（探针）。</summary>
+        public bool DebugCanNextClick => CanNextClick();
+
+        /// <summary>探针：清 mBtnNextLock（避免探针连点时被 0.3s 锁干扰）。</summary>
+        public void ResetClickLock() => nextClickLockAt = -1;
+
+        /// <summary>mBtnNextLock 剩余毫秒（探针验 0.3s 连点锁）。</summary>
+        public double ButtonLockRemainingMs => Math.Max(0, nextClickLockAt - CgCameraFx.ClockMs);
+
+        /* CanNextClick 的播放器近似：mIsLock ↔ transitionLock；mActorMover ↔ op12 mode20 的父节点补间；
+         * GEffect.IsEffing ↔ Fx 的补间/色带/遮罩仍在跑（uiTweens/blindLayers/maskTween）。
+         * 震动/相机 shake 不是 GEffect，不进门（真值 IsEffing 只查特效层）。 */
+        bool CanNextClick()
+            => !transitionLock
+               && (actors == null || !actors.ActorMoverBusy)
+               && (fx == null || !fx.AnyEffectBusy);
 
         // Tick 自动定时器到点的推进入口：与 Advance 同一套守卫，但绕过 F4 的点击门
         //（自动推进是 auto 模式自身的行为，不受「自动时点击推进」开关约束）。
@@ -487,6 +535,11 @@ namespace TkfmPlayer
             if (Modal) return;
             if (typing != null && !typing.done) { typing.Finish(true); return; }
             if (!awaitingAdvance) return;
+            /* UI_Avg.Update @0x2162740-0x21627E4 的自动推进门：!mIsLock && mAutoAvgNextTick>0 &&
+             * !GEffect.IsEffing && !IsVoicePlaying && 无设置/日志/日志滚动块；
+             * 语音门在 Tick 外层（CgAudioSys.IsVoicePlaying），这里补特效与父节点补间。 */
+            if (actors != null && actors.ActorMoverBusy) return;
+            if (fx != null && fx.AnyEffectBusy) return;
             CompleteAdvance();
         }
 
@@ -1173,7 +1226,7 @@ namespace TkfmPlayer
                             + "挂到骨架 transCG；播放器无分格渲染，只切视角状态）");
                         break;
                     case 71: OpCgCutPos(args); break;
-                    case 61: AddBullet(args); break;
+                    case 61: AddBullet(args); ClearBulletDelayIfNextNotBullet(); break;
                     case 3:
                         await WaitActor(actors.ChangeEmo((int)Arg(args, 0), (int)Arg(args, 1),
                             args.Length > 2 && args[2] > 0));
@@ -1283,26 +1336,18 @@ namespace TkfmPlayer
                         break;
                     }
                     case 65534:
-                        /* 真值（docs §1.2）：mAvgNowStep++ → DoSceneChangeEnd(false)。
-                         * eff=2/3 时补 1.5s 反向擦除；op16 装载 CG 后的黑幕靠这条指令拉上去。
-                         * DoSceneChangeEnd(false) @0x216cc84 在 eff=0 时只做
-                         *   get_AutoNextTime() → SetAutoNextTick(t)，mIsLock=false，**不推进也不等点击**；
-                         * eff=1/2/3 时也只启动反向过场（回调里才 SetAutoNextTick），没有额外的点击门。
-                         * 【但自动/快进必须保留"CG 设定播完的停顿"】旧实现用
-                         * WaitForAdvance(autoMode?700:0) —— 自动模式停 700ms（快进下经
-                         * FfAdvanceMs ÷3 = 233ms）。33c2a04 为修"非自动模式永久停在点击门"
-                         * 把整行删了，连带把这段自动停顿也删成 0。
-                         * 正确做法：只在自动（快进强制 auto）时用 Sleep 补**纯时间门**，不置
-                         * awaitingAdvance、不消耗点击，手动模式保持 0 —— 两个 bug 都不复现。
-                         * 用 Sleep（模拟时钟）而非 unscaled：与镜头/过场同基准，快进下随 ×10 一起快。 */
-                        await OpCgSettingOver();
+                        /* A10 op65534 CgSettingOver（2026-12-05 逐指令核对）：
+                         *   mAvgNowStep++ → DoSceneChangeEnd(false) @0x216CA58。
+                         * eff=0 分支（0x216CC84-0x216CC98）：
+                         *   tbnz toNext → 跳过；否则 get_AutoNextTime() @0x21623BC → SetAutoNextTick(t)；
+                         *   strb wzr,[this+0xC9]（mIsLock=false）——**不调 DoAvgEvt**。
+                         * eff=1/2/3 只启动反向过场（回调里 SetAutoNextTick），同样不推进。
+                         * 结论：这是"本步结束但等下一次点击/auto 到期"的收尾，不是直接继续。
+                         * 旧实现（1）自动模式硬编码 700ms 停顿、（2）手动模式直接继续 —— 都不对。
+                         * 现在统一走点击门：手动再点一次；auto 用 AutoNextMs（AUTO_NEXT_TIME_AY 表
+                         * 不可得，见常量注释）。 */
+                        await OpCgSettingOverGate(token);
                         if (token != runToken) return;
-                        if (!Headless && autoMode)
-                        {
-                            double gate = fastForward ? FfAdvanceMs(700) : 700;
-                            await Sleep(gate);
-                            if (token != runToken) return;
-                        }
                         break;
                     case 12: await fx.OpScreenEffect(args); break;
                     case 26: camFx.OpCamera(args, LogFn); break;   // 位置与角度是两条独立 tween，op22 自己执行
@@ -1420,9 +1465,16 @@ namespace TkfmPlayer
             }
             if (token == runToken)
             {
-                // 自然走完（表尾 ++ 后越界）：游戏直接 DoStop，不弹任何收尾文本
-                LogFn("[script] end");
+                /* R9 自然结束（2026-12-05）：PlayAvg 的 mEndAvgCallBack `<PlayAvg>b__320_0`
+                 * @0x2175CB8 尾部 b 0x216CE94 = FadeDoStop —— 与 op65535 同一路径：
+                 * StartEff(FadeOut,1.0s) → DoStop(true)。所以表尾也要 1 s 黑场淡出，
+                 * 但终态 kind 仍记 "natural"（与 op65535 的 "fade-do-stop" 区分）。
+                 * 淡出期间 mIsLock=true：点击/auto 都不推进（awaitingAdvance=false）。 */
+                LogFn("[script] end → FadeDoStop（自然结束：1.0s 黑场淡出后终止）");
                 awaitingAdvance = false;
+                autoTimerAt = -1;
+                await fx.FadeEffect(Color.black, 1000, true);
+                if (token != runToken) return;
                 MarkScriptEnd("natural");
             }
         }
@@ -1434,12 +1486,28 @@ namespace TkfmPlayer
         {
             LogFn("[script] fade-do-stop（op65535 = FadeDoStop：黑场淡出 1.0s 后终止）");
             awaitingAdvance = false;
+            autoTimerAt = -1;
             await fx.FadeEffect(Color.black, 1000, true);
             if (token != runToken) return;
             MarkScriptEnd("fade-do-stop");
         }
 
         public Task ProbeFadeDoStop() => OpFadeDoStop(runToken);
+
+        /* R9 SKIP（DoSkipClick @0x217165C）的 1 s 黑场淡出。Bootstrap.SkipScript 先调它，
+         * 轮询 FadeTask 完成后再 AbortScript（skipped 终态不变）。淡出期间 mIsLock=true：
+         * 点击/auto 都被 transitionLock 挡住（真值 DoSkipClick → FadeDoStop 也是先锁）。 */
+        public Task FadeTask { get; private set; }
+
+        public void BeginSkipFade()
+        {
+            LogFn("[skip] DoSkipClick → FadeDoStop（1.0s 黑场淡出后终止）");
+            awaitingAdvance = false;
+            autoTimerAt = -1;
+            if (typing != null && !typing.done) typing.Finish(true);
+            SetTransitionLock(true);          // mIsLock
+            FadeTask = fx.FadeEffect(Color.black, 1000, true);
+        }
 
         // op11：AudioSys.PlaySound(args[0]) → SoundBox.PlaySound @0x24F6828 每次把基数复位 1.0
         //（旧实现固定 0.8，整条音效偏小）。soundID=0 不发声（沿用既有口径）。
@@ -1514,9 +1582,23 @@ namespace TkfmPlayer
         int lastVoiceKind = VoiceNone;
         string lastVoiceName;
         double lastAutoMs = -1;
+        int lastPageCount = 1;
+        int lastPageShown;
         public int LastVoiceKind => lastVoiceKind;
         public string LastVoiceName => lastVoiceName;
         public double LastAutoMs => lastAutoMs;
+        /// <summary>最近一句 op1 的页数 / 已显示到第几页（0 基，探针观测 A3）。</summary>
+        public int LastPageCount => lastPageCount;
+        public int LastPageShown => lastPageShown;
+
+        /* AUTO_NEXT_TIME_AY 表值不可得（2026-12-05 调查）：
+         * UI_Avg.get_AutoNextTime @0x21623BC 读 UI_Avg 静态 float[3] AUTO_NEXT_TIME_AY(0x18)，
+         * 索引 mAvgTextSpeed(0xEC)；数组在 UI_Avg..cctor @0x21759CC 用 InitializeArray
+         * （il2cpp_array_new(3) + 0x41E7D28）从 RuntimeFieldHandle 槽 0x4F21D48/0x4F21D50 初始化。
+         * 镜像里这两个槽还是编码态（UI_Avg 类在抓取会话中未初始化），metadata 里也没有
+         * 可对应的 3 个 float 初值 ⇒ **表值取不到**。用统一常量替代并注明（不是真值表）。
+         * 同一常量也用于 DoSceneChangeEnd(false) 的 SetAutoNextTick(AutoNextTime())。 */
+        public const double AutoNextMs = 1400;
 
         public static int VoiceKindOf(int soundID, bool cgMode, bool cgInDict)
         {
@@ -1545,7 +1627,17 @@ namespace TkfmPlayer
             string raw = data.GetText(textId) ?? $"〔未收录文本 {textId}〕";
             currentLineTextId = textId;
             currentLineRaw = raw;
-            string text = CgText.StripTags(raw);
+            /* A3 op1 多页文本（2026-12-05）：UI_Avg.GetPageText @0x2682D6C =
+             * raw.Split(GConst.TALK_PAGE_SPLIT, RemoveEmptyEntries)。
+             * 翻页链路真值：DoTalk @0x2164EA0 只显示 mTalkPageAy[mTalkNowPage]（0x216522C）；
+             * DoAvgEvt 头 @0x2162C10-0x2162C6C —— `op==1 && 0 < mTalkNowPage < mTalkPageAy.Length`
+             * 时只再调 SetText(下一页)，**不递增 mAvgNowStep**；UI_Avg.SetText @0x2164E50-0x2164E84
+             * 在显示时 mTalkNowPage++，非末页把 mTalkWaitTick(0x98) 清 0，末页才写 waitTick
+             * 并 mAvgNowStep++、mTalkNowPage=0。故：中间页点击/auto 只翻页，末页点击才推进下一条。 */
+            string[] pages = CgText.SplitPages(raw);
+            if (pages.Length == 0) pages = new[] { raw };
+            lastPageCount = pages.Length;
+            lastPageShown = 0;
             int actorIdx = (int)Arg(args, 0), spCharID = (int)Arg(args, 4);
             currentLineActorIdx = actorIdx;
             currentLineSpCharID = spCharID;
@@ -1562,10 +1654,24 @@ namespace TkfmPlayer
             if (Dialog != null) Dialog.SetSpeakerColor(nameColor);
             if (speakerCharID > 0)
                 LogFn($"[name] speaker={speaker} charID={speakerCharID} setClrBgr={setClr} color=#{ColorUtility.ToHtmlStringRGB(nameColor)}");
+            /* A5 op1 正文色（DoAvgEvt @0x2162D78-0x2162DD0）：args[5]×0.001 → mTalkWaitMSecs(0x9C)；
+             * argc != 6（即带 args[6]）时 GetColorFromBGR(args[6]) → mTalkTextColor(0xB0..0xBC)，
+             * argc == 6 时把 mTalkTextOriColor(0xA0) 拷到 mTalkTextColor；UI_Avg.SetText @0x2164DC0
+             * 读 mTalkTextColor 调 Com_TypeWriter.SetColor。逐句生效、下一页 SetText 重设。 */
+            if (Dialog != null)
+                Dialog.SetBodyColor(args.Length > 6 ? CgActors.ColorFromBGR(args[6]) : CgDialogUi.DefaultBodyColor);
+            /* A6 op1 气泡态：UI_Avg.SetTalkBallon(balKind) @0x216D128 ——
+             *   0x216D198 ldr [this+0x250]（mLogDataList）.Count > 1
+             *   0x216D1AC balKind-1 >= 1 且 balKind-1 < 2（即 balKind ∈ {1,2}）
+             * 两者与门成立才创建 mBallonVibrateEff 播一次。只由 DoTalk（首次显示）调用，
+             * 翻页路径不重复触发。注意 SetTalkBallon 在 SetText **之后**调用，而 SetText 内部
+             * 会 AddLog（0x2164E4C）→ Count 已含本页，故门 = "至少已有 1 条历史台词"。 */
+            bool balloonWanted = pages.Length > 1 && args.Length > 1 && (args[1] == 1 || args[1] == 2);
+            if (Dialog != null) Dialog.SetBalloonState(false);
             // DoTalk 的 SetTalkState 双循环（0x2165040 / 0x21653b0，名字标签之后同步执行）：
             // 说话者保持原色、其余 ×0.5；CG 模式整段跳过（mIsCgMode 门，0x2165038/0x2165194）。
             actors.SetTalkState(actorIdx, cgModeOpen);
-            var t = TypeText(Dialog.BodyText, text, Headless ? 0 : TextTypeMs);
+            var t = TypeText(Dialog.BodyText, CgText.StripTags(pages[0]), Headless ? 0 : TextTypeMs);
 
             // 语音分支按真值走（DoTalk @0x21652a4 起，docs §9.2；2026-12-05 重核见 VoiceKindOf）：
             //   soundID == 1       → 先 StopVoiceBox，CG 模式且 CG 已装载 → 3D 人声（se<textID>），否则 2D 句语音
@@ -1587,8 +1693,11 @@ namespace TkfmPlayer
             }
             lastVoiceKind = voiceKind;                // 探针观测：本句实际走的语音分支
             lastVoiceName = voiceName;
-            // 已播放剧本（CanvasLog）：一句一条，带说话人、语音与名字色（OnSetLogObj 同样按 GetNameColor 着色）
-            Dialog.AddLog(speaker, text, voiceName, nameColor);
+            /* 已播放剧本（CanvasLog）：**逐页一条** —— 真值 AddLog 在 UI_Avg.SetText @0x2164E4C
+             * 内部调用（x2 = 当前页文本），翻页的 DoAvgEvt 分支同样走 SetText → 每页各一条。
+             * 因此最后一条日志 = 最后页（CgFfCameraAudit 的 lastTextLen 按最后页比）。 */
+            Dialog.AddLog(speaker, CgText.StripTags(pages[0]), voiceName, nameColor);
+            if (balloonWanted && Dialog.LogCount > 1) Dialog.SetBalloonState(true);
             // 【P6 设备端音频名表】bundle 名表条目的 manifest 时长恒 0 —— 打字等待期间
             // 语音装载已完成并 CacheDuration 回填，推进门在这里补取真值（装载后取）。
             if (voiceName != null && voiceDur <= 0)
@@ -1606,8 +1715,27 @@ namespace TkfmPlayer
             if (CgDebugTweaks.ZeroWait) autoMs = 0;
             await t.tcs.Task;                    // 打完再开始等点击（auto 计时也从这里起）
             if (token != runToken) return;
-            await WaitForAdvance(autoMs);
-            if (token != runToken) return;
+            /* 逐页等推进：中间页 mTalkWaitTick=0（SetText 清 0）→ TalkTextEndFunc @0x2170900
+             * 走 AutoNextTime()（表值不可得，见 AutoNextMs）；末页才用 args[5]=waitTick/语音门。
+             * 点击（Advance）在中间页只翻页，末页才让外层 Execute 的 pc++ 生效。 */
+            int pageIdx = 0;
+            while (true)
+            {
+                bool lastPage = pageIdx >= pages.Length - 1;
+                double pageAutoMs = lastPage ? autoMs : AutoNextMs;
+                lastAutoMs = pageAutoMs;
+                if (CgDebugTweaks.ZeroWait) pageAutoMs = 0;
+                await WaitForAdvance(pageAutoMs);
+                if (token != runToken) return;
+                if (lastPage) break;
+                pageIdx++;
+                lastPageShown = pageIdx;
+                LogFn($"[talk] 翻页 {pageIdx + 1}/{pages.Length}");
+                var tp = TypeText(Dialog.BodyText, CgText.StripTags(pages[pageIdx]), Headless ? 0 : TextTypeMs);
+                Dialog.AddLog(speaker, CgText.StripTags(pages[pageIdx]), voiceName, nameColor);   // 每页一条（SetText 内 AddLog）
+                await tp.tcs.Task;           // SetText 只换文字；名字/语音/气泡不重触发
+                if (token != runToken) return;
+            }
         }
 
         // ================================================================ op16 CG 装载
@@ -1644,8 +1772,14 @@ namespace TkfmPlayer
             if (token != runToken) return;
             /* ShowCGPic 尾（0x216e840）：praAy[5] >= 1 → 直接 DoAvgEvt，反向过场留给后面的
              * op65534 CgSettingOver；< 1 → 立刻 DoSceneChangeEnd(false)。
-             * DoSceneChangeEnd(false) 会传回调（mIsLock 保持 true），过场结束前不推进，所以这里 await。 */
-            if (a7 < 1) await SceneChangeEnd(false);
+             * A10（2026-12-05）：DoSceneChangeEnd(false) 只 SetAutoNextTick(AutoNextTime()) +
+             * mIsLock=false，**不调 DoAvgEvt** ⇒ 手动模式必须再点一次才继续，auto 用 AutoNextMs。 */
+            if (a7 < 1)
+            {
+                await SceneChangeEnd(false);
+                if (token != runToken) return;
+                await WaitForAdvance(AutoNextMs);
+            }
         }
 
         // ShowCGPic @0x216e404：0=卸载 / 同 id=切换（显隐翻转 + 机位照跑）/ 其它=换页
@@ -2096,40 +2230,42 @@ namespace TkfmPlayer
         }
 
         /* op65534 CgSettingOver：mAvgNowStep++ 后 DoSceneChangeEnd(false)。
-         * 只等反向过场视觉；DoSceneChangeEnd(false) 自己只 SetAutoNextTick，不等点击。
-         * 单独成方法以便 CgPlayerProbe 做「手动模式不 await click」的状态断言。 */
+         * 只做反向过场视觉（SceneChangeEnd），随后由 Gate 版本补点击门。 */
         async Task OpCgSettingOver()
         {
             await SceneChangeEnd(false);
+        }
+
+        /* op65534 的完整真值：DoSceneChangeEnd(false) = SetAutoNextTick(AutoNextTime()) + mIsLock=false，
+         * **不调 DoAvgEvt** ⇒ 手动模式要再点一次，auto 走 AutoNextTime。 */
+        async Task OpCgSettingOverGate(int token)
+        {
+            await OpCgSettingOver();
+            if (token != runToken) return;
+            await WaitForAdvance(AutoNextMs);
         }
 
         /* 探针：直接触发一次 op7 ChangeAvg（不依赖走到剧本第 N 步），用于切换锁/旧过场作废回归。 */
         public Task ProbeChangeAvg(int avgId, int eff, int clr)
             => OpChangeAvg(new[] { avgId, eff, clr }, runToken);
 
-        /* 探针用：走与 op65534 相同的收尾路径，返回后 awaitingAdvance 必须为 false。
-         * Headless 由 CgPlayerBootstrap 在构造后置位；这里显式模拟手动模式（autoMode=false、非 Headless）。 */
-        public async Task<bool> ProbeCgSettingOverNoClick()
-        {
-            bool oldHeadless = Headless;
-            bool oldAuto = autoMode;
-            Headless = false;
-            autoMode = false;
-            try
-            {
-                await OpCgSettingOver();
-                return !awaitingAdvance;
-            }
-            finally
-            {
-                Headless = oldHeadless;
-                autoMode = oldAuto;
-            }
-        }
+        /* 探针用：走与 op65534 相同的「收尾 + 点击门」路径（Headless/autoMode 由探针自己置成手动）。
+         * 探针在返回的 Task 未完成且 awaitingAdvance==true 时断言"要再点一次"，再 Advance() 放行。 */
+        public Task ProbeCgSettingOverGate() => OpCgSettingOverGate(runToken);
 
         /* op8 / op57–60（SpecialPic 特殊图层）：实现整体在 CgEffects.CgSpecialPic
          *（贴图 specialpic/itemNNNNN.png + RawImage，补间走 Fx.Tick 的模拟时钟），
          * Execute 里按参数表直调，见 case 8 / 57 / 58 / 59 / 60。 */
+
+        /* A15 op61 尾（DoAvgEvt 0x2164638-0x2164648）：查下一条指令 op 码
+         *   `ldrh w9,[cmdAy[step+1]+0x22]; cmp w9,#0x3D(61); b.eq 保留`
+         * 下一条不是 op61 → `str wzr,[this+0x11C]`（mBulletScreenDelaySec = 0），
+         * 否则保留累积延迟给同批弹幕。args[6]>=1 的清零在 AddBullet 里（另一处写入）。 */
+        void ClearBulletDelayIfNextNotBullet()
+        {
+            if (pc < cmds.Count && cmds[pc][1] == 61) return;
+            fx.bulletDelay = 0;
+        }
 
         // ================================================================ op61 弹幕
 
@@ -2311,7 +2447,7 @@ namespace TkfmPlayer
                 case 32: return actors.Flip((int)Arg(args, 0), (int)Arg(args, 1), (int)Arg(args, 2));
                 case 56: return actors.Rotate((int)Arg(args, 0), Arg(args, 1) / 100f, (int)Arg(args, 2), (int)Arg(args, 3),
                     (float)(Arg(args, 4) / 1000.0), (float)(Arg(args, 5) / 1000.0));
-                case 61: AddBullet(args); break;
+                case 61: AddBullet(args); ClearBulletDelayIfNextNotBullet(); break;
                 case 10: audio.PlayBgm(args[0]); break;
                 case 11: PlaySfxOp(args); break;
                 case 29: audio.SetSoundByPos(args[0] - 1, args.Length > 1 ? args[1] : 0, args.Length > 2 ? args[2] : 0); break;
@@ -2320,6 +2456,8 @@ namespace TkfmPlayer
                     audio.PlayLoopVoice(args[0], args.Length > 1 ? args[1] : 0); break;
                 case 31: PlayLoopSoundOp(args); break;
                 case 65535: _ = OpFadeDoStop(runToken); break;
+                case 65534: return OpCgSettingOverGate(runToken);
+                case 1: return HandleLine(args, runToken);   // 探针：单句 op1（A3 翻页 / A5 颜色 / A6 气泡）
                 // SpecialPic（同步落地，补间由 Fx.Tick 推进；返回阻塞 ms）
                 case 8:
                     return fx.specialPic.Show((int)Arg(args, 0), (int)Arg(args, 1), (int)Arg(args, 2), (int)Arg(args, 3),

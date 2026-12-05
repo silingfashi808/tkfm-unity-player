@@ -31,6 +31,8 @@ namespace TkfmPlayer
         // → UI_Avg.OnCgEvent(posID, posTrans)；播什么由 op29 的登记表决定，见 CgAudioSys.PlayCgEventSound。
         public Action<int, string> SpineCgEvent;   // (posID, 事件名)
         int soundPosCount;                       // prefab `soundpos` 下连续 SE_01..SE_0N 的个数（真值 soundPositionList.Count）
+        public int SoundPosCount => soundPosCount;                 // 探针（R15：上限 10）
+        public float LastActMixDuration { get; private set; } = -1f;  // 探针（R14）
 
         // ------------------------------------------------------------ 装载
 
@@ -810,7 +812,9 @@ namespace TkfmPlayer
             foreach (var t in Root.GetComponentsInChildren<Transform>(true))
                 if (string.Equals(t.name, "soundpos", StringComparison.OrdinalIgnoreCase)) { group = t; break; }
             if (group == null) return;
-            for (int i = 1; i <= 32; i++)
+            /* R15（2026-12-05）：GConst.CG_SOUND_POS_NAME = "SE_{0:D2}"，CreateSpineCG 只建
+             * SE_01..SE_10（声音点上限 10）。旧实现查到 32，页面恰好有 SE_11+ 时会多收。 */
+            for (int i = 1; i <= 10; i++)
             {
                 if (group.Find($"SE_{i:D2}") == null) break;
                 soundPosCount++;
@@ -913,9 +917,12 @@ namespace TkfmPlayer
             float idleMixRaw = a.Length > 7 ? a[7] : -1;
             /* 真值（PlayAni @0x2863ed0 / PlayIdle @0x286424c）：raw >= 0 时
              * entry.mixDuration = Math.Round(raw * GConst.DIV_100, 2)（DIV_100=0.01）。
-             * 先判负再乘，-1/-10 仍表示"用默认/跳过"；0 仍是瞬时切。 */
-            float mixDur = mixDurRaw >= 0 ? mixDurRaw * 0.01f : mixDurRaw;
-            float idleMix = idleMixRaw >= 0 ? idleMixRaw * 0.01f : idleMixRaw;
+             * 先判负再乘，-1/-10 仍表示"用默认/跳过"；0 仍是瞬时切。
+             * R14（2026-12-05）：补上 Math.Round(..., 2) —— 真值是 double 的 Round 到 2 位，
+             * 旧实现直接截 float（差 ≤0.005s，属于精度差）。 */
+            float mixDur = mixDurRaw >= 0 ? (float)Math.Round(mixDurRaw * 0.01f, 2) : mixDurRaw;
+            float idleMix = idleMixRaw >= 0 ? (float)Math.Round(idleMixRaw * 0.01f, 2) : idleMixRaw;
+            LastActMixDuration = mixDur;      // 探针（R14）
 
             if (ani == 0)
             {

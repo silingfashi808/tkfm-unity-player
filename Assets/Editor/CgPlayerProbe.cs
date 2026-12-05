@@ -501,19 +501,25 @@ public static class CgPlayerProbe
             $"on={v1.on} kind={v1.kind} range={v1.range}");
         var peaks = new List<float>();
         bool comp = false;
+        bool targeted = camFx.vibrateTarget != null;
         for (int k = 0; k < 10; k++)
         {
             peaks.Add(MathF.Max(MathF.Abs(v1.a), MathF.Abs(v1.b)));
+            /* R5：非 CG 的 mAvgViEff 挂角色父节点 → 相机位置不再叠 vib；
+             * CG 的 mCGCameraViEff 挂 CG 相机 → lastFit 仍含 vib。 */
+            float expMx = camFx.st.x + camFx.motionPos.a + (targeted ? 0f : v1.a);
+            float expMy = camFx.st.y + camFx.motionPos.b + (targeted ? 0f : v1.b);
             if (MathF.Abs(v1.a) > 0.05f
-                && MathF.Abs(camFx.lastFit.mx - (camFx.st.x + v1.a)) < 1e-3f
-                && MathF.Abs(camFx.lastFit.my - (camFx.st.y + v1.b)) < 1e-3f)
+                && MathF.Abs(camFx.lastFit.mx - expMx) < 1e-3f
+                && MathF.Abs(camFx.lastFit.my - expMy) < 1e-3f)
                 comp = true;
             s.Pump(40);
         }
         Check("op12 mode4 位移非零且不超过 2*range", peaks.Max() > 0 && peaks.Max() <= 40 + 1e-5f,
             $"peak={peaks.Max():F3} (2*range=40)");
-        Check("op12 mode4 位移并进渲染参数（lastFit.mx = cam.x + a）", comp,
-            $"a={v1.a:F3} b={v1.b:F3} mx={camFx.lastFit.mx:F3} my={camFx.lastFit.my:F3}");
+        Check("op12 mode4 位移落点正确（非 CG → 角色父节点不叠相机）",
+            comp && targeted && camFx.vibrateTarget == runner.actors.ActorParentTransform,
+            $"a={v1.a:F3} b={v1.b:F3} mx={camFx.lastFit.mx:F3} my={camFx.lastFit.my:F3} target={(targeted ? "parent" : "camera")}");
         s.Pump(400);
         Check("op12 mode4 结束后位移归零且关断",
             !camFx.vib.on && MathF.Abs(camFx.vib.a) < 1e-9f && MathF.Abs(camFx.vib.b) < 1e-9f,
@@ -539,6 +545,21 @@ public static class CgPlayerProbe
         ex(12, new[] { 19 });
         Check("op12 mode19 停止震动", !camFx.vib.on && MathF.Abs(camFx.vib.a) < 1e-9f,
             $"on={camFx.vib.on} a={camFx.vib.a}");
+
+        /* R5：CG 模式（mIsCgMode=true）→ mCGCameraViEff 挂 CG 相机，位移回到相机参数。 */
+        {
+            bool oldCg = runner.cgModeOpen;
+            runner.cgModeOpen = true;
+            var tCgVib = (Task)ex(12, new[] { 4, 400, 300 });
+            s.Pump(60);
+            bool camTarget = camFx.vibrateTarget == null;
+            bool inCam = MathF.Abs(camFx.lastFit.mx - (camFx.st.x + camFx.motionPos.a + camFx.vib.a)) < 1e-2f;
+            Check("R5 CG 模式 mode4 震动落点=CG 相机（mCGCameraViEff）",
+                camTarget && camFx.vib.on && inCam,
+                $"target={(camTarget ? "camera" : "parent")} on={camFx.vib.on} mx={camFx.lastFit.mx:F2} vib={camFx.vib.a:F2}");
+            Spin(tCgVib);
+            runner.cgModeOpen = oldCg;
+        }
 
         // ---------------- op33 BgMask
         ex(33, new[] { -1, 0, 1, 0, 0 });                  // 0xFFFFFFFF 不透明白
@@ -1755,12 +1776,22 @@ public static class CgPlayerProbe
             Check("op6 StepJump 目标不存在时失败", !badJump, "step99");
         }
 
-        // op65534：手动模式（autoMode=false、非 Headless）不得进入点击等待
+        // op65534（A10）：DoSceneChangeEnd(false) 只 SetAutoNextTick + mIsLock=false，不 DoAvgEvt
+        // ⇒ 手动模式必须再点一次；auto 走 AutoNextMs。旧断言「不 await click」是错的。
         {
-            var t = runner.ProbeCgSettingOverNoClick();
+            bool oldH = runner.Headless, oldA = runner.autoMode;
+            runner.Headless = false; runner.autoMode = false;
+            var t = runner.ProbeCgSettingOverGate();
+            int guard = 0;
+            while (!t.IsCompleted && !runner.awaitingAdvance && guard++ < 600) s.Frame(1f / 60f);
+            Check("op65534 手动模式停在点击门（awaitingAdvance=true）",
+                !t.IsCompleted && runner.awaitingAdvance, $"done={t.IsCompleted} awaiting={runner.awaitingAdvance}");
+            s.Pump(320);                       // 过 mBtnNextLock（0.3s）
+            runner.Advance();
             Spin(t);
-            Check("op65534 手动模式不 await click", t.IsCompleted && t.Result && !runner.awaitingAdvance,
-                $"auto={runner.autoMode} awaiting={runner.awaitingAdvance}");
+            Check("op65534 再点一次才继续", t.IsCompleted && !runner.awaitingAdvance,
+                $"done={t.IsCompleted} awaiting={runner.awaitingAdvance}");
+            runner.Headless = oldH; runner.autoMode = oldA;
         }
 
         // ---------------- op7 ChangeAvg 生命周期回归（2026-11-12）
@@ -1893,6 +1924,190 @@ public static class CgPlayerProbe
         Check("op1 args[5]=waitTick 优先于 max(1400, 语音+300)",
               Mathf.Abs((float)CgRunner.AutoWaitMsOf(new[] { 10, 0, 1, 0, 0, 800 }, 5.0) - 800f) < 1e-3f,
               $"{CgRunner.AutoWaitMsOf(new[] { 10, 0, 1, 0, 0, 800 }, 5.0)}");
+
+        // ---------------- A3 多页文本（GConst.TALK_PAGE_SPLIT / GetPageText）
+        {
+            Check("A3 TALK_PAGE_SPLIT 常量 = '<p/>'（字面量不可静态取，语料推定）",
+                CgText.TalkPageSplit == "<p/>", CgText.TalkPageSplit);
+            var pg = CgText.SplitPages("a<p/>b<p/><p/>c");
+            Check("A3 GetPageText 等价 Split(RemoveEmptyEntries)",
+                pg.Length == 3 && pg[0] == "a" && pg[1] == "b" && pg[2] == "c",
+                string.Join("|", pg));
+            Check("A3 单页文本不拆分", CgText.SplitPages("abc").Length == 1);
+
+            // 实剧本句 sc 51042 含 <p/>（2 页）。手动模式逐页点击驱动。
+            const string twoPage = "51042";
+            var pages = CgText.SplitPages(s.Data.GetText(twoPage) ?? "");
+            bool oldH = runner.Headless, oldA = runner.autoMode;
+            runner.Headless = false; runner.autoMode = false;
+            runner.ResetClickLock();
+            var lineT = (Task)ex(1, new[] { 0, 0, 51042, 0, 0, 0 });
+            int guard = 0;
+            while (!runner.awaitingAdvance && !lineT.IsCompleted && guard++ < 600) s.Frame(1f / 60f);
+            Check("A3 多页句第一页显示并等待（页数=2）",
+                runner.awaitingAdvance && runner.LastPageCount == 2 && runner.LastPageShown == 0
+                && runner.Dialog.BodyText.text == CgText.StripTags(pages[0]),
+                $"awaiting={runner.awaitingAdvance} n={runner.LastPageCount} idx={runner.LastPageShown}");
+            runner.Advance();                         // 第一次点击：翻页（同时置 0.3s 锁）
+            runner.Advance();                         // 打字中再点 = 补全（真值打字分支优先于锁）
+            guard = 0;
+            while (!runner.awaitingAdvance && !lineT.IsCompleted && guard++ < 600) s.Frame(1f / 60f);
+            Check("A3 点击只翻到第二页（本句未结束）",
+                !lineT.IsCompleted && runner.LastPageShown == 1 && runner.LastPageCount == 2
+                && runner.Dialog.BodyText.text == CgText.StripTags(pages[1]),
+                $"done={lineT.IsCompleted} idx={runner.LastPageShown} text={runner.Dialog.BodyText.text}");
+            Check("A8 点击后置 0.3s 连点锁（mBtnNextLock）",
+                runner.ButtonLockRemainingMs > 0 && runner.ButtonLockRemainingMs <= 300,
+                $"lock={runner.ButtonLockRemainingMs:F0}ms");
+            // A8：0.3s 连点锁 —— 打字已补全、锁未过期时点击丢弃
+            runner.Advance();
+            s.Pump(2);
+            Check("A8 mBtnNextLock 0.3s 内连点被丢弃", !lineT.IsCompleted && runner.awaitingAdvance,
+                $"done={lineT.IsCompleted} lock={runner.ButtonLockRemainingMs:F0}ms");
+            s.Pump(320);
+            runner.Advance();                         // 锁过期：末页点击 → 本句结束
+            Spin(lineT);
+            Check("A3 末页点击后本句结束", lineT.IsCompleted && !runner.awaitingAdvance,
+                $"done={lineT.IsCompleted} awaiting={runner.awaitingAdvance}");
+            runner.Headless = oldH; runner.autoMode = oldA;
+        }
+
+        // ---------------- A5 op1 args[6] 文字色（GetColorFromBGR）/ A6 气泡态
+        {
+            bool oldH = runner.Headless, oldA = runner.autoMode;
+            runner.Headless = false; runner.autoMode = false;
+            /* SetTalkBallon 的与门读 mLogDataList.Count > 1 —— 先跑两句单页把日志数抬到 2，
+             * 否则"多页+balKind=1"这句在真值里本来也不会触发（首句无历史）。 */
+            for (int k = 0; k < 2; k++)
+            {
+                runner.ResetClickLock();
+                var warm = (Task)ex(1, new[] { 0, 0, 1, 0, 0, 0 });
+                int wg = 0;
+                while (!runner.awaitingAdvance && !warm.IsCompleted && wg++ < 600) s.Frame(1f / 60f);
+                s.Pump(320); runner.ResetClickLock(); runner.Advance();
+                Spin(warm);
+            }
+            runner.ResetClickLock();
+            var t1 = (Task)ex(1, new[] { 0, 1, 51042, 0, 0, 0, 0x0000FF });   // BGR：R 在低字节 → 红
+            int guard = 0;
+            while (!runner.awaitingAdvance && !t1.IsCompleted && guard++ < 600) s.Frame(1f / 60f);
+            var cA5a = runner.Dialog.BodyText.color;
+            Check("A5 op1 args[6] 文字色（BGR 低字节=R）",
+                cA5a.r > 0.99f && cA5a.g < 0.01f && cA5a.b < 0.01f, $"#{ColorUtility.ToHtmlStringRGB(cA5a)}");
+            // A6：多页 + balKind=1 + 日志数>1 → 气泡态（本句 balKind=1；日志此前已有）
+            Check("A6 多页 + balKind=1 + 已有日志 → BalloonActive",
+                runner.LastPageCount == 2 && runner.Dialog.BalloonActive,
+                $"n={runner.LastPageCount} balloon={runner.Dialog.BalloonActive}");
+            // 走完这一句：翻页 → 末页
+            s.Pump(320); runner.ResetClickLock(); runner.Advance();
+            guard = 0;
+            while (!runner.awaitingAdvance && !t1.IsCompleted && guard++ < 600) s.Frame(1f / 60f);
+            s.Pump(320); runner.ResetClickLock(); runner.Advance();
+            Spin(t1);
+            var t2 = (Task)ex(1, new[] { 0, 0, 1, 0, 0, 0 });                 // 单页，无 args[6] → 默认白
+            guard = 0;
+            while (!runner.awaitingAdvance && !t2.IsCompleted && guard++ < 600) s.Frame(1f / 60f);
+            var cA5b = runner.Dialog.BodyText.color;
+            Check("A5 无 args[6] 回默认白（mTalkTextOriColor 路径）",
+                cA5b.r > 0.99f && cA5b.g > 0.99f && cA5b.b > 0.99f, $"#{ColorUtility.ToHtmlStringRGB(cA5b)}");
+            Check("A6 单页文本不触发气泡（pages>1 与门）",
+                runner.LastPageCount == 1 && !runner.Dialog.BalloonActive,
+                $"n={runner.LastPageCount} balloon={runner.Dialog.BalloonActive}");
+            s.Pump(320); runner.ResetClickLock(); runner.Advance();
+            Spin(t2);
+            // balKind=0（旁白/普通）也不触发
+            var t3 = (Task)ex(1, new[] { 0, 0, 51042, 0, 0, 0 });
+            guard = 0;
+            while (!runner.awaitingAdvance && !t3.IsCompleted && guard++ < 600) s.Frame(1f / 60f);
+            Check("A6 balKind=0 不触发气泡（kind∈{1,2} 与门）", !runner.Dialog.BalloonActive,
+                $"balloon={runner.Dialog.BalloonActive}");
+            s.Pump(320); runner.ResetClickLock(); runner.Advance();
+            guard = 0;
+            while (!runner.awaitingAdvance && !t3.IsCompleted && guard++ < 600) s.Frame(1f / 60f);
+            s.Pump(320); runner.ResetClickLock(); runner.Advance();
+            Spin(t3);
+            runner.Headless = oldH; runner.autoMode = oldA;
+        }
+
+        // ---------------- A8 get_CanNextClick：GEffect.IsEffing 期间不允许推进
+        {
+            bool oldH = runner.Headless;
+            runner.Headless = false;
+            var fadeT = fx.FadeEffect(Color.black, 150, true);
+            s.Pump(40);
+            bool busy = fx.AnyEffectBusy;
+            bool can = runner.DebugCanNextClick;
+            Spin(fadeT);
+            Check("A8 GEffect.IsEffing 期间 CanNextClick=false",
+                busy && !can, $"busy={busy} can={can}");
+            Check("A8 特效结束后 CanNextClick=true", !fx.AnyEffectBusy && runner.DebugCanNextClick,
+                $"busy={fx.AnyEffectBusy} can={runner.DebugCanNextClick}");
+            fx.ResetOverlays();
+            runner.Headless = oldH;
+        }
+
+        // ---------------- A18 zerowait + auto：autoMs<=0 也必须推进（旧实现永不推进）
+        {
+            bool oldH = runner.Headless, oldA = runner.autoMode, oldZ = CgDebugTweaks.ZeroWait;
+            runner.Headless = false; runner.autoMode = true; CgDebugTweaks.ZeroWait = true;
+            runner.ResetClickLock();
+            var t = (Task)ex(1, new[] { 0, 0, 51042, 0, 0, 0 });   // 2 页：auto 要在两页都到期
+            /* 不点任何一次；auto（zerowait）应在打字结束后逐页推进直到本句结束。
+             * 旧实现 WaitForAdvance 只在 autoMs>0 时建 autoTimerAt → autoMs=0 时永不推进，
+             * 这里会一直卡住，Task 不会完成。 */
+            for (int k = 0; k < 300 && !t.IsCompleted; k++) s.Frame(1f / 60f);
+            Check("A18 zerowait+auto 不点击也逐页走完（autoTimerAt 到期立即推进）",
+                t.IsCompleted && runner.LastPageShown == 1,
+                $"done={t.IsCompleted} page={runner.LastPageShown} at={runner.AutoTimerAt:F0}");
+            CgDebugTweaks.ZeroWait = oldZ; runner.Headless = oldH; runner.autoMode = oldA;
+            fx.ResetOverlays();
+        }
+
+        // ---------------- A15 op61：下一条不是 op61 → mBulletScreenDelaySec 归零
+        {
+            string raw2 = CgText.StripTags(s.Data.GetText("51042") ?? "");
+            // 下一条是 op1（非 61）→ AddBullet 累积后清零（pc 已指向下一条 = cmds[2] 不存在）
+            runner.cmds = new List<int[]> { new[] { 1, 1, 0 }, new[] { 2, 61, 51042, 0, 0, 0, 0xffffff, 0, 0 } };
+            runner.pc = 2;
+            fx.bulletDelay = 0.5;
+            ex(61, new[] { 51042, 0, 0, 0, 0xffffff, 500, 0 });
+            double dNextNot61 = fx.bulletDelay;
+            // 下一条是 op61 → 保留累积（+500ms）
+            runner.cmds = new List<int[]>
+            {
+                new[] { 1, 61, 51042, 0, 0, 0, 0xffffff, 0, 0 },
+                new[] { 2, 61, 51042, 0, 0, 0, 0xffffff, 0, 0 },
+            };
+            runner.pc = 1;
+            fx.bulletDelay = 0;
+            ex(61, new[] { 51042, 0, 0, 0, 0xffffff, 500, 0 });
+            double d3 = fx.bulletDelay;
+            Check("A15 op61 下一条非 61 → 延迟归零（下一条 61 时保留）",
+                dNextNot61 == 0 && Math.Abs(d3 - 0.5) < 1e-6,
+                $"nextNot61={dNextNot61} next61={d3} textLen={raw2.Length}");
+            fx.bulletDelay = 0;
+            runner.cmds = new List<int[]>();
+            runner.pc = 0;
+        }
+
+        // ---------------- R14 op23 mixDuration Round(…,2) / R15 声音点上限 10
+        {
+            var page = s.Stage.Page;
+            if (page == null)
+            {
+                var open = runner.ProbeOpen("10111", "cg10111");
+                Spin(open);
+                page = s.Stage.Page;
+            }
+            if (page != null)
+            {
+                page.PlayAct(new[] { 1, 100, 0, 0, 0, 0, 123, 0 });
+                Check("R14 op23 mixDuration = Round(raw*0.01,2)", Mathf.Abs(page.LastActMixDuration - 1.23f) < 1e-4f,
+                    $"{page.LastActMixDuration}");
+                Check("R15 声音点计数不超过 10", page.SoundPosCount <= 10, $"{page.SoundPosCount}");
+            }
+            else Check("R14/R15 需要有页面（跳过）", false, "Page=null");
+        }
 
         // op65535 FadeDoStop：1s 淡出后 EndKind=fade-do-stop（放在最后，终止本剧本状态）。
         // 此前 op7 AbortScript 用例可能已把 EndKind 置成 "skipped"，所以中途只断言“还不是

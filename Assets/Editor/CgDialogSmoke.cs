@@ -463,6 +463,10 @@ public static class CgDialogSmoke
             while (runner.EndKind == null && endGuard++ < 60000)
             {
                 CgCameraFx.ClockMs += 100;
+                /* A8：CanNextClick 看 fx.AnyEffectBusy，而 fx 的补间由 CgEffects.Tick 推进
+                 * （Bootstrap.Update / Headless Frame 每帧调）。本循环只有 runner.Tick，
+                 * 不补 fx.Tick 的话任何未完成的淡入淡出都会永久挡住点击门。 */
+                fx.Tick(CgCameraFx.ClockMs, 0.1f);
                 runner.Tick(CgCameraFx.ClockMs);
                 if (runner.awaitingAdvance) runner.Advance();
             }
