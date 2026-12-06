@@ -30,8 +30,73 @@ public sealed class TkfmAndroidPostprocess : IPostGenerateGradleAndroidProject
         "    <activity android:name=\"com.tkfm.cgplayer.TkfmTreePickerActivity\" "
         + "android:theme=\"@android:style/Theme.Translucent.NoTitleBar\" "
         + "android:exported=\"false\" />\n";
+    /* 2026-12-06 进程级重启跳板（ProcessPhoenix 模式，见 TkfmRestart.java.txt）：
+     * 必须跑在独立进程 :restart —— Unity 的 UnityPlayerActivity.onDestroy() 会
+     * Process.killProcess(myPid())，同进程跳板会被一起杀掉，来不及重启。
+     * 独立 taskAffinity 让它不混进 app 任务栈（主进程 CLEAR_TASK 冷启动时不受影响）；
+     * excludeFromRecents/noHistory 让它不出现在最近任务里；exported=false 禁止外部拉起。 */
+    const string RestartClass = "com.tkfm.cgplayer.TkfmRestartActivity";
+    const string RestartActivityXml =
+        "    <activity android:name=\"com.tkfm.cgplayer.TkfmRestartActivity\" "
+        + "android:process=\":restart\" "
+        + "android:taskAffinity=\"com.tkfm.cgplayer.restart\" "
+        + "android:theme=\"@android:style/Theme.Translucent.NoTitleBar\" "
+        + "android:exported=\"false\" "
+        + "android:excludeFromRecents=\"true\" "
+        + "android:noHistory=\"true\" />\n";
     const string OldPermissionXml =
         "    <uses-permission android:name=\"android.permission.MANAGE_EXTERNAL_STORAGE\" />\n";
+
+    /* 自适应图标（任务 D，2026-12-06）：
+     * Unity 的 Android 图标槽位（TkfmAppIcon.Apply 写入）会生成本地 mipmap，但自适应
+     * 图标的前景/背景合成层由这里确定性落盘，避免不同 Unity 小版本生成名不一致：
+     *   mipmap-anydpi-v26/app_icon.xml       background=@color/tkfm_app_icon_bg
+     *                                        foreground=@mipmap/tkfm_app_icon_fg
+     *   mipmap-anydpi-v26/app_icon_round.xml 同上（manifest 的 roundIcon 也指向它）
+     *   values/tkfm_app_icon.xml             #FF181520（仅 unityLibrary 定义一份）
+     *   mipmap-{xxxhdpi..mdpi}/tkfm_app_icon_fg.png  432/324/216/162/108
+     * （81 没有对应 dpi 桶，忽略；mdpi=108 是 Android 108dp 前景的基准密度。）
+     *
+     * 【必须写两个模块】Unity 2022 的 Gradle 工程把 app_icon.png / app_icon_round.xml
+     * 放在 `launcher/src/main/res`（application 模块），而 unityLibrary 只是依赖库；
+     * Android 资源合并时 application 模块同名资源优先。只写 unityLibrary 时，APK 里
+     * 实际生效的仍是 launcher 自带的 ic_launcher_background/foreground 默认图标
+     * （2026-12-06 第一次 --alt 构建实测 adaptive-xml 仍是 ic_launcher_*）。
+     * 因此两个模块都写；重复构建按内容比较，零写入。 */
+    const string AdaptiveIconXml =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        + "<adaptive-icon xmlns:android=\"http://schemas.android.com/apk/res/android\">\n"
+        + "    <background android:drawable=\"@color/tkfm_app_icon_bg\" />\n"
+        + "    <foreground android:drawable=\"@mipmap/tkfm_app_icon_fg\" />\n"
+        + "</adaptive-icon>\n";
+    const string AdaptiveColorXml =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        + "<resources>\n"
+        + "    <color name=\"tkfm_app_icon_bg\">#FF181520</color>\n"
+        + "</resources>\n";
+    static readonly string[,] AdaptiveForegrounds =
+    {
+        { "xxxhdpi", "432" },
+        { "xxhdpi", "324" },
+        { "xhdpi", "216" },
+        { "hdpi", "162" },
+        { "mdpi", "108" },
+    };
+
+    // Java 模板 → gradle 源码文件名。新增 Java 类只需在这里加一行 + 一份 *.java.txt。
+    // （2026-12-06 从单文件改成表：原 TkfmTreePickerActivity 的写入路径与日志保持不变。）
+    static readonly string[,] JavaSources =
+    {
+        { "TkfmTreePicker.java.txt", "TkfmTreePickerActivity.java" },
+        { "TkfmRestart.java.txt", "TkfmRestartActivity.java" },
+    };
+
+    // manifest 里要注册的 Activity（class 名, 片段）。幂等：已含 class 名就跳过。
+    static readonly string[,] Activities =
+    {
+        { JavaClass, ActivityXml },
+        { RestartClass, RestartActivityXml },
+    };
 
     // ---- 画幅自适应 / 分屏（2026-11-15）------------------------------------
     // 分屏的系统门槛是 Activity 的 resizeableActivity=true，而不是渲染：实证解析已构建 APK
@@ -108,6 +173,68 @@ public sealed class TkfmAndroidPostprocess : IPostGenerateGradleAndroidProject
         return s;
     }
 
+    // 按内容写文本：相同则零写入（幂等）。
+    static void WriteIfChanged(string file, string text, ref int changed)
+    {
+        if (File.Exists(file) && string.Equals(File.ReadAllText(file), text, StringComparison.Ordinal))
+            return;
+        Directory.CreateDirectory(Path.GetDirectoryName(file));
+        File.WriteAllText(file, text);
+        changed++;
+    }
+
+    // 按字节拷 PNG：相同则零写入（幂等）。
+    static bool CopyIfChanged(string src, string dst, ref int changed)
+    {
+        if (!File.Exists(src))
+        {
+            Debug.LogError("[TkfmPostprocess] 缺图标源文件：" + src);
+            return false;
+        }
+        if (File.Exists(dst) && File.ReadAllBytes(src).SequenceEqual(File.ReadAllBytes(dst)))
+            return true;
+        Directory.CreateDirectory(Path.GetDirectoryName(dst));
+        File.Copy(src, dst, true);
+        changed++;
+        return true;
+    }
+
+    /* 自适应图标落盘：app_icon.xml + app_icon_round.xml 覆盖 Unity 生成的自适应 XML
+     * （若同名），五个 dpi 桶提供前景。所有路径在模块的 src/main/res。
+     *
+     * color 资源只允许定义一份（review 要求）：统一由 unityLibrary 提供，launcher 的
+     * app_icon.xml 通过资源合并引用同一个 @color/tkfm_app_icon_bg；launcher 里若残留
+     * 旧版写入的同名 values 文件则删除，避免重复定义。 */
+    static void ApplyAdaptiveIcon(string resDir, bool ownColor)
+    {
+        int changed = 0;
+        WriteIfChanged(Path.Combine(resDir, "mipmap-anydpi-v26", "app_icon.xml"), AdaptiveIconXml, ref changed);
+        WriteIfChanged(Path.Combine(resDir, "mipmap-anydpi-v26", "app_icon_round.xml"), AdaptiveIconXml, ref changed);
+
+        string colorFile = Path.Combine(resDir, "values", "tkfm_app_icon.xml");
+        if (ownColor)
+        {
+            WriteIfChanged(colorFile, AdaptiveColorXml, ref changed);
+        }
+        else if (File.Exists(colorFile))
+        {
+            File.Delete(colorFile);
+            changed++;
+        }
+
+        string srcDir = Path.Combine(Application.dataPath, "TkfmPlayer", "Icons", "Android");
+        for (int i = 0; i < AdaptiveForegrounds.GetLength(0); i++)
+        {
+            string dpi = AdaptiveForegrounds[i, 0];
+            string size = AdaptiveForegrounds[i, 1];
+            string src = Path.Combine(srcDir, "app_icon_fg_" + size + ".png");
+            string dst = Path.Combine(resDir, "mipmap-" + dpi, "tkfm_app_icon_fg.png");
+            CopyIfChanged(src, dst, ref changed);
+        }
+        Debug.Log("[TkfmPostprocess] adaptive icon -> " + resDir
+                  + (changed > 0 ? $"（写入 {changed} 个文件）" : "（已是最新，零写入）"));
+    }
+
     public void OnPostGenerateGradleAndroidProject(string path)
     {
         try
@@ -121,17 +248,21 @@ public sealed class TkfmAndroidPostprocess : IPostGenerateGradleAndroidProject
             if (dir == null) return;
 
             // 1) Java 源码 -> unityLibrary/src/main/java/com/tkfm/cgplayer/
-            string src = Path.Combine(Application.dataPath, "Editor", "TkfmTreePicker.java.txt");
-            if (!File.Exists(src))
-            {
-                Debug.LogError("[TkfmPostprocess] 缺少 Java 源码模板：" + src);
-                return;
-            }
+            //    2026-12-06 起支持多个模板（原来的 tree picker 写入路径/日志逐字不变）。
             string javaDir = Path.Combine(dir.FullName, "unityLibrary", "src", "main", "java", "com", "tkfm", "cgplayer");
             Directory.CreateDirectory(javaDir);
-            string javaDst = Path.Combine(javaDir, "TkfmTreePickerActivity.java");
-            File.WriteAllText(javaDst, File.ReadAllText(src));
-            Debug.Log("[TkfmPostprocess] Java 源码 -> " + javaDst);
+            for (int i = 0; i < JavaSources.GetLength(0); i++)
+            {
+                string src = Path.Combine(Application.dataPath, "Editor", JavaSources[i, 0]);
+                if (!File.Exists(src))
+                {
+                    Debug.LogError("[TkfmPostprocess] 缺少 Java 源码模板：" + src);
+                    continue;
+                }
+                string javaDst = Path.Combine(javaDir, JavaSources[i, 1]);
+                File.WriteAllText(javaDst, File.ReadAllText(src));
+                Debug.Log("[TkfmPostprocess] Java 源码 -> " + javaDst);
+            }
 
             // 2) manifest：注册透明 Activity、清掉旧版权限、分屏 resizeableActivity 兜底
             var files = Directory.GetFiles(dir.FullName, "AndroidManifest.xml", SearchOption.AllDirectories)
@@ -143,10 +274,11 @@ public sealed class TkfmAndroidPostprocess : IPostGenerateGradleAndroidProject
                 string s = File.ReadAllText(f);
                 if (!s.Contains("<application")) continue;
                 bool changed = false;
-                if (!s.Contains(JavaClass))
+                for (int i = 0; i < Activities.GetLength(0); i++)
                 {
+                    if (s.Contains(Activities[i, 0])) continue;
                     int end = s.LastIndexOf("</application>", StringComparison.Ordinal);
-                    if (end >= 0) { s = s.Insert(end, ActivityXml); changed = true; }
+                    if (end >= 0) { s = s.Insert(end, Activities[i, 1]); changed = true; }
                 }
                 if (s.Contains(OldPermissionXml)) { s = s.Replace(OldPermissionXml, ""); changed = true; }
 
@@ -162,6 +294,16 @@ public sealed class TkfmAndroidPostprocess : IPostGenerateGradleAndroidProject
                     Debug.Log("[TkfmPostprocess] manifest -> " + f);
                 }
             }
+
+            // 3) 自适应图标：v26 XML（app_icon + app_icon_round）+ 背景色 + 前景 mipmap。
+            //    必须同时写 unityLibrary（任务口径路径）与 launcher（application 模块，
+            //    资源合并优先级更高），否则 APK 里仍生效 launcher 的默认图标。
+            //    color 只由 unityLibrary 定义一份，launcher 引用同一个资源名。
+            string unityRes = Path.Combine(dir.FullName, "unityLibrary", "src", "main", "res");
+            ApplyAdaptiveIcon(unityRes, true);
+            string launcherRes = Path.Combine(dir.FullName, "launcher", "src", "main", "res");
+            if (Directory.Exists(Path.Combine(dir.FullName, "launcher")))
+                ApplyAdaptiveIcon(launcherRes, false);
         }
         catch (Exception e) { Debug.LogError("[TkfmPostprocess] 后处理失败：" + e); }
     }

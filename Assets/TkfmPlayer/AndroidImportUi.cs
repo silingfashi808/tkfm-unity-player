@@ -18,6 +18,10 @@
 // 素材加载：dataRoot/ui 优先（设备管线 P7 落地），缺目录时回退 APK 内置种子
 // Resources/UiSeed/ui/*.bytes（首次导入时还没有数据根，必须能出图）。
 // 进度阶段：正文下方是状态行（36 号），一次导入内文字频繁刷新，这里不做任何布局动画。
+//
+// 【2026-12-06】配套「完成并重启」：新增 Visible（CgPlayerBootstrap 用它把导入覆盖层
+// 期间的输入整体吞掉，Android 返回键不会再去关设置子页/弹退出确认）；首次启动引导页
+// 文案去掉 bundle / manifest.json / *.bundle 等术语（手机上也没有 Esc 键，改说返回键）。
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -187,6 +191,19 @@ namespace TkfmPlayer
 
         /// <summary>WaitForChoice 的选择结果："primary" / "secondary"；Esc 取消时为 null。</summary>
         public static string LastChoice { get; private set; }
+
+        /// <summary>覆盖层是否在前台（CgPlayerBootstrap.HandleForegroundInput 据此吞掉输入，
+        /// 含 Android 返回键：工作线程忙时按返回不能把设置子页关掉或弹退出确认）。</summary>
+        public static bool Visible => root != null && root.activeInHierarchy;
+
+        /* 【2026-12-06 测试钩子】edit-mode 冒烟无法注入真实按键，用一次性标记模拟
+         * 「返回键按下」：下一次 WaitForChoice/WaitForIntro 的循环按 Esc 分支处理。
+         * 只在显式调用后消费一次；生产代码不调用。 */
+        static bool cancelInjectedForTest;
+
+        public static void InjectCancelForTest() { cancelInjectedForTest = true; }
+
+        public static void ResetCancelInjectionForTest() { cancelInjectedForTest = false; }
 
         // ================================================================ 构建
         static void EnsureUi()
@@ -394,7 +411,7 @@ namespace TkfmPlayer
             var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
             if (!tex.LoadImage(bytes))
             {
-                UnityEngine.Object.Destroy(tex);
+                Kill(tex);
                 spriteCache[key] = null;
                 return null;
             }
@@ -429,21 +446,23 @@ namespace TkfmPlayer
         }
 
         // ================================================================
+        /* 首次启动引导页文案（2026-12-06 通俗化）：去掉 bundle / manifest.json / *.bundle
+         * 这些术语，只保留用户能对上号的说法；两条路各自仍然说清「app 会自己解析生成」。 */
+        public const string FirstBootIntro =
+            "首次启动需要导入游戏数据\n\n"
+            + "· 游戏数据包（zip）：用游戏安装目录里的数据文件打成的 zip，"
+            + "app 会自己解析生成剧本/图鉴/文本。推荐。\n"
+            + "· 文件夹：已解压的数据文件夹，或游戏原始数据目录（同样由 app 自己解析）。\n\n"
+            + "不需要输入路径，也不需要额外权限。";
+
         /// <summary>
         /// 首次启动：两条路——原始数据包 zip（app 自己解析生成播放数据）/ 文件夹
-        /// （已解压的 playerdata，或游戏原始数据目录 files/data 等）。
+        /// （已解压的 playerdata，或游戏原始数据目录）。
         /// 结果在 LastChoice（"primary"=zip，"secondary"=文件夹）；Esc 取消时 LastCancelled=true。
         /// </summary>
         public static IEnumerator WaitForPick(Action<string> log)
         {
-            yield return WaitForChoice(
-                "首次启动需要导入游戏数据\n\n"
-                + "· 数据包 zip：游戏原始数据（files/data 里的 *.bundle）打成的 zip，"
-                + "app 自己解析生成剧本/图鉴/文本。推荐。\n"
-                + "· 文件夹：已解压的 playerdata（含 manifest.json），或游戏原始数据目录"
-                + "（files/data 等含 *.bundle，app 自己解析生成）。\n\n"
-                + "不需要输入路径，也不需要额外权限。",
-                "选择数据包 zip", "选择文件夹", log);
+            yield return WaitForChoice(FirstBootIntro, "选择数据包 zip", "选择文件夹", log);
         }
 
         /// <summary>二选一引导页：主按钮 + 次按钮，等点击或 Esc（结果写 LastChoice / LastCancelled）。</summary>
@@ -470,10 +489,11 @@ namespace TkfmPlayer
             secondary.onClick.AddListener(() => { choice = 2; confirmed = true; });
             while (!confirmed)
             {
-                if (Input.GetKeyDown(KeyCode.Escape))
+                if (cancelInjectedForTest || Input.GetKeyDown(KeyCode.Escape))
                 {
+                    cancelInjectedForTest = false;
                     LastCancelled = true;
-                    log(AndroidDataImporter.TAG + " Esc 取消（首次导入选择页）");
+                    log(AndroidDataImporter.TAG + " 返回键取消（导入方式选择页）");
                     secondary.gameObject.SetActive(false);
                     yield break;
                 }
@@ -506,10 +526,11 @@ namespace TkfmPlayer
             primary.onClick.AddListener(() => confirmed = true);
             while (!confirmed)
             {
-                if (Input.GetKeyDown(KeyCode.Escape))
+                if (cancelInjectedForTest || Input.GetKeyDown(KeyCode.Escape))
                 {
+                    cancelInjectedForTest = false;
                     LastCancelled = true;
-                    log(AndroidDataImporter.TAG + " Esc 取消（" + buttonText + "）");
+                    log(AndroidDataImporter.TAG + " 返回键取消（" + buttonText + "）");
                     yield break;
                 }
                 yield return null;
@@ -526,6 +547,14 @@ namespace TkfmPlayer
             if (secondary == null) return;
             ((RectTransform)secondary.transform).anchoredPosition =
                 new Vector2(BtnW * 0.5f + BtnGap * 0.5f, BtnBottom);
+        }
+
+        /// <summary>出图/冒烟用：按单/双按钮重排（WaitForChoice/WaitForIntro 内部已自动调用；
+        /// 直接 SetMessage+SetBusy 拼页面的探针必须自己调，否则两个按钮叠在正中）。</summary>
+        public static void LayoutButtonsForTest(bool twoButtons)
+        {
+            EnsureUi();
+            LayoutButtons(twoButtons);
         }
 
         /// <summary>主消息文字：按首个空行拆「标题 / 正文」（调用方文案不用改）。</summary>
@@ -594,18 +623,27 @@ namespace TkfmPlayer
         {
             if (root != null)
             {
-                UnityEngine.Object.Destroy(root);
+                Kill(root);
                 root = null;
                 designRoot = null;
                 titleText = bodyText = statusText = primaryLabel = secondaryLabel = null;
                 primary = secondary = null;
                 lastDesignScale = -1f;
-                foreach (var sp in spriteCache.Values) if (sp != null) UnityEngine.Object.Destroy(sp);
+                foreach (var sp in spriteCache.Values) Kill(sp);
                 spriteCache.Clear();
-                for (int i = 0; i < ownedTex.Count; i++)
-                    if (ownedTex[i] != null) UnityEngine.Object.Destroy(ownedTex[i]);
+                for (int i = 0; i < ownedTex.Count; i++) Kill(ownedTex[i]);
                 ownedTex.Clear();
             }
+        }
+
+        /* 【2026-12-06】edit-mode 冒烟会反复 Show/Hide 导入页：`Object.Destroy` 在编辑模式
+         * 不生效（也不走 PlayerLoop 的延迟销毁），旧根节点会留在场景里被 GameObject.Find
+         * 命中 → 断言读到上一页文案。播放中用 Destroy，编辑器/无头用 DestroyImmediate。 */
+        static void Kill(UnityEngine.Object o)
+        {
+            if (o == null) return;
+            if (Application.isPlaying) UnityEngine.Object.Destroy(o);
+            else UnityEngine.Object.DestroyImmediate(o);
         }
     }
 }

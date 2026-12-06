@@ -1,0 +1,94 @@
+package com.tkfm.cgplayer;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Bundle;
+import android.os.Process;
+
+import java.io.File;
+
+/**
+ * 进程级重启跳板（ProcessPhoenix 模式，2026-12-06 修正为独立进程）。
+ *
+ * 为什么必须跑在独立进程（android:process=":restart"）：
+ *   Unity 的 UnityPlayer 构造函数把 mProcessKillRequested 置 true，
+ *   UnityPlayerActivity.onDestroy() → UnityPlayer.destroy() 末尾
+ *   `if (mProcessKillRequested) { onUnityPlayerQuitted(); kill(); }`，
+ *   kill() = Process.killProcess(Process.myPid())。所以只要主进程里的 Unity Activity
+ *   被 destroy（例如 CLEAR_TASK 清任务栈），整个主进程就会自我了断 —— 跳板若同进程，
+ *   会连它一起被杀，根本来不及拉起新实例（实机表现 = 点「完成并重启」后 app 直接退出）。
+ *   独立进程的跳板不受主进程死亡影响，可以负责「杀主进程 → 等它真退出 → 拉起 launcher」。
+ *
+ * 调用链：
+ *   C# CgUpdateImportFlow.RestartApp()
+ *     → TkfmRestartActivity.restart(currentActivity)
+ *       → startActivity(自身, **只带 NEW_TASK**；不能 CLEAR_TASK —— 否则先 destroy
+ *         UnityPlayerActivity，主进程当场自杀，跳板还没起来），extra 带主进程 pid
+ *       → :restart 进程 onCreate：
+ *           pid 校验：extra 的 mainPid 必须 > 0 且 != Process.myPid()
+ *                     （相等说明没跑进独立进程，直接 finish，绝不自杀）
+ *           Process.killProcess(mainPid)（同 UID 允许）
+ *           轮询 /proc/<mainPid> 消失（上限 2s，每 50ms）
+ *           launcher Intent + NEW_TASK|CLEAR_TASK → startActivity（从首页冷启动）
+ *           finish() → Runtime.exit(0)（只结束 :restart 进程，无害）
+ *
+ * 注册：TkfmAndroidPostprocess 把本模板写成
+ * unityLibrary/src/main/java/com/tkfm/cgplayer/TkfmRestartActivity.java，并在
+ * AndroidManifest.xml 里注册（透明、exported=false、excludeFromRecents、noHistory、
+ * process=:restart、独立 taskAffinity）。
+ */
+public class TkfmRestartActivity extends Activity {
+
+    private static final String EXTRA_MAIN_PID = "tkfm_main_pid";
+
+    /** 由 Unity C#（AndroidJavaClass.CallStatic）调用。activity = UnityPlayer 的 currentActivity。 */
+    public static void restart(Activity activity) {
+        if (activity == null) return;
+        Context ctx = activity.getApplicationContext();
+        Intent trampoline = new Intent(ctx, TkfmRestartActivity.class);
+        /* 只加 NEW_TASK：CLEAR_TASK 会立刻清掉 app 任务栈并 destroy UnityPlayerActivity，
+         * 而 Unity 的 destroy() 会 kill 主进程（连同尚未起来的跳板）。主 Activity 保持
+         * stop 状态即可，由 :restart 进程按顺序杀掉。 */
+        trampoline.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        trampoline.putExtra(EXTRA_MAIN_PID, Process.myPid());
+        ctx.startActivity(trampoline);
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        int mainPid = getIntent() != null ? getIntent().getIntExtra(EXTRA_MAIN_PID, -1) : -1;
+        int myPid = Process.myPid();
+        if (mainPid <= 0 || mainPid == myPid) {
+            // 没跑进独立进程（或调用方没带 pid）：绝不能杀自己/主进程，只收尾。
+            finish();
+            return;
+        }
+
+        // 1) 杀主进程。主进程不死，系统可能复用旧进程启动 launcher（内存里仍是旧 manifest）。
+        try { Process.killProcess(mainPid); } catch (Exception ignored) { }
+
+        // 2) 等它真的退出（/proc/<pid> 消失），最多 2s；跳板是透明 Activity，阻塞可接受。
+        long deadline = System.currentTimeMillis() + 2000L;
+        while (System.currentTimeMillis() < deadline && processAlive(mainPid)) {
+            try { Thread.sleep(50L); } catch (InterruptedException ignored) { }
+        }
+
+        // 3) 拉起 launcher（CLEAR_TASK 从首页冷启动，不回到导入页）。
+        Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+        if (launch != null) {
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            startActivity(launch);
+        }
+        finish();
+        // 4) 只结束 :restart 进程；主进程已死，新实例由上面的 launcher Intent 冷启动。
+        Runtime.getRuntime().exit(0);
+    }
+
+    private static boolean processAlive(int pid) {
+        try { return new File("/proc/" + pid).exists(); }
+        catch (Exception e) { return true; }   // 读不到就当还活着，继续等
+    }
+}

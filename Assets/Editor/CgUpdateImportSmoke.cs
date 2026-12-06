@@ -2,7 +2,7 @@
 //   Unity.exe -batchmode -projectPath D:/Unity/exp/p3895 \
 //     -executeMethod CgUpdateImportSmoke.Run -logFile out/update_import_smoke.log -quit
 //
-// 五组测试：
+// 六组测试：
 //   A) DetectTopPrefix：zip 内部布局识别（有前缀 / 无前缀 / 纯 bundles / 杂物混入 / 未知目录）；
 //   B) 更新包：mini zip Apply(landExtras) 的落地/删旧/manifest 与 bundle_index 改写/
 //      附加文件落地/垃圾跳过/filelistdata 基线写回/幂等（不依赖真机数据）；
@@ -11,7 +11,10 @@
 //   E) 更新后对白表刷新（2026-11-22 实机 bug 回归）：基线管线跑 → Plan/Apply 带
 //      "新增 TextData 条目"的更新包 → 管线重跑 → 断言 text/sc.json 含新条目
 //      （旧版 StageStringdata"文件存在即跳过"会留旧表 → 实机"〔未收录文本 175xxx〕"）。
-// 交互段（SAF 选择器、协程编排）真机/Play 验证，这里只测纯数据层与 UI 存在性。
+//   F) 结果页（2026-12-06）：设置页成功页「完成并重启」+ 点击置重启钩子（Editor 不退出）；
+//      失败页「重试 / 返回」+ 重试标记；首次启动（continueBoot）仍「完成 / 返回重选」且不重启；
+//      成功页正文无「请重启」与内部路径。
+// 交互段（SAF 选择器、真机重启）真机/Play 验证，这里只测纯数据层与 UI 存在性/按钮语义。
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -23,6 +26,7 @@ using Newtonsoft.Json.Linq;
 using TkfmPlayer;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.UI;
 
 public static class CgUpdateImportSmoke
 {
@@ -348,6 +352,97 @@ public static class CgUpdateImportSmoke
                 if (!AssetDatabase.DeleteAsset(projDir))
                     try { Directory.Delete(projDir, true); } catch { }
             }
+
+            // ---------------- F) 结果页：完成并重启 / 重试返回（2026-12-06）----------------
+            // 真机口径：设置页成功页 =「完成并重启」，点按钮**或按返回键**都 → 清理暂存包
+            // → 进程级重启（Editor 下只置 RestartRequestedForTest，不退出）；失败页 =
+            //「重试 / 返回」，重试置 RetryRequestedForTest（外层 Run 循环回到二选一引导页）；
+            // 首次启动入口（continueBoot）保持「完成 / 返回重选」，绝不请求重启。
+            // 走真实 FinishPage（FinishPageForTest），手动泵协程 + 程序化点按钮/注入返回键。
+            string finishLog = "";
+            Action<string> flog = s => { finishLog = s; Debug.Log("[import-smoke][finish] " + s); };
+
+            // F1 设置页成功页：「完成并重启」+ 点击置重启钩子 + 正文无「请重启」/内部路径
+            CgUpdateImportFlow.ResetRestartAndRetryForTest();
+            var finish = new CoPump(CgUpdateImportFlow.FinishPageForTest(
+                "完整数据包导入完成\n\n/data/user/0/com.tkfm.cgplayer/files/playerdata\n\n"
+                + "共 12 个文件\n216 角色 / 632 CG / 313 spine 分类 · 2301 剧本\n\n请重启播放器后生效",
+                flog));
+            PumpUntil(finish, () => ImportNode("Primary") != null, 40);
+            Check("finish.success.primary-label", ImportLabel("Primary") == "完成并重启", ImportLabel("Primary"));
+            Check("finish.success.single-button", !ImportNodeActive("Secondary"), "secondary hidden");
+            string finishBody = ImportBody();
+            Check("finish.success.no-restart-hint", !finishBody.Contains("请重启"), finishBody);
+            Check("finish.success.no-internal-path", !finishBody.Contains("/data/user/0"), finishBody);
+            Check("finish.success.restart-not-yet", !CgUpdateImportFlow.RestartRequestedForTest, "before click");
+            ClickImport("Primary");
+            PumpToEnd(finish, 40);
+            Check("finish.success.pump-done", finish.Done, "coroutine ended");
+            Check("finish.success.restart-requested", CgUpdateImportFlow.RestartRequestedForTest, finishLog);
+
+            // F1b 设置页成功页：按返回键也请求重启（2026-12-06 口径：与「完成并重启」一致）
+            CgUpdateImportFlow.ResetRestartAndRetryForTest();
+            AndroidImportUi.ResetCancelInjectionForTest();
+            finish = new CoPump(CgUpdateImportFlow.FinishPageForTest(
+                "数据包更新完成\n\n新增 0 · 替换 0 · 保留 1772\n\n请重启播放器后生效", flog));
+            PumpUntil(finish, () => ImportNode("Primary") != null, 40);
+            AndroidImportUi.InjectCancelForTest();   // 模拟手机返回键（edit-mode 无法真按键）
+            PumpToEnd(finish, 40);
+            Check("finish.success.esc-pump-done", finish.Done, "coroutine ended");
+            Check("finish.success.esc-restart-requested",
+                  AndroidImportUi.LastCancelled && CgUpdateImportFlow.RestartRequestedForTest,
+                  finishLog);
+
+            // F2 设置页失败页：重试 / 返回（重试 → 重试标记，不请求重启）
+            CgUpdateImportFlow.ResetRestartAndRetryForTest();
+            finish = new CoPump(CgUpdateImportFlow.FinishPageForTest(
+                "导入失败\n\n所选文件不是 zip 数据包（请选 .zip 文件）", flog));
+            PumpUntil(finish, () => ImportNode("Primary") != null, 40);
+            Check("finish.fail.primary-label", ImportLabel("Primary") == "重试", ImportLabel("Primary"));
+            Check("finish.fail.secondary-label", ImportLabel("Secondary") == "返回", ImportLabel("Secondary"));
+            Check("finish.fail.secondary-visible", ImportNodeActive("Secondary"), "two buttons");
+            Check("finish.fail.advice", ImportBody().Contains("存储空间"), ImportBody());
+            ClickImport("Primary");
+            PumpToEnd(finish, 40);
+            Check("finish.fail.pump-done", finish.Done, "coroutine ended");
+            Check("finish.fail.retry-requested",
+                  CgUpdateImportFlow.RetryRequestedForTest && !CgUpdateImportFlow.RestartRequestedForTest,
+                  finishLog);
+
+            // F3 设置页失败页：返回 = 不重试、不重启
+            CgUpdateImportFlow.ResetRestartAndRetryForTest();
+            finish = new CoPump(CgUpdateImportFlow.FinishPageForTest("导入失败\n\n解析更新包出错", flog));
+            PumpUntil(finish, () => ImportNode("Primary") != null, 40);
+            ClickImport("Secondary");
+            PumpToEnd(finish, 40);
+            Check("finish.fail.back-no-retry",
+                  !CgUpdateImportFlow.RetryRequestedForTest && !CgUpdateImportFlow.RestartRequestedForTest,
+                  finishLog);
+
+            // F4 首次启动成功页：仍「完成」+ 正在继续启动，不请求重启
+            CgUpdateImportFlow.ResetRestartAndRetryForTest();
+            finish = new CoPump(CgUpdateImportFlow.FinishPageForTest(
+                "数据包更新完成\n\n新增 0 · 替换 0 · 保留 1772\n\n请重启播放器后生效", flog,
+                continueBoot: true));
+            PumpUntil(finish, () => ImportNode("Primary") != null, 40);
+            Check("finish.boot.primary-label", ImportLabel("Primary") == "完成", ImportLabel("Primary"));
+            Check("finish.boot.continue-hint", ImportBody().Contains("正在继续启动"), ImportBody());
+            ClickImport("Primary");
+            PumpToEnd(finish, 40);
+            Check("finish.boot.no-restart", !CgUpdateImportFlow.RestartRequestedForTest, finishLog);
+
+            // F5 首次启动失败页：「返回重选」单按钮，不重启/不重试
+            CgUpdateImportFlow.ResetRestartAndRetryForTest();
+            finish = new CoPump(CgUpdateImportFlow.FinishPageForTest(
+                "导入失败\n\n复制后的数据包不存在", flog, continueBoot: true));
+            PumpUntil(finish, () => ImportNode("Primary") != null, 40);
+            Check("finish.boot-fail.primary-label", ImportLabel("Primary") == "返回重选", ImportLabel("Primary"));
+            Check("finish.boot-fail.single-button", !ImportNodeActive("Secondary"), "secondary hidden");
+            ClickImport("Primary");
+            PumpToEnd(finish, 40);
+            Check("finish.boot-fail.no-restart",
+                  !CgUpdateImportFlow.RestartRequestedForTest && !CgUpdateImportFlow.RetryRequestedForTest,
+                  finishLog);
         }
         catch (Exception e)
         {
@@ -475,5 +570,72 @@ public static class CgUpdateImportSmoke
     static void PumpPipeline(IEnumerator it)
     {
         while (it.MoveNext()) { }
+    }
+
+    // ---------------- F) 辅助：手动协程泵 + 导入覆盖层节点读取 ----------------
+
+    /// <summary>edit-mode 手动泵协程：Unity 运行时才会自动展开 `yield return IEnumerator`，
+    /// 手动 MoveNext 必须自己压栈（否则嵌套的子协程根本不执行）。</summary>
+    sealed class CoPump
+    {
+        readonly Stack<IEnumerator> stack = new Stack<IEnumerator>();
+        public CoPump(IEnumerator root) { stack.Push(root); }
+        public bool Done => stack.Count == 0;
+        public void Step()
+        {
+            while (stack.Count > 0)
+            {
+                var top = stack.Peek();
+                if (!top.MoveNext()) { stack.Pop(); continue; }
+                if (top.Current is IEnumerator sub) { stack.Push(sub); continue; }
+                return;   // 一次 yield（null / WaitForSeconds 等）算一步
+            }
+        }
+    }
+
+    static void PumpUntil(CoPump p, Func<bool> cond, int maxSteps)
+    {
+        for (int i = 0; i < maxSteps && !p.Done && !cond(); i++) p.Step();
+    }
+
+    static void PumpToEnd(CoPump p, int maxSteps)
+    {
+        for (int i = 0; i < maxSteps && !p.Done; i++) p.Step();
+    }
+
+    static GameObject ImportNode(string name)
+    {
+        var root = GameObject.Find("TkfmImportUi");
+        var t = root != null ? root.transform.Find("Design/Card/" + name) : null;
+        return t != null ? t.gameObject : null;
+    }
+
+    static bool ImportNodeActive(string name)
+    {
+        var go = ImportNode(name);
+        return go != null && go.activeSelf;
+    }
+
+    static string ImportBody()
+    {
+        var go = ImportNode("Body");
+        var t = go != null ? go.GetComponent<Text>() : null;
+        return t != null ? t.text : "";
+    }
+
+    static string ImportLabel(string buttonName)
+    {
+        var go = ImportNode(buttonName);
+        var t = go != null ? go.transform.Find("Label") : null;
+        var txt = t != null ? t.GetComponent<Text>() : null;
+        return txt != null ? txt.text : "";
+    }
+
+    static void ClickImport(string buttonName)
+    {
+        var go = ImportNode(buttonName);
+        var btn = go != null ? go.GetComponent<Button>() : null;
+        if (btn != null) btn.onClick.Invoke();
+        else Debug.LogError("[import-smoke] 点不到导入页按钮 " + buttonName);
     }
 }

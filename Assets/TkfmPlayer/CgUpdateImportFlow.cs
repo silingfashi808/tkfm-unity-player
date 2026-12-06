@@ -18,11 +18,22 @@
 //       · playerdata → 已在目标目录（Android）则直接跑管线，编辑器路径整目录复制换入后跑管线；
 //       · raw        → CgUpdateUnpacker.PlanFromDir/ApplyFromDir（与 zip 同一份差集/落地规则）
 //                      + 设备端管线（空数据根 = bootstrap，首装即播）。
-//   → 结果页（重启生效提示）→ 清理暂存 zip（Android；PC 上是用户自己的文件，不删）。
+//   → 结果页 → 清理暂存 zip（Android；PC 上是用户自己的文件，不删）。
 //
 // 线程模型：Java 复制本来就异步；解包/解压（25s~分钟级）放工作线程防主线程冻结触发
 // ANR，进度走 volatile 快照轮询；索引重建回主线程。
 // 生效契约 = 重启播放器（apk-player-final.md §4.2 #9：manifest/gallery 都是启动期一次性解析）。
+//
+// 【2026-12-06 设置页「完成并重启」+ 失败重试】
+//   · 设置页入口（continueBoot=false）成功结果页 = 单按钮「完成并重启」：按钮或返回键
+//     都 → 清理暂存包 → RestartApp() 走 Java 独立进程跳板做**进程级重启**（不能只重载
+//     场景，返回键也只关闭会让人以为「更新了没生效」）；
+//     结果页正文不再出现内部存储路径（日志照打），「请重启播放器后生效」收成
+//     「点击后将自动重启并生效」。
+//   · 设置页失败页 = 双按钮「重试 / 返回」：重试置 retryRequested，外层 Run 循环回到
+//     zip/文件夹二选一引导页；返回 = 关闭覆盖层。
+//   · 首次启动入口（continueBoot=true，CgPlayerBootstrap.RunDeviceDataImport）语义不变：
+//     成功页「完成」继续启动、失败页「返回重选」回选择页，都不请求重启。
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -37,15 +48,28 @@ namespace TkfmPlayer
     public static class CgUpdateImportFlow
     {
         public const string TAG = "[pkgimport]";
-        const string IntroText =
+
+        /* 【2026-12-06 面向用户改文案】去掉 bundle / manifest.json / Esc 这类术语：
+         * 用户只需要知道「更新包 = 合并」「完整包 = 替换」「文件夹 = 已解压的数据」。
+         * 手机上没有 Esc 键，统一说「返回键」。probe/冒烟直接引用本常量，避免两处走样。 */
+        public const string IntroText =
             "导入 / 更新游戏数据包\n\n"
             + "选 zip 数据包：\n"
-            + "· 更新包（bundle/剧本等改动文件）→ 合并进现有数据\n"
-            + "· 完整数据包（含 manifest.json 的 playerdata 目录 zip）→ 替换现有数据\n"
+            + "· 游戏更新包（增量）：合并进现有数据\n"
+            + "· 完整数据包：替换现有数据\n"
             + "选文件夹：\n"
-            + "· playerdata 目录（含 manifest.json）→ 替换现有数据\n"
-            + "· 游戏原始数据目录（files/data 等含 *.bundle）→ app 自己解析生成\n\n"
-            + "Esc 取消。";
+            + "· 已解压的数据文件夹：替换现有数据\n"
+            + "· 游戏原始数据目录：app 自己解析生成\n\n"
+            + "按返回键取消。";
+
+        /* 失败页通用建议（2026-12-06）：异常首行常见英文（IOException / zip 等），
+         * 对用户没有可操作性，统一补一段能照做的提示（分行写，避免在括号中间折行）。
+         * 真机、冒烟与出图探针共用本常量。 */
+        public const string FailureAdvice =
+            "\n\n提示：\n"
+            + "· 确认选的是游戏数据包（zip 或数据文件夹）\n"
+            + "· 检查手机存储空间是否充足\n"
+            + "· 更新过程中不要强制关闭应用";
 
         // ---- 工作线程进度快照（主线程只读）。long 不能标 volatile（CS0677），读侧用 Volatile.Read
         static volatile string phase = "";
@@ -53,16 +77,24 @@ namespace TkfmPlayer
         static volatile string lastLog = "";
         static Exception workerError;
         static bool continueBootHint;   // 本次流程是"接着启动"（首次导入）而非"重启后生效"（设置页）
+        static bool retryRequested;     // 设置页失败页点了「重试」→ 外层 Run 循环回引导页
 
         /// <summary>设置页入口。onDone 在所有终态（完成/失败/取消）后回调一次。
         /// skipIntro：首次启动选择页已经说明过一轮，不再弹第二张引导页；
-        /// continueBoot：导入完要接着启动（不是设置页那种"重启后生效"），结果页文案随之改写。</summary>
+        /// continueBoot：导入完要接着启动（不是设置页那种"重启后生效"），结果页文案随之改写。
+        /// 【2026-12-06】设置页失败页点「重试」→ retryRequested=true，本方法重新走一遍
+        /// （重新弹 zip/文件夹二选一引导页）；首次启动入口不在这里重试（由启动流程回选择页）。</summary>
         public static IEnumerator Run(CgData data, Action<string> log, Action onDone = null,
                                       bool skipIntro = false, bool continueBoot = false)
         {
             try
             {
-                yield return RunInner(data, log, skipIntro, continueBoot);
+                do
+                {
+                    retryRequested = false;
+                    yield return RunInner(data, log, skipIntro, continueBoot);
+                    if (continueBoot) yield break;   // 首次启动：失败页「返回重选」交给外层
+                } while (retryRequested);
             }
             finally
             {
@@ -80,7 +112,13 @@ namespace TkfmPlayer
         {
             try
             {
-                yield return RunFolderInner(srcDir, log, continueBoot);
+                do
+                {
+                    retryRequested = false;
+                    yield return RunFolderInner(srcDir, log, continueBoot);
+                    if (continueBoot) yield break;
+                } while (retryRequested);   // 目录源没有引导页，重试=重跑同一目录（设置页选文件夹
+                                            // 入口的重试实际由外层 Run 循环回到二选一页，见 FinishPage）
             }
             finally
             {
@@ -135,7 +173,10 @@ namespace TkfmPlayer
                         AndroidImportUi.BeginProgress("正在读取所选文件夹…");   // 系统选择器已返回：进入进度页，收掉导入说明
                         yield return AndroidDataImporter.WaitForResult(log, AndroidImportUi.SetStatus);
                     }
-                    AndroidImportUi.SetBusy(false);
+                    /* 【2026-12-06】不再在这里 SetBusy(false)：复制结束后还有同步的目录探测/
+                     * 落地派发，按钮提前放回来会出现「看得见、点了没反应」的窗口。
+                     * 后续 RunWorker/RunPipeline 继续藏按钮；失败/结果页 WaitForChoice/
+                     * WaitForIntro 内部会 SetBusy(false)，取消路径直接 Hide。 */
                     if (!string.IsNullOrEmpty(AndroidDataImporter.Error)
                         || AndroidDataImporter.LastState == "error")
                     {
@@ -186,7 +227,8 @@ namespace TkfmPlayer
                 }
                 AndroidImportUi.BeginProgress("正在读取数据包…");     // 系统选择器已返回：进入进度页，收掉导入说明
                 yield return AndroidDataImporter.WaitForResult(log, AndroidImportUi.SetStatus);
-                AndroidImportUi.SetBusy(false);
+                // 【2026-12-06】同 folder 分支：复制完不放回按钮（后面还有同步 Inspect），
+                // 由 RunWorker/结果页接管按钮显隐，避免「点了没反应」。
                 if (AndroidDataImporter.LastState == "error")
                 {
                     // 复制/校验失败（非 zip、读不了、空间不足…）必须给结果页，不能静默关层
@@ -260,8 +302,8 @@ namespace TkfmPlayer
                 // 管线按幂等基线补齐缺的部分（scripts/text/gallery/音频名表/图像）
                 CgPipelineReport fullReport = null;
                 yield return RunPipeline(target, log, v => fullReport = v);
-                yield return FinishPage("完整数据包导入完成\n\n" + target
-                    + "\n\n共 " + System.Threading.Volatile.Read(ref progressLanded) + " 个文件"
+                yield return FinishPage("完整数据包导入完成\n\n共 "
+                    + System.Threading.Volatile.Read(ref progressLanded) + " 个文件"
                     + "\n" + (fullReport?.SummaryLine() ?? "")
                     + "\n\n请重启播放器后生效",
                     log, zipPath, isAndroid);
@@ -377,8 +419,8 @@ namespace TkfmPlayer
                 }
                 CgPipelineReport fullReport = null;
                 yield return RunPipeline(target, log, v => fullReport = v);
-                yield return FinishPage("完整数据导入完成\n\n" + target
-                    + "\n" + (fullReport?.SummaryLine() ?? "")
+                yield return FinishPage("完整数据导入完成\n\n"
+                    + (fullReport?.SummaryLine() ?? "")
                     + "\n\n请重启播放器后生效", log, null, false);
                 yield break;
             }
@@ -459,8 +501,8 @@ namespace TkfmPlayer
             if (staged)
                 yield return RunWorker(() => DeleteStagedRawDir(log), () => "正在清理暂存原始数据…");
 
-            yield return FinishPage("原始数据导入完成\n\n" + target
-                + "\n\n新增 " + result.Added + " · 替换 " + result.Deleted + " · 保留 " + result.Kept
+            yield return FinishPage("原始数据导入完成\n\n新增 " + result.Added
+                + " · 替换 " + result.Deleted + " · 保留 " + result.Kept
                 + "\n" + (pipeReport?.SummaryLine() ?? "")
                 + "\n\n请重启播放器后生效", log, null, false);
         }
@@ -737,23 +779,141 @@ namespace TkfmPlayer
                  + "\n\n请重启播放器后生效";
         }
 
-        /// <summary>终态页（结果/失败）：一个「完成」按钮收尾并清理暂存包。</summary>
+        /// <summary>终态页（2026-12-06 改）：
+        ///  · 设置页成功 → 单按钮「完成并重启」；按钮或返回键都 = 清理暂存包 → 进程级重启；
+        ///  · 设置页失败 → 双按钮「重试 / 返回」，重试置 retryRequested（外层 Run 回到二选一页）；
+        ///  · 首次启动（continueBoot）→ 成功「完成」继续启动 / 失败「返回重选」，绝不请求重启。</summary>
         static IEnumerator FinishPage(string summary, Action<string> log, string stagedZip, bool deleteStaged)
         {
+            bool failed = summary.StartsWith("导入失败", StringComparison.Ordinal);
+            retryRequested = false;
+            if (failed) summary += FailureAdvice;
+
             if (continueBootHint)
+            {
+                // 首次启动：成功后本次启动直接继续（不重启）；失败回选择页让用户重选。
                 summary = summary.Replace("请重启播放器后生效", "正在继续启动…")
                                  .Replace("如内容有变请重启播放器", "正在继续启动…");
-            yield return AndroidImportUi.WaitForIntro(summary, "完成", log);
-            AndroidImportUi.Hide();
-            if (deleteStaged && !string.IsNullOrEmpty(stagedZip))
-            {
-                try
-                {
-                    if (File.Exists(stagedZip)) File.Delete(stagedZip);
-                    log?.Invoke(TAG + " 已清理暂存包");
-                }
-                catch (Exception e) { log?.Invoke(TAG + " 暂存包清理失败（可手动删除）: " + e.Message); }
+                yield return AndroidImportUi.WaitForIntro(summary, failed ? "返回重选" : "完成", log);
+                AndroidImportUi.Hide();
+                CleanupStaged(stagedZip, deleteStaged, log);
+                yield break;
             }
+
+            if (failed)
+            {
+                yield return AndroidImportUi.WaitForChoice(summary, "重试", "返回", log);
+                retryRequested = !AndroidImportUi.LastCancelled && AndroidImportUi.LastChoice == "primary";
+                AndroidImportUi.Hide();
+                CleanupStaged(stagedZip, deleteStaged, log);
+                log(TAG + (retryRequested ? " 用户选择重试：回到导入方式选择页" : " 用户选择返回：关闭导入页"));
+                yield break;
+            }
+
+            // 成功：结果页不展示内部存储路径（日志里照打），重启提示收成一句可操作说明。
+            summary = ScrubInternalPaths(summary)
+                .Replace("请重启播放器后生效", "点击后将自动重启并生效")
+                .Replace("如内容有变请重启播放器", "点击后将自动重启并生效");
+            yield return AndroidImportUi.WaitForIntro(summary, "完成并重启", log);
+            AndroidImportUi.Hide();
+            // 重启前必须先把暂存包清掉：重启后进程就没了，不能再做任何收尾。
+            CleanupStaged(stagedZip, deleteStaged, log);
+            /* 【2026-12-06 口径】按钮与返回键语义一致：都重启生效。页面已写明
+             * 「点击后将自动重启并生效」，返回键若只关闭会让人误以为「更新了没生效」，
+             * 要等下次冷启动 —— 不符合「点完就生效」的预期。 */
+            log(TAG + " 正在重启播放器…");
+            RestartApp();
+        }
+
+        static void CleanupStaged(string stagedZip, bool deleteStaged, Action<string> log)
+        {
+            if (!deleteStaged || string.IsNullOrEmpty(stagedZip)) return;
+            try
+            {
+                if (File.Exists(stagedZip)) File.Delete(stagedZip);
+                log?.Invoke(TAG + " 已清理暂存包");
+            }
+            catch (Exception e) { log?.Invoke(TAG + " 暂存包清理失败（可手动删除）: " + e.Message); }
+        }
+
+        /// <summary>结果页面向用户：丢掉含内部存储路径的行（日志里照打原文）。
+        /// 当前成功页文案已不带路径，这里是二次兜底（改文案时误加也不会漏给用户）。</summary>
+        public static string ScrubInternalPaths(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return s;
+            // 设备内部：/data/user/0/<pkg>/files、/data/data/<pkg>、外置 /storage/emulated/0/Android/...
+            string[] markers = { "/data/user/0/", "/data/data/", "/storage/emulated/", "/storage/self/" };
+            var kept = new List<string>();
+            foreach (var line in s.Split('\n'))
+            {
+                bool internalPath = false;
+                foreach (var m in markers)
+                    if (line.IndexOf(m, StringComparison.Ordinal) >= 0) { internalPath = true; break; }
+                if (!internalPath) kept.Add(line);
+            }
+            string outp = string.Join("\n", kept);
+            while (outp.Contains("\n\n\n")) outp = outp.Replace("\n\n\n", "\n\n");
+            return outp.TrimEnd();
+        }
+
+        // ================================================================ 重启
+
+        /// <summary>本进程是否已请求重启（Editor/非 Android 只置位不退出，供冒烟断言）。</summary>
+        public static bool RestartRequestedForTest { get; private set; }
+
+        /// <summary>设置页失败页是否点了「重试」（外层 Run 循环据此回到引导页）。</summary>
+        public static bool RetryRequestedForTest => retryRequested;
+
+        /// <summary>冒烟用：清掉上一次的重启/重试请求。</summary>
+        public static void ResetRestartAndRetryForTest()
+        {
+            RestartRequestedForTest = false;
+            retryRequested = false;
+        }
+
+        /// <summary>
+        /// 进程级重启（2026-12-06，独立进程跳板版）：manifest/gallery 等都是启动期一次性解析，
+        /// 只重载场景不生效。Android 走 Java 跳板 TkfmRestartActivity（ProcessPhoenix 模式）：
+        /// 跳板跑在独立进程 :restart，restart() 只以 NEW_TASK 起它（不 CLEAR_TASK —— 否则
+        /// UnityPlayerActivity 被 destroy 时 Unity 会 kill 主进程，跳板来不及起来），
+        /// 跳板 onCreate 里杀主进程 → 等 /proc/<pid> 消失 → 起 launcher Intent(CLEAR_TASK) 冷启动。
+        /// 编辑器/其它平台只打日志 + 置 RestartRequestedForTest，绝不真的退出编辑器。
+        /// </summary>
+        public static void RestartApp()
+        {
+            RestartRequestedForTest = true;
+#if UNITY_ANDROID && !UNITY_EDITOR
+            try
+            {
+                using (var player = new AndroidJavaClass("com.unity3d.player.UnityPlayer"))
+                using (var activity = player.GetStatic<AndroidJavaObject>("currentActivity"))
+                {
+                    if (activity == null)
+                    {
+                        Debug.LogError(TAG + " 重启失败：currentActivity 为空（请手动重开播放器）");
+                        return;
+                    }
+                    using (var restart = new AndroidJavaClass("com.tkfm.cgplayer.TkfmRestartActivity"))
+                        restart.CallStatic("restart", activity);
+                }
+                Debug.Log(TAG + " 已请求进程级重启（TkfmRestartActivity）");
+            }
+            catch (Exception e)
+            {
+                Debug.LogError(TAG + " 重启失败（请手动重开播放器）: " + e);
+            }
+#else
+            Debug.Log(TAG + " 编辑器/非 Android 平台：跳过真实重启（RestartRequestedForTest=true）");
+#endif
+        }
+
+        /// <summary>冒烟专用：把结果/失败页按真机口径走一遍（Editor 下重启只置位）。
+        /// 不重启进程，调用方手动泵协程 + 点按钮（或 AndroidImportUi.InjectCancelForTest
+        /// 模拟返回键）。</summary>
+        public static IEnumerator FinishPageForTest(string summary, Action<string> log, bool continueBoot = false)
+        {
+            continueBootHint = continueBoot;
+            yield return FinishPage(summary, log, null, false);
         }
 
         static IEnumerator RunWorker(Action work, Func<string> status)

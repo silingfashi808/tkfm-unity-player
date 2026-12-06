@@ -653,6 +653,17 @@ namespace TkfmPlayer
         {
             LastInputBranchForTest = "";
 
+            /* ⓪ 导入/更新覆盖层（sortingOrder=10000）在前台：输入整体吞掉，尤其 Android
+             * 返回键（=Esc）不能漏到下面的首页分支 —— 否则工作线程忙时按返回会把设置子页
+             * 关掉（CancelSettings）或弹「是否退出播放器」，流程看起来像卡住/被中断。
+             * Esc 的语义由覆盖层自己处理（WaitForChoice/WaitForIntro 循环里各自查询；
+             * GetKeyDown 同一帧可被多处读到，不影响取消动作）。【2026-12-06】*/
+            if (AndroidImportUi.Visible)
+            {
+                LastInputBranchForTest = "import-overlay";
+                return true;
+            }
+
             // ① 首页退出确认弹窗打开：整体吞输入，只留 Esc = 取消（不退出）。
             //    必须排在最前面：优先于 SKIP 冻结、优先于 Loading.Visible、优先于首页的其它分支。
             if (exitConfirm != null && exitConfirm.Visible)
