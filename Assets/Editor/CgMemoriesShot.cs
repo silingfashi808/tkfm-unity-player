@@ -70,6 +70,20 @@ public static class CgMemoriesShot
             var tbs = ui.TitleBarSize;
             Check("title-bar", Near(tbs.y, 122) && tbs.x > canvasW - 4f, tbs);
             Check("title-bar-center", Near(ui.TitleBarCenterFromTop.y, 440), ui.TitleBarCenterFromTop);
+            /* 【2026-12-06 任务 C】页头统一到 720×1600 口径后，回忆页（K=1）的页头几何
+             * 必须与 CgPageChrome 常量完全对齐（三页返回键/标题条/页签同一真值）。 */
+            Check("chrome-720-back",
+                  Mathf.Abs(ui.BackButtonSizeCanvas.x * CgPageChrome.K - CgPageChrome.CanvasBackW) < 0.05f
+                  && Mathf.Abs(ui.BackButtonSizeCanvas.y * CgPageChrome.K - CgPageChrome.CanvasBackH) < 0.05f
+                  && Mathf.Abs(ui.BackCenterFromTop * CgPageChrome.K - CgPageChrome.CanvasBackCenterY) < 0.05f
+                  && Mathf.Abs(ui.BackLeft * CgPageChrome.K - CgPageChrome.BackX * CgPageChrome.K) < 0.05f,
+                  $"{ui.BackButtonSizeCanvas}×K center={ui.BackCenterFromTop:F2} left={ui.BackLeft:F2}");
+            Check("chrome-720-title",
+                  Mathf.Abs(ui.TitleBarCenterFromTop.y * CgPageChrome.K - CgPageChrome.CanvasTitleCenterY) < 0.05f,
+                  ui.TitleBarCenterFromTop.y * CgPageChrome.K);
+            Check("chrome-720-tab",
+                  Mathf.Abs(ui.TabCenterFromTop(0).y * CgPageChrome.K - CgPageChrome.CanvasTabCenterY) < 0.05f,
+                  ui.TabCenterFromTop(0).y * CgPageChrome.K);
             var ls = ui.ListSize;
             Check("list-size", Near(ls.x, 1242) && Near(ls.y, 1858), ls);
             Check("list-center", Near(ui.ListCenterFromTop.y, 1294 + 115), ui.ListCenterFromTop);
@@ -86,6 +100,23 @@ public static class CgMemoriesShot
                   ui.RowForTest(0) != null ? ui.RowForTest(0).rect.size : Vector2.zero);
             Check("main-white-plates", st.whiteFrac > 0.03f, st.whiteFrac);
             UnityEngine.Object.DestroyImmediate(tex);
+
+            /* ---- 任务 B2：背景 Effect（Glass 大光片 / Dust 小碎片 / Ball 光球）
+             * 三个固定时间点出图；每次先推进到三组都可见（Glass/Dust 只在寿命前 28.6% 可见）。 */
+            for (int i = 0; i < 3; i++)
+            {
+                AdvanceFxUntilVisible(ui);
+                Canvas.ForceUpdateCanvases();
+                tex = Capture(canvas, cam, 720, 1600);
+                WritePng(tex, Path.Combine(shotDir, $"fx_{i}.png"));
+                Debug.Log($"[memories-shot] fx{i} glass={ui.FxVisibleCount(0)} "
+                          + $"dust={ui.FxVisibleCount(1)} ball={ui.FxVisibleCount(2)}");
+                UnityEngine.Object.DestroyImmediate(tex);
+                ui.FxAdvanceForTest(0.63f + i * 0.21f);
+            }
+            Check("fx-frame-groups",
+                  ui.FxVisibleCount(0) > 0 && ui.FxVisibleCount(1) > 0 && ui.FxVisibleCount(2) > 0,
+                  $"glass={ui.FxVisibleCount(0)} dust={ui.FxVisibleCount(1)} ball={ui.FxVisibleCount(2)}");
 
             ui.ShowChapterForTest(1);
             ui.ForceLayoutForTest();
@@ -116,6 +147,13 @@ public static class CgMemoriesShot
             WritePng(tex, Path.Combine(shotDir, "list_event.png"));
             st = Stats(tex);
             Check("event-banners-color", st.colorFrac > 0.15f, st.colorFrac);
+            UnityEngine.Object.DestroyImmediate(tex);
+
+            // 与游戏活动回忆截图同视角的对比帧（活动 banner + 背景粒子）
+            AdvanceFxUntilVisible(ui);
+            Canvas.ForceUpdateCanvases();
+            tex = Capture(canvas, cam, 720, 1600);
+            WritePng(tex, Path.Combine(shotDir, "fx_event.png"));
             UnityEngine.Object.DestroyImmediate(tex);
 
             ui.ShowEventForTest(0);
@@ -268,5 +306,14 @@ public static class CgMemoriesShot
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path));
         File.WriteAllBytes(path, tex.EncodeToPNG());
+    }
+
+    /// <summary>推进背景 Effect 直到 Glass/Dust/Ball 三组同时可见（最多 20s 模拟时间）。</summary>
+    static void AdvanceFxUntilVisible(CgMemoriesUi ui)
+    {
+        int guard = 0;
+        while ((ui.FxVisibleCount(0) == 0 || ui.FxVisibleCount(1) == 0 || ui.FxVisibleCount(2) == 0)
+               && guard++ < 400)
+            ui.FxAdvanceForTest(0.05f);
     }
 }

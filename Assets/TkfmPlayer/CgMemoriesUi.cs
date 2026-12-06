@@ -20,6 +20,16 @@
 // 素材：memories/ui/*.png + memories/ui/ui.json（真实 Sprite.m_Border）；banner/esNNN.png
 // 播放：OnPlayRequested → CgPlayerBootstrap.PlayStoryPlaylist（loading → 预载 → StartScript）
 // 层级：Canvas sortingOrder=1150（首页 1100 之上、设置弹窗 1200 之下）。
+//
+// 【2026-12-06 B1 素材兜底】根因：素材原先只从数据根读，而种子只在导入/更新管线里落地 ——
+// 只升级 APK 不重新导入时，版式（代码）生效但素材（数据根）仍是旧版，新增种子（bg_raw/
+// ui.json/banner_back2）永远进不来。现改为数据根优先、APK 内置种子兜底：
+//   · UI 素材：memories/ui → Resources/UiSeed/memories_ui → gallery/ui|ui → UiSeed/gallery_ui|ui
+//   · banner：memories/banner → Resources/MemoriesSeed/banner
+//   · ui.json：数据根 memories/ui/ui.json → Resources/UiSeed/memories_ui/ui.json
+//   · memories.json：数据根根级 → Resources/MemoriesSeed/memories.json
+// 素材解析抽成 public static ResolveUiSprite/ResolveBannerSprite（静态缓存 + ReleaseResolvedSprites），
+// 后续图鉴页可复用同款返回键/标题条/页签素材。
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -67,6 +77,8 @@ namespace TkfmPlayer
         public string RowLabel(int i) => i >= 0 && i < rowLabels.Count ? rowLabels[i] : "";
         public string LastError { get; private set; }
         public bool Loaded => chapters.Count > 0 || events.Count > 0;
+        /// <summary>ui.json 解析到的素材条目数（0 = 数据根与内置种子都没有；冒烟断言用）。</summary>
+        public int UiManifestCount => uiManifest.Count;
         public Vector2 CanvasReference => new Vector2(DesignW, DesignH);
         public Vector2 TitleBarSize => titleBarRt != null ? titleBarRt.rect.size : Vector2.zero;
         public Vector2 TitleBarCenterFromTop => titleBarRt != null
@@ -82,6 +94,10 @@ namespace TkfmPlayer
                           -tabBtn[i].GetComponent<RectTransform>().anchoredPosition.y)
             : Vector2.zero;
         public Vector2 BackButtonSize => new Vector2(BackW, BackH);
+        public Vector2 BackButtonSizeCanvas => backGo != null ? ((RectTransform)backGo.transform).sizeDelta : Vector2.zero;
+        public float BackCenterFromTop => backGo != null
+            ? -((RectTransform)backGo.transform).anchoredPosition.y : -1f;
+        public float BackLeft => backGo != null ? ((RectTransform)backGo.transform).anchoredPosition.x : 0f;
         public Vector2 ScrollTrackSize => scrollTrackRt != null ? scrollTrackRt.rect.size : Vector2.zero;
         public Vector2 ScrollHandleSize => scrollHandleRt != null ? scrollHandleRt.rect.size : Vector2.zero;
         public RectTransform RowForTest(int i) => contentRt != null && i >= 0 && i < contentRt.childCount
@@ -135,18 +151,22 @@ namespace TkfmPlayer
         bool hasRawBg;
         Vector2 bannerItemSize, subItemSize;
 
-        /* 背景飘浮光点（≈ UI_Memories/ImgBG/Effect 的 Sparkle 粒子）：
-         * 游戏是 ParticleSystem（Ball_Blur_02 / Dust_001，寿命 2~7s、速率 1~4/s）；
-         * UI 层这里用 9 个软光球 Image 做上浮 + 横向漂移 + 透明度呼吸，观感等价。 */
-        sealed class Sparkle
-        {
-            public RectTransform rt;
-            public Image img;
-            public Vector2 baseUv;
-            public float speed, phase, drift;
-        }
-        readonly List<Sparkle> sparkles = new List<Sparkle>();
-        float sparkleClock;
+        /* 背景动态粒子（2026-12-06 任务 B2）：三组 uGUI 复刻 Effect（Glass/Dust/Ball），
+         * 实现在 CgMemoriesFx（池化 RawImage + 固定随机种子 + prewarm）。 */
+        CgMemoriesFx fx;
+        /// <summary>粒子单位 → 画布 px（推断值，见 CgMemoriesFx 文件头；出图/微调用）。</summary>
+        public const float FxUnit = CgMemoriesFx.FxUnit;
+        public bool FxGlassAdditive => fx != null && fx.GlassAdditive;
+        public int FxActiveCount(int group) => fx != null ? fx.ActiveCount(group) : 0;
+        public int FxVisibleCount(int group) => fx != null ? fx.VisibleCount(group) : 0;
+        public Vector2 FxSizeRange(int group) => fx != null ? fx.SizeRange(group) : Vector2.zero;
+        public int FxDustFrame(int i) => fx != null ? fx.FrameOf(1, i) : -1;
+        public float FxDustRotRate(int i) => fx != null ? fx.RotRateOf(1, i) : 0f;
+        public List<int> FxDustFrames() => fx != null ? fx.Frames(1) : new List<int>();
+        public List<float> FxDustRotRates() => fx != null ? fx.RotRates(1) : new List<float>();
+        public float FxGlassAlphaAt(float t) => CgMemoriesFx.GlassAlpha(t);
+        public float FxSparkleHdrAt(float t) => CgMemoriesFx.SparkleHdr(t);
+        public void FxAdvanceForTest(float seconds) => fx?.Advance(seconds);
 
         // 数据
         sealed class StageRow { public int id; public string no, name; public List<string> scripts = new List<string>(); }
@@ -162,12 +182,17 @@ namespace TkfmPlayer
 
         readonly List<ChapterRow> chapters = new List<ChapterRow>();
         readonly List<EventRow> events = new List<EventRow>();
-        readonly Dictionary<string, Sprite> spriteCache = new Dictionary<string, Sprite>();
-        readonly List<Texture2D> texCache = new List<Texture2D>();
+        /* 【2026-12-06 B1】素材改为「数据根优先 + APK 内置种子兜底」的**静态缓存**：
+         * 只装新 APK、不重新导入时，数据根里的 memories/ui 仍是旧版（甚至没有 bg_raw/
+         * ui.json），消费端必须自己回退 Resources/UiSeed/memories_ui、MemoriesSeed。
+         * 静态缓存供后续图鉴页复用同款返回键/标题条/页签素材；释放走 ReleaseResolvedSprites()。 */
+        static readonly Dictionary<string, Sprite> sharedSprites = new Dictionary<string, Sprite>();
+        static readonly List<Texture2D> sharedTextures = new List<Texture2D>();
         readonly List<string> rowLabels = new List<string>();
         int rowCount;
         int selChapter = -1, selEvent = -1;
         string resRoot;
+        List<string> rootsCache;
 
         // ui.json（真实九宫格 border / 素材尺寸）
         sealed class UiSpriteInfo { public string file; public Vector4 border; public int w, h; }
@@ -201,16 +226,55 @@ namespace TkfmPlayer
         void LoadData()
         {
             resRoot = null;
-            foreach (var r in new[] { data != null ? data.webPublic : null,
-                                      data != null ? data.dataRoot : null })
+            rootsCache = null;
+            foreach (var r in DataRoots())
             {
                 if (string.IsNullOrEmpty(r)) continue;
                 if (File.Exists(Path.Combine(r, "memories.json"))) { resRoot = r; break; }
             }
-            if (resRoot == null) { LastError = "缺少 memories.json"; Debug.LogWarning("[TKFM] [memories] 缺 memories.json"); return; }
+            // 种子兜底时也给 banner/ui 一个根（DataRoots 里 webPublic/dataRoot 的顺序）
+            if (resRoot == null && DataRoots().Count > 0) resRoot = DataRoots()[0];
+
+            string diskText = null;
+            if (resRoot != null)
+            {
+                string p = Path.Combine(resRoot, "memories.json");
+                try { if (File.Exists(p)) diskText = File.ReadAllText(p); }
+                catch (Exception e) { Debug.LogWarning("[TKFM] [memories] 读取 memories.json 失败: " + e.Message); }
+            }
+            if (diskText != null && ParseMemoriesJson(diskText, resRoot)) return;
+
+            /* 【2026-12-06 B1】数据根缺 memories.json（或解析失败）→ 回退 APK 内置种子。
+             * 场景：只升级 APK、不重新导入/更新的老数据根；种子只在导入管线落地，永远进不来。 */
+            var seed = Resources.Load<TextAsset>("MemoriesSeed/memories.json");
+            if (seed != null && ParseMemoriesJson(seed.text, "内置种子 MemoriesSeed/memories.json"))
+            {
+                Debug.Log("[TKFM] [memories] memories.json 回退内置种子");
+                return;
+            }
+            LastError = "缺少 memories.json";
+            Debug.LogWarning("[TKFM] [memories] 缺 memories.json（数据根与内置种子都没有）");
+        }
+
+        /// <summary>数据根候选（webPublic → dataRoot → resRoot，去重）。也供静态素材解析使用。</summary>
+        List<string> DataRoots()
+        {
+            if (rootsCache != null) return rootsCache;
+            var roots = new List<string>();
+            void Add(string r) { if (!string.IsNullOrEmpty(r) && !roots.Contains(r)) roots.Add(r); }
+            if (data != null) { Add(data.webPublic); Add(data.dataRoot); }
+            Add(resRoot);
+            rootsCache = roots;
+            return roots;
+        }
+
+        bool ParseMemoriesJson(string text, string source)
+        {
             try
             {
-                var jo = JObject.Parse(File.ReadAllText(Path.Combine(resRoot, "memories.json")));
+                chapters.Clear();
+                events.Clear();
+                var jo = JObject.Parse(text);
                 foreach (var c in jo["chapters"] as JArray ?? new JArray())
                 {
                     var ch = new ChapterRow
@@ -263,13 +327,27 @@ namespace TkfmPlayer
                     }
                     if (ev.subs.Count > 0) events.Add(ev);
                 }
-                Debug.Log($"[TKFM] [memories] {chapters.Count} 章 / {events.Count} 活动 root={resRoot}");
+                Debug.Log($"[TKFM] [memories] {chapters.Count} 章 / {events.Count} 活动 root={source}");
+                return true;
             }
             catch (Exception e)
             {
                 LastError = "memories.json 解析失败: " + e.Message;
-                Debug.LogWarning("[TKFM] [memories] " + LastError);
+                Debug.LogWarning("[TKFM] [memories] " + LastError + " <- " + source);
+                return false;
             }
+        }
+
+        /// <summary>测试/诊断：按「数据根优先、内置种子兜底」取 memories.json 文本；都没有返回 null。</summary>
+        public static string ReadMemoriesJson(string dataRoot)
+        {
+            if (!string.IsNullOrEmpty(dataRoot))
+            {
+                string p = Path.Combine(dataRoot, "memories.json");
+                try { if (File.Exists(p)) return File.ReadAllText(p); } catch { }
+            }
+            var seed = Resources.Load<TextAsset>("MemoriesSeed/memories.json");
+            return seed != null ? seed.text : null;
         }
 
         bool ScriptExists(string sid)
@@ -282,11 +360,7 @@ namespace TkfmPlayer
         void LoadUiManifest()
         {
             uiManifest.Clear();
-            var roots = new List<string>();
-            if (!string.IsNullOrEmpty(resRoot)) roots.Add(resRoot);
-            if (data != null && !string.IsNullOrEmpty(data.dataRoot) && data.dataRoot != resRoot) roots.Add(data.dataRoot);
-            if (data != null && !string.IsNullOrEmpty(data.webPublic) && data.webPublic != resRoot) roots.Add(data.webPublic);
-            foreach (var r in roots)
+            foreach (var r in DataRoots())
             {
                 foreach (var p in new[] { Path.Combine(r, "memories", "ui", "ui.json"),
                                           Path.Combine(r, "memories", "ui.json") })
@@ -294,31 +368,42 @@ namespace TkfmPlayer
                     if (!File.Exists(p)) continue;
                     try
                     {
-                        var jo = JObject.Parse(File.ReadAllText(p));
-                        var sprites = jo["sprites"] as JObject;
-                        var borders = jo["borders"] as JObject;
-                        if (sprites != null)
-                        {
-                            foreach (var kv in sprites)
-                            {
-                                var info = new UiSpriteInfo
-                                {
-                                    file = (string)kv.Value["file"] ?? (kv.Key + ".png"),
-                                    w = (int?)kv.Value["w"] ?? 0,
-                                    h = (int?)kv.Value["h"] ?? 0,
-                                };
-                                var b = borders != null ? borders[kv.Key] as JArray : null;
-                                if (b != null && b.Count >= 4)
-                                    info.border = new Vector4((float)b[0], (float)b[1], (float)b[2], (float)b[3]);
-                                uiManifest[kv.Key] = info;
-                            }
-                        }
-                        Debug.Log($"[TKFM] [memories] ui.json {uiManifest.Count} 项 <- {p}");
-                        return;
+                        if (ParseUiManifest(File.ReadAllText(p), p)) return;
                     }
                     catch (Exception e) { Debug.LogWarning("[TKFM] [memories] ui.json 解析失败 " + p + ": " + e.Message); }
                 }
             }
+            /* 【2026-12-06 B1】数据根没有 ui.json → 回退 APK 内置种子。老数据根（12-03 批次）
+             * 从来没有 ui.json，九宫格 border 只能走调用方代码缺省；新素材（banner_back2 等）
+             * 的 border 也拿不到。种子兜底后只升 APK 也能拿到真值 border。 */
+            var seed = Resources.Load<TextAsset>("UiSeed/memories_ui/ui.json");
+            if (seed != null && ParseUiManifest(seed.text, "内置种子 UiSeed/memories_ui/ui.json")) return;
+            Debug.LogWarning("[TKFM] [memories] 没有 ui.json（数据根与内置种子均缺），九宫格 border 走代码缺省");
+        }
+
+        bool ParseUiManifest(string json, string source)
+        {
+            var jo = JObject.Parse(json);
+            var sprites = jo["sprites"] as JObject;
+            var borders = jo["borders"] as JObject;
+            if (sprites != null)
+            {
+                foreach (var kv in sprites)
+                {
+                    var info = new UiSpriteInfo
+                    {
+                        file = (string)kv.Value["file"] ?? (kv.Key + ".png"),
+                        w = (int?)kv.Value["w"] ?? 0,
+                        h = (int?)kv.Value["h"] ?? 0,
+                    };
+                    var b = borders != null ? borders[kv.Key] as JArray : null;
+                    if (b != null && b.Count >= 4)
+                        info.border = new Vector4((float)b[0], (float)b[1], (float)b[2], (float)b[3]);
+                    uiManifest[kv.Key] = info;
+                }
+            }
+            Debug.Log($"[TKFM] [memories] ui.json {uiManifest.Count} 项 <- {source}");
+            return true;
         }
 
         // ================================================================ UI 构建
@@ -345,7 +430,7 @@ namespace TkfmPlayer
 
             /* Background：ImgBG 1680×2688 原图拉伸（UITexture 真值），Shadow 径向暗角，
              * Back 顶部 350 高压暗。bg.png 是旧版"整屏均匀压暗"的合成图（错），
-             * 新数据根有 bg_raw.png（1024×2048 原图）才按游戏三层叠；没有则退回旧图且不加暗角。 */
+             * 有 bg_raw.png（数据根或 APK 内置种子兜底）才按游戏三层叠；没有则退回旧图且不加暗角。 */
             var bgRaw = UiSprite("bg_raw", "bg.png", Vector4.zero);
             var bgSp = bgRaw != null ? bgRaw : UiSprite("bg", null, Vector4.zero);
             hasRawBg = bgRaw != null;
@@ -359,7 +444,7 @@ namespace TkfmPlayer
             bgImg.type = Image.Type.Simple;
             bgImg.raycastTarget = true;
 
-            BuildSparkles(bgGo.transform);
+            BuildEffect(bgGo.transform);
 
             if (hasRawBg)
             {
@@ -390,41 +475,22 @@ namespace TkfmPlayer
             topImg.raycastTarget = false;
 
             // 返回键（UIbtn_043 自带箭头；-13,-168 是 prefab 真值，左缘故意出屏一点）
-            backGo = MakeImage("BtnBack", rootGo.transform,
-                               UiSprite("btn_back", "btn_back.png", Vector4.zero),
-                               Color.white, new Vector2(BackW, BackH),
-                               new Vector2(0, 1), new Vector2(0, 1), new Vector2(0, 0.5f),
-                               new Vector2(BackX, BackY), PressBack);
+            // 【2026-12-06 任务 C】几何/素材走共享页头构件（K=1 = 回忆页设计帧原值）。
+            backGo = CgPageChrome.BuildBackButton(rootGo.transform,
+                                                  UiSprite("btn_back", "btn_back.png", Vector4.zero),
+                                                  1f, PressBack, "BtnBack");
 
             // 页签：主线 / 活动（游戏是 调教/活动；选中态 Now 组 = 下划线+纹章+箭头+铭牌）
             BuildTab(0, "主线", -TabDX);
             BuildTab(1, "活动", TabDX);
 
             // 标题条 EventTitle：全宽 122 高，中心距顶 440；同图叠加 α0.5
-            var tbGo = Panel("TitleBar", rootGo.transform, Color.white);
+            // 【2026-12-06 任务 C】走共享页头构件（K=1），几何/字号/9-slice 乘数与旧实现一致。
+            var tbGo = CgPageChrome.BuildTitleBand(
+                rootGo.transform,
+                UiSprite("title_bg", "ui_bak_panel.png", new Vector4(35, 35, 35, 35)),
+                font, 1f, "主线回忆", out titleText);
             titleBarRt = (RectTransform)tbGo.transform;
-            titleBarRt.anchorMin = new Vector2(0, 1); titleBarRt.anchorMax = new Vector2(1, 1);
-            titleBarRt.pivot = new Vector2(0.5f, 0.5f);
-            titleBarRt.sizeDelta = new Vector2(0, TitleBarH);
-            titleBarRt.anchoredPosition = new Vector2(0, -TitleBarYFromTop);
-            var tbImg = tbGo.GetComponent<Image>();
-            tbImg.sprite = UiSprite("title_bg", "ui_bak_panel.png", new Vector4(35, 35, 35, 35));
-            tbImg.type = Image.Type.Sliced;
-            tbImg.pixelsPerUnitMultiplier = 100f;
-            tbImg.raycastTarget = false;
-            var tbInnerGo = Panel("Sprite", tbGo.transform, new Color(1, 1, 1, 0.5f));
-            Stretch((RectTransform)tbInnerGo.transform);
-            var tbInner = tbInnerGo.GetComponent<Image>();
-            tbInner.sprite = tbImg.sprite;
-            tbInner.type = Image.Type.Sliced;
-            tbInner.pixelsPerUnitMultiplier = 100f;
-            tbInner.raycastTarget = false;
-
-            titleText = NewText("TitleText", tbGo.transform, font, TitleFont, TitleColor, TextAnchor.MiddleCenter);
-            Anchor((RectTransform)titleText.transform, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f),
-                   new Vector2(0.5f, 0.5f), new Vector2(1000, 80), Vector2.zero);
-            titleText.horizontalOverflow = HorizontalWrapMode.Wrap;
-            titleText.text = "主线回忆";
 
             // 列表 GrpEventMain/Sub：1242×1858 @ (0,-115)
             BuildList();
@@ -462,42 +528,15 @@ namespace TkfmPlayer
             backGo.GetComponent<Image>().raycastTarget = false;
             tabBackStrip[idx] = backGo.GetComponent<Image>();
 
-            // Now 组（只有选中页签显示）
-            var nowGo = new GameObject("Now", typeof(RectTransform));
-            nowGo.transform.SetParent(go.transform, false);
-            var nowRt = (RectTransform)nowGo.transform;
-            nowRt.anchorMin = new Vector2(0, 0); nowRt.anchorMax = new Vector2(1, 0);
-            nowRt.pivot = new Vector2(0.5f, 0);
-            nowRt.sizeDelta = new Vector2(0, 6);
-            nowRt.anchoredPosition = Vector2.zero;
+            // Now 组（只有选中页签显示）——【2026-12-06 任务 C】共享页头构件（K=1）：
+            // 6 亮线 + UIicon_023 纹章 + UIbtn_012 箭头（Z 90°）+ UIBak_036 紫铭牌。
+            var nowGo = CgPageChrome.BuildTabNowDecor(
+                rt,
+                UiSprite("tab_icon", "ui_bak_panel.png", Vector4.zero),
+                UiSprite("tab_up", "ui_bak_panel.png", Vector4.zero),
+                UiSprite("tab_title", "ui_bak_panel.png", Vector4.zero),
+                1f, TabW, idx == 0 ? 295f : 309f);
             tabNow[idx] = nowGo;
-
-            var lineGo = Panel("Line", nowGo.transform, Color.white);
-            Stretch((RectTransform)lineGo.transform);
-            lineGo.GetComponent<Image>().raycastTarget = false;
-
-            var iconGo = NewImage("Icon", nowGo.transform,
-                                  UiSprite("tab_icon", "ui_bak_panel.png", Vector4.zero),
-                                  TabIconColor, new Vector2(129, 122),
-                                  new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f),
-                                  new Vector2(0, 71));
-            iconGo.GetComponent<Image>().raycastTarget = false;
-
-            var upGo = NewImage("Up", nowGo.transform,
-                                UiSprite("tab_up", "ui_bak_panel.png", Vector4.zero),
-                                Color.white, new Vector2(36, 44),
-                                new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f),
-                                new Vector2(0, 7.66f));
-            upGo.GetComponent<Image>().raycastTarget = false;
-            // prefab 的 Now/Up 本地旋转 = (0,0,0.7071,0.7071) = Z 轴 90°：右向箭头转成向上
-            upGo.transform.localRotation = Quaternion.Euler(0, 0, 90);
-
-            var plaqueGo = NewImage("Title", nowGo.transform,
-                                    UiSprite("tab_title", "ui_bak_panel.png", Vector4.zero),
-                                    TabTitleColor, new Vector2(idx == 0 ? 295f : 309f, 100f),
-                                    new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f),
-                                    new Vector2(0, 61));
-            plaqueGo.GetComponent<Image>().raycastTarget = false;
 
             var t = NewText("Text", go.transform, font, TabFont, Color.white, TextAnchor.MiddleCenter);
             Anchor((RectTransform)t.transform, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f),
@@ -569,61 +608,27 @@ namespace TkfmPlayer
             ho.effectDistance = new Vector2(1, -1);
         }
 
-        /// <summary>背景飘浮光点（资源 = memories/ui/sparkle_soft.png）。</summary>
-        void BuildSparkles(Transform parent)
+        /// <summary>背景 Effect 三组粒子（真值见 CgMemoriesFx 文件头）。</summary>
+        void BuildEffect(Transform parent)
         {
-            var sp = UiSprite("sparkle_soft", null, Vector4.zero);
-            if (sp == null || parent == null) return;
-            var rnd = new System.Random(20261204);
-            for (int i = 0; i < 9; i++)
-            {
-                var go = new GameObject("Sparkle" + i, typeof(RectTransform), typeof(Image));
-                go.transform.SetParent(parent, false);
-                var rt = (RectTransform)go.transform;
-                float ux = 0.06f + (float)rnd.NextDouble() * 0.88f;
-                float uy = 0.06f + (float)rnd.NextDouble() * 0.88f;
-                rt.anchorMin = rt.anchorMax = new Vector2(ux, uy);
-                rt.pivot = new Vector2(0.5f, 0.5f);
-                float size = 16f + (float)rnd.NextDouble() * 34f;
-                rt.sizeDelta = new Vector2(size, size);
-                var img = go.GetComponent<Image>();
-                img.sprite = sp;
-                img.raycastTarget = false;
-                img.color = new Color(0.92f, 0.95f, 1f, 0.28f + (float)rnd.NextDouble() * 0.3f);
-                sparkles.Add(new Sparkle
-                {
-                    rt = rt, img = img, baseUv = new Vector2(ux, uy),
-                    speed = 0.010f + (float)rnd.NextDouble() * 0.018f,
-                    phase = (float)rnd.NextDouble() * 6.283f,
-                    drift = 4f + (float)rnd.NextDouble() * 9f,
-                });
-            }
+            var glass = UiSprite("Glass__Ef_gradient2_alpha", null, Vector4.zero);
+            var dust = UiSprite("Sparkle1__Dust_001_alpha", null, Vector4.zero);
+            var ball = UiSprite("Sparkle__Ball_Blur_02", null, Vector4.zero);
+            fx = new CgMemoriesFx(parent, glass, dust, ball);
+        }
+
+        void OnDestroy()
+        {
+            fx?.Dispose();
+            fx = null;
         }
 
         void Update()
         {
             if (!Visible) return;
-            TickSparkles();
+            fx?.Advance(Time.unscaledDeltaTime);   // 背景 Effect（页面隐藏时随 Visible 暂停）
             TickScrollHandle();
             ApplyPendingScroll();
-        }
-
-        void TickSparkles()
-        {
-            if (sparkles.Count == 0) return;
-            sparkleClock += Time.unscaledDeltaTime;
-            for (int i = 0; i < sparkles.Count; i++)
-            {
-                var s = sparkles[i];
-                if (s.rt == null) continue;
-                float uy = Mathf.Repeat(s.baseUv.y + sparkleClock * s.speed, 1f);
-                float ux = s.baseUv.x + Mathf.Sin(sparkleClock * 0.35f + s.phase) * (s.drift / 1000f);
-                s.rt.anchorMin = s.rt.anchorMax = new Vector2(
-                    Mathf.Clamp01(ux), 0.04f + uy * 0.92f);
-                var c = s.img.color;
-                c.a = 0.18f + 0.30f * (0.5f + 0.5f * Mathf.Sin(sparkleClock * 0.8f + s.phase * 1.7f));
-                s.img.color = c;
-            }
         }
 
         void TickScrollHandle()
@@ -920,65 +925,121 @@ namespace TkfmPlayer
         // ================================================================ 素材
         Sprite UiSprite(string key, string fallbackFile, Vector4 fallbackBorder)
         {
-            string ck = "ui:" + key;
-            Sprite sp;
-            if (spriteCache.TryGetValue(ck, out sp)) return sp;
             UiSpriteInfo info;
             uiManifest.TryGetValue(key, out info);
             var border = info != null ? info.border : fallbackBorder;
-            var cands = new List<string>();
-            if (resRoot != null) cands.Add(Path.Combine(resRoot, "memories", "ui", key + ".png"));
-            foreach (var r in new[] { resRoot, data != null ? data.dataRoot : null, data != null ? data.webPublic : null })
+            return ResolveUiSprite(DataRoots(), key, fallbackFile, border);
+        }
+
+        Sprite BannerSprite(string banner) => ResolveBannerSprite(DataRoots(), banner);
+
+        /// <summary>
+        /// 按 key 取回忆页 UI 素材（public：后续图鉴页复用同款返回键/标题条/页签）：
+        ///   ① &lt;dataRoot&gt;/memories/ui/&lt;key&gt;.png（数据根优先，手工投递的新素材生效）
+        ///   ② APK 内置 Resources/UiSeed/memories_ui/&lt;key&gt;
+        ///   ③ 旧数据根回退：&lt;dataRoot&gt;/gallery/ui|ui/&lt;fallbackFile&gt;
+        ///   ④ 内置回退：Resources/UiSeed/gallery_ui|ui/&lt;fallbackFile&gt;
+        /// 静态缓存；释放走 ReleaseResolvedSprites()。
+        /// </summary>
+        public static Sprite ResolveUiSprite(string dataRoot, string key, Vector4 fallbackBorder)
+            => ResolveUiSprite(string.IsNullOrEmpty(dataRoot) ? null : new[] { dataRoot },
+                               key, null, fallbackBorder);
+
+        static readonly string[] FallbackSeedDirs = { "UiSeed/gallery_ui/", "UiSeed/ui/" };
+        static readonly string[] EmptyRoots = new string[0];
+
+        static Sprite ResolveUiSprite(IList<string> roots, string key, string fallbackFile, Vector4 border)
+        {
+            if (string.IsNullOrEmpty(key)) return null;
+            foreach (var r in roots ?? EmptyRoots)
             {
-                if (string.IsNullOrEmpty(r)) continue;
-                if (!string.IsNullOrEmpty(fallbackFile))
+                string p = Path.Combine(r, "memories", "ui", key + ".png");
+                if (File.Exists(p)) return LoadSharedFile(p, border);
+            }
+            /* TextAsset 名带原扩展名（*.png.bytes → "xxx.png"），种子路径必须补 .png。
+             * （2026-12-06 冒烟实测：漏扩展名时 Resources.Load 返回 null → 兜底失效） */
+            var seed = Resources.Load<TextAsset>("UiSeed/memories_ui/" + key + ".png");
+            if (seed != null) return LoadSharedBytes(seed.bytes, "UiSeed/memories_ui/" + key + ".png", border);
+            if (!string.IsNullOrEmpty(fallbackFile))
+            {
+                foreach (var r in roots ?? EmptyRoots)
                 {
-                    cands.Add(Path.Combine(r, "gallery", "ui", fallbackFile));
-                    cands.Add(Path.Combine(r, "ui", fallbackFile));
+                    string p = Path.Combine(r, "gallery", "ui", fallbackFile);
+                    if (File.Exists(p)) return LoadSharedFile(p, border);
+                    p = Path.Combine(r, "ui", fallbackFile);
+                    if (File.Exists(p)) return LoadSharedFile(p, border);
+                }
+                foreach (var resDir in FallbackSeedDirs)
+                {
+                    var ta = Resources.Load<TextAsset>(resDir + fallbackFile);
+                    if (ta != null) return LoadSharedBytes(ta.bytes, resDir + fallbackFile, border);
                 }
             }
-            foreach (var p in cands)
-            {
-                if (string.IsNullOrEmpty(p) || !File.Exists(p)) continue;
-                sp = LoadSpriteFile(p, border);
-                spriteCache[ck] = sp;
-                return sp;
-            }
-            spriteCache[ck] = null;
             return null;
         }
 
-        Sprite BannerSprite(string banner)
+        /// <summary>banner 同理：数据根 memories/banner 优先，缺图回退内置 MemoriesSeed/banner。</summary>
+        public static Sprite ResolveBannerSprite(string dataRoot, string banner)
+            => ResolveBannerSprite(string.IsNullOrEmpty(dataRoot) ? null : new[] { dataRoot }, banner);
+
+        static Sprite ResolveBannerSprite(IList<string> roots, string banner)
         {
-            if (string.IsNullOrEmpty(banner) || resRoot == null) return null;
-            string ck = "banner:" + banner;
-            Sprite sp;
-            if (spriteCache.TryGetValue(ck, out sp)) return sp;
-            string p = Path.Combine(resRoot, "memories", "banner", banner + ".png");
-            if (!File.Exists(p)) { spriteCache[ck] = null; return null; }
-            sp = LoadSpriteFile(p, Vector4.zero);
-            spriteCache[ck] = sp;
+            if (string.IsNullOrEmpty(banner)) return null;
+            foreach (var r in roots ?? EmptyRoots)
+            {
+                string p = Path.Combine(r, "memories", "banner", banner + ".png");
+                if (File.Exists(p)) return LoadSharedFile(p, Vector4.zero);
+            }
+            var seed = Resources.Load<TextAsset>("MemoriesSeed/banner/" + banner + ".png");
+            return seed != null
+                ? LoadSharedBytes(seed.bytes, "MemoriesSeed/banner/" + banner + ".png", Vector4.zero)
+                : null;
+        }
+
+        // ---- 静态缓存（跨实例；运行期 UI 存活到进程结束，测试/显式释放走 ReleaseResolvedSprites）
+        static Sprite LoadSharedFile(string path, Vector4 border)
+        {
+            string ck = "f|" + path + "|" + BorderKey(border);
+            if (sharedSprites.TryGetValue(ck, out var cached)) return cached;
+            Sprite sp = null;
+            try { sp = LoadSharedSprite(File.ReadAllBytes(path), border, Path.GetFileNameWithoutExtension(path)); }
+            catch (Exception e) { Debug.LogWarning("[TKFM] [memories] 素材读取失败 " + path + ": " + e.Message); }
+            sharedSprites[ck] = sp;
             return sp;
         }
 
-        Sprite LoadSpriteFile(string p, Vector4 border)
+        static Sprite LoadSharedBytes(byte[] bytes, string id, Vector4 border)
+        {
+            string ck = "b|" + id + "|" + BorderKey(border);
+            if (sharedSprites.TryGetValue(ck, out var cached)) return cached;
+            var sp = LoadSharedSprite(bytes, border, Path.GetFileNameWithoutExtension(id));
+            sharedSprites[ck] = sp;
+            return sp;
+        }
+
+        static string BorderKey(Vector4 b) => b.x + "," + b.y + "," + b.z + "," + b.w;
+
+        static Sprite LoadSharedSprite(byte[] bytes, Vector4 border, string name)
         {
             var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
-            if (!tex.LoadImage(File.ReadAllBytes(p))) { DestroyNow(tex); return null; }
+            if (!tex.LoadImage(bytes)) { DestroyNow(tex); return null; }
             tex.wrapMode = TextureWrapMode.Clamp;
             tex.filterMode = FilterMode.Bilinear;
-            texCache.Add(tex);
+            tex.name = name;
+            sharedTextures.Add(tex);
             var sp = Sprite.Create(tex, new Rect(0, 0, tex.width, tex.height),
                                    new Vector2(0.5f, 0.5f), 100f, 0, SpriteMeshType.FullRect, border);
-            sp.name = Path.GetFileNameWithoutExtension(p);
+            sp.name = name;
             return sp;
         }
 
-        void OnDestroy()
+        /// <summary>统一释放静态素材缓存（冒烟/切数据根时调用；运行期 UI 不调用）。</summary>
+        public static void ReleaseResolvedSprites()
         {
-            foreach (var t in texCache) DestroyNow(t);
-            texCache.Clear();
-            spriteCache.Clear();
+            foreach (var sp in sharedSprites.Values) DestroyNow(sp);
+            sharedSprites.Clear();
+            foreach (var t in sharedTextures) DestroyNow(t);
+            sharedTextures.Clear();
         }
 
         static void DestroyNow(UnityEngine.Object o)

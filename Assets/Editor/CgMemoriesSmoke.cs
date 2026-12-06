@@ -39,6 +39,46 @@ public static class CgMemoriesSmoke
             Check("event-count", ui.EventCount == 87, ui.EventCount);
             Check("initial-tab", ui.NowTab == 0 && ui.NowView == 0, $"{ui.NowTab}/{ui.NowView}");
 
+            /* ---- 任务 B2：背景 Effect 三组粒子（CgMemoriesFx）
+             * 固定种子 + prewarm 后推进到三组都「看得见」的时刻再断言（Glass/Dust 只在
+             * 寿命前 28.6% 可见，随便取一帧可能恰好都在隐窗内）。 */
+            int guard = 0;
+            while ((ui.FxVisibleCount(0) == 0 || ui.FxVisibleCount(1) == 0 || ui.FxVisibleCount(2) == 0)
+                   && guard++ < 400)
+                ui.FxAdvanceForTest(0.05f);
+            Check("fx-groups-active",
+                  ui.FxActiveCount(0) > 0 && ui.FxActiveCount(1) > 0 && ui.FxActiveCount(2) > 0,
+                  $"glass={ui.FxActiveCount(0)} dust={ui.FxActiveCount(1)} ball={ui.FxActiveCount(2)}");
+            Check("fx-groups-visible",
+                  ui.FxVisibleCount(0) > 0 && ui.FxVisibleCount(1) > 0 && ui.FxVisibleCount(2) > 0,
+                  $"glass={ui.FxVisibleCount(0)} dust={ui.FxVisibleCount(1)} ball={ui.FxVisibleCount(2)} "
+                  + $"guard={guard}");
+            Check("fx-glass-additive", ui.FxGlassAdditive, "Legacy Shaders/Particles/Additive");
+            Check("fx-glass-alpha-window",
+                  ui.FxGlassAlphaAt(0.1f) > 0f && ui.FxGlassAlphaAt(0.2f) > 0f
+                  && ui.FxGlassAlphaAt(0.5f) == 0f && ui.FxGlassAlphaAt(0.29f) == 0f,
+                  $"{ui.FxGlassAlphaAt(0.1f):F3}/{ui.FxGlassAlphaAt(0.2f):F3}/"
+                  + $"{ui.FxGlassAlphaAt(0.5f):F3}");
+            var gSize = ui.FxSizeRange(0);
+            Check("fx-glass-size", gSize.x >= 299f && gSize.y <= 501f && gSize.y > 300f,
+                  $"size=[{gSize.x:F1},{gSize.y:F1}]（真值 3–5 单位 × FxUnit {CgMemoriesUi.FxUnit}）");
+            var dSize = ui.FxSizeRange(1);
+            var bSize = ui.FxSizeRange(2);
+            Check("fx-sparkle-size",
+                  dSize.y > 0.5f && dSize.y <= 15.1f && bSize.y > 0.5f && bSize.y <= 15.1f,
+                  $"dust=[{dSize.x:F1},{dSize.y:F1}] ball=[{bSize.x:F1},{bSize.y:F1}]"
+                  + "（0.01–0.1 单位 ×1.5 峰值 ×100 = 1.5–15）");
+            var dFrames = ui.FxDustFrames();
+            bool framesOk = dFrames.Count > 0;
+            foreach (var f in dFrames) if (f < 0 || f > 3) framesOk = false;
+            Check("fx-dust-frames", framesOk, string.Join(",", dFrames));
+            var dRots = ui.FxDustRotRates();
+            bool rotOk = dRots.Count > 0;
+            foreach (var r in dRots) if (r < -3.6f || r > 4.6f) rotOk = false;
+            Check("fx-dust-rotation-rate", rotOk,
+                  string.Join(",", dRots.ConvertAll(r => r.ToString("F2")))
+                  + "（12.566×lerp(1,-0.283,clamp(speed,0,1)) rad/s）");
+
             // 首页按钮：4 个 + 「回忆」回调
             home = CgHomeUi.Create(null, data, new CgAudioSys(data, null) { Enabled = false }, font);
             bool opened = false;
