@@ -251,3 +251,17 @@ python D:/手游文件夹/tkfm/work/player/tools/compare_unity_baseline.py   # 3
 | 对账脚本 | `work/player/tools/{dump_unity_baseline,compare_unity_baseline}.py` |
 | 视频产物 | `D:/Unity/exp/out/video/*.mp4` |
 | rotate:270 结案 | `../TODO-spine-rotate270.md`、`../FINDING-rotate270.md` |
+
+### 2026-12-06 五项（导入重启 / 回忆素材 / 页头统一 / 动态三角 / 图标）
+
+| 任务 | 落点 | 口径 |
+|---|---|---|
+| 导入「完成并重启」 | `CgUpdateImportFlow` + `TkfmRestart.java.txt` + `TkfmAndroidPostprocess` | 设置页成功页「完成并重启」（按钮/Esc 都重启、进程级）、失败页「重试/返回」；重启跳板必须 `android:process=":restart"`（Unity `UnityPlayerActivity.onDestroy` 会 `killProcess(myPid)`，同进程跳板会被一起杀）；首次启动入口不变；`CgUpdateImportSmoke` **79** |
+| 启动期种子同步 | `Import/CgSeedSync.cs` + `CgPlayerBootstrap.Start` | `<dataRoot>/.seedver` 身份戳（null→PackageManager lastUpdateTime/versionCode + base.apk 大小/mtime + SeedSetRevision）+ 逐文件内容 CRC 比对；4 目录 + memories.json；Editor 跳过（`TKFM_SEED_SYNC=1` 强制）；消费端内置种子兜底；`CgSeedSyncSmoke` **36** |
+| 页头统一 | `CgPageChrome.cs` + 三角 UI（`CgCharaGridUi`/`CgCharaViewerUi`/`CgGallery`） | 设计帧 1142×2588、画布 K=1600/2588；返回键 276×120 @(-13,-168)、标题条中心 440 高 122、页签中心 280 高 128、网格视口上沿 480×K=296.75；CG 图鉴新增返回键 + 标题条（主区上沿 311.7）；回忆页几何不变 |
+| 回忆背景动态三角 | `CgMemoriesFx.cs` | 三组粒子真值回放：Glass 加色 Quad + 5×1 帧（仅寿命前 28.6% 可见）、Dust 2×2 碎片按速旋转上飘、Ball 4/s+burst30；`FxUnit=100`（推断）；真值 dump `work/out/memories_bg/fx/` |
+| APK 图标 | `Icons/Android/` + `TkfmAppIcon.cs` + `TkfmAndroidPostprocess` | legacy/round 各 6 档 + 自适应前景 5 档（108–432）；自适应 XML 必须写 **launcher 模块**（Unity 2022.3 自己生成的 anydpi-v26 引用默认 Unity 方块、同名资源 app 模块优先）；`color/tkfm_app_icon_bg` + `mipmap/tkfm_app_icon_fg` |
+
+> 回归：17 项冒烟/探针全过（`out/final_regress_1206_summary.txt`）、`CgPlayerProbe` **327/0**；正式 APK
+> `D:/Unity/exp/out/apk/TkfmPlayer.apk`（12-06 22:05，110MB，Succeeded/errors=0）；MuMu 实机：种子同步
+> 补写 46/检查 195（1092ms）、「完成并重启」pid 5347→6758、桌面图标为头像。未 commit。
