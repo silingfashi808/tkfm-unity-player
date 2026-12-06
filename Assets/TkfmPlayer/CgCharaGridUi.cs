@@ -127,49 +127,20 @@ namespace TkfmPlayer
         //   padding 左 67（1242 − 67×2 − 4×200 − 3×82 = 66 右侧余量，截图右侧是滚动条）。
         // 换算 ×720/1242（=0.5797）→ 槽位 116×417、列距 47.6、行距 58、左 pad 39。
         const float ViewW = 720f, ViewH = 1600f;
-        const float HeaderH = 104f;                  // 顶部按钮带高（同 viewer 顶栏）
-        // ---- 顶部分类标签栏（2026-11-26 建，2026-11-28 按截图实测校正）
-        // 游戏真值（uis.bundle UI_Material/GrpFilter 序列化，1242×2688 空间）：
-        //   每个标签 = 1 个 GameObject（UISprite 底板 alpha=0 透明热区 + Button）360×128，
-        //   anchor=(0.5,1)、pivot=中心、pos y=-280、x=-406/0/+406；
-        //   子 Text：anchor=(0.5,1)、pivot=(0.5,0.5)、pos y=-64、size 200×100、48 号
-        //   —— 即文字中心 = 按钮垂直中心（216+64=280）；点击热区就是这整块 360×128。
-        //   子 Back/Now：anchor=(0,0)-(1,0)、pivot=(0.5,0)、pos(0,0)、size (0,6) ——
-        //   底缘装饰线，自按钮底边(344)向上 6px（占 338..344），全标签宽；
-        //   未选 Back alpha=0.235、选中 Now alpha=1（UISprite=UIbak_001 白）。
-        // 【2026-11-28 截图实测复核】game_charlist_ref.jpg（864×1920 = 1080×2400 真机截图
-        //   ×0.8；设计宽铺满屏宽 → scale=0.69565，画布垂直居中 → letterbox 上沿 24.9px，
-        //   实测内容恰从第 25 行开始，映射 image_y = 24.9 + 0.69565×设计y）：
-        //   · 三标签文字墨水中心 image y=221.0 → 设计 281.8（真值 280，±2 吻合）→
-        //     "文字中心=按钮中心" 成立；
-        //   · 横线中心 image 262.3 → 设计 341.3（真值 338..344 中心 341，精确吻合）
-        //     → 线确实在按钮底缘，不是紧贴文字下方；
-        //   · Now 线宽 image 252 → 设计 362 ≈ 槽位 360 全宽（x 25..274 ↔ 槽位 35..395）；
-        //   · 未选暗线 alpha 实测 0.235/0.267（真值 0.235）；线高实测 ~6 设计（含 JPEG 晕）；
-        //   · 选中/未选中文字墨水亮度 mean 226/230 → 游戏两态同白、不加暗。
-        //   → 标签行纵向位置维持 prefab 真值 TabBarTop=166.6，指示线维持按钮底缘。
-        // 换算 720×1600（×0.5797 / ×0.5952）：高 74、距顶 166.6、指示条高 3.6。
-        // 本页 5 个标签（全部/单人/敌人换装/双人/未归类），真值只有 3 个 → 横向等距压缩
-        // （既定决策）：可用宽 = 720 − 2×24 − 24 = 648，5 槽步进 129.6；热区 = 整槽矩形。
-        // 【2026-11-29 修：顶部大面积空白】真值 166.6 是游戏那个"有货币条/标题区"的页面
-        // 位置；本页顶栏只有返回/标题/筛选（y 18..84），照搬真值的绝对位置就在 84..338
-        // 之间留下 254px 纯背景（2026-11-28 截图逐行实测：82..151 与 204..337 两段全空，
-        // 卡片首行从 y=338 才开始）。现按"标签紧跟顶栏、网格紧跟标签"重排：
-        //   TabBarTop 166.6 → 138（文字中心，标签上沿 101，距返回按钮下沿 84 留 17px）；
-        //   网格 offsetMax 只让出 TabBarBandH（旧式再叠一次 HeaderH = 重复扣 104px，是空白主因）。
-        // → 首行卡顶从 y≈338 提到 ≈197（收回约 141px ≈ 屏高 8.8%）。
-        const float TabBarTop = 138f;                // 标签中心距顶（原真值 166.6，见上）
-        const float TabH = 74f;                      // 128×0.5797…
-        const float TabBarSide = 24f;                // 两侧留白
-        // 右侧无需再让位：筛选按钮在顶栏带内（y=-20..-84），标签栏在 y=138，
-        // 纵向完全不重叠（2026-11-26 截图核对）。原先让 92px 导致 5 槽被压到 114/槽。
-        const float TabBarRightPad = 24f;
-        const float TabHitGutter = 4f;               // 热区宽 = 槽位步进 − 4（相邻热区留 4px 缝）
-        const float TabUnderH = 3.6f;                // Back/Now 指示条 6×0.5952
-        /// <summary>标签栏占的竖向带宽（屏幕顶 → 网格上沿）：TabBarTop + TabH/2 + 余量。
-        /// 【2026-11-29】这是**绝对**量（从屏幕顶算），网格 offsetMax 直接用它，
-        /// 不要再加 HeaderH（旧式 `HeaderH + TabBarBandH` 把 104px 的顶栏带算了两遍）。</summary>
-        const float TabBarBandH = TabBarTop + TabH * 0.5f + 8f;   // 138 + 37 + 8 = 183
+        /* 【2026-12-06 任务 C】页头与回忆页统一（设计帧 1142×2588 × K=1600/2588）：
+         *   · 返回键 = CgPageChrome（UIbtn_043，276×120 设计 → 170.57×74.19，中心距顶 103.87）；
+         *   · 筛选按钮与返回键同一行（中心距顶 103.87），右缘距 24；
+         *   · 标题「角色鉴赏」进标题条（中心距顶 440×K = 272.03）；
+         *   · 5 槽分类页签中心距顶 280×K = 173.11、高 128×K = 79.13，整行等分（筛选上移后
+         *     不再需要右侧让位）；选中态 = 回忆页 Now 组（CgPageChrome.BuildTabNowDecor）；
+         *   · 网格视口顶 = 回忆页列表上沿 480×K = 296.75（原 TabBarBandH=183 作废）。 */
+        const float TabBarTop = CgPageChrome.CanvasTabCenterY;   // 173.11
+        const float TabH = CgPageChrome.CanvasTabRowH;           // 79.13
+        const float TabBarSide = 24f;                            // 两侧留白
+        const float TabHitGutter = 4f;                           // 热区宽 = 槽位步进 − 4（相邻热区留 4px 缝）
+        const float TabUnderH = 6f * CgPageChrome.K;             // 3.71 = 6 设计 × K
+        /// <summary>页头竖向带宽（屏幕顶 → 网格上沿）= 回忆页列表上沿 480×K。</summary>
+        const float TabBarBandH = 480f * CgPageChrome.K;         // 296.75
         const int Columns = 4;                       // 一排 4 卡
         const float CellW = 116f;                    // 槽位 200 × 0.5797（4×116+3×47.6+39+39=720 恰好铺满）
         const float CellH = 417f;                    // 槽位 720 × 0.5797
@@ -231,6 +202,8 @@ namespace TkfmPlayer
         ScrollRect scroll;
         GridLayoutGroup grid;
         Text filterBtnLabel;
+        RectTransform gridBackRt, gridTitleBandRt, gridFilterRt;
+        Text gridTitleText;
         InputField popupSearch;
         readonly List<DlgToggle> dlgKind = new List<DlgToggle>();
         readonly List<DlgToggle> dlgProp = new List<DlgToggle>();
@@ -555,39 +528,26 @@ namespace TkfmPlayer
             rimg.color = GridBgColor;
             rimg.raycastTarget = true;
 
-            // ---- 顶部：左上 btn_back（UIbtn_043 白胶囊）+ 居中标题 + 右上「筛选与搜索」
-            var back = Panel("GridBtnBack", root.transform, Color.white);
-            var brt = (RectTransform)back.transform;
-            brt.anchorMin = new Vector2(0, 1); brt.anchorMax = new Vector2(0, 1);
-            brt.pivot = new Vector2(0, 1);
-            brt.sizeDelta = new Vector2(150, 65);
-            brt.anchoredPosition = new Vector2(16, -18);
-            var bimg = back.GetComponent<Image>();
-            var bsp = LoadSpritePlain("gallery/ui/btn_back.png");
-            if (bsp != null) bimg.sprite = bsp;
-            bimg.raycastTarget = true;
-            var backBtn = back.AddComponent<Button>();
-            backBtn.targetGraphic = bimg;
-            backBtn.onClick.AddListener(() => OnBackClicked?.Invoke());
-            var btxt = NewText("Text", brt, LoadHeavyFont(), 28, BtnDarkColor, TextAnchor.MiddleCenter);
-            Stretch((RectTransform)btxt.transform);
-            btxt.text = "返回";
+            // ---- 顶部（2026-12-06 任务 C：与回忆页页头统一）
+            // 左上返回 = CgPageChrome（UIbtn_043 原样、无文字）；标题进全宽标题条；
+            // 右上「筛选与搜索」与返回键同一行（中心距顶 103.87）。
+            var back = CgPageChrome.BuildBackButton(root.transform, data, CgPageChrome.K,
+                () => OnBackClicked?.Invoke(),
+                key => LoadSpritePlain("gallery/ui/" + key + ".png"), "GridBtnBack");
+            gridBackRt = (RectTransform)back.transform;
 
-            var title = NewText("GridTitle", root.transform, LoadHeavyFont(), 36, TextColor, TextAnchor.MiddleCenter);
-            var trt = (RectTransform)title.transform;
-            trt.anchorMin = new Vector2(0.5f, 1); trt.anchorMax = new Vector2(0.5f, 1);
-            trt.pivot = new Vector2(0.5f, 1);
-            trt.sizeDelta = new Vector2(300, 56);
-            trt.anchoredPosition = new Vector2(0, -12);
-            title.text = "角色鉴赏";
-            title.fontStyle = FontStyle.Bold;
+            var titleBand = CgPageChrome.BuildTitleBand(root.transform, data, font, CgPageChrome.K,
+                                                        "角色鉴赏", out gridTitleText);
+            gridTitleBandRt = (RectTransform)titleBand.transform;
+            gridTitleText.fontStyle = FontStyle.Normal;   // 页头统一：UI 字体、白色、不加粗/不描边
 
             var filterBtn = Panel("FilterOpenBtn", root.transform, Color.white);
             var fbrt = (RectTransform)filterBtn.transform;
             fbrt.anchorMin = new Vector2(1, 1); fbrt.anchorMax = new Vector2(1, 1);
-            fbrt.pivot = new Vector2(1, 1);
+            fbrt.pivot = new Vector2(1, 0.5f);            // 中心与返回键同高
             fbrt.sizeDelta = new Vector2(240, 64);
-            fbrt.anchoredPosition = new Vector2(-24, -20);
+            fbrt.anchoredPosition = new Vector2(-24, -CgPageChrome.CanvasBackCenterY);
+            gridFilterRt = fbrt;
             var fimg = filterBtn.GetComponent<Image>();
             var fsp = LoadedSprite("dlg_btn_cancel");
             if (fsp != null) { fimg.sprite = fsp; fimg.type = Image.Type.Sliced; fimg.pixelsPerUnitMultiplier = SliceMul; }
@@ -608,8 +568,8 @@ namespace TkfmPlayer
             sv.transform.SetParent(root.transform, false);
             var srt = (RectTransform)sv.transform;
             Stretch(srt);
-            // 【2026-11-29】只让出标签栏带宽（TabBarBandH 已是从屏幕顶算的绝对量；
-            // 旧式 `-(HeaderH + TabBarBandH)` 把顶栏带重复算了 104px，是顶部大空白主因）。
+            // 【2026-12-06 任务 C】视口顶 = 回忆页列表上沿 480×K = 296.75（标题条底在 309.7，
+            // 但列表容器上沿是 296.75，首行卡还有 39 padding，视觉上不压标题条）。
             srt.offsetMax = new Vector2(0, -TabBarBandH);
             scroll = sv.GetComponent<ScrollRect>();
             var vp = new GameObject("Viewport", typeof(RectTransform), typeof(RectMask2D));
@@ -661,7 +621,7 @@ namespace TkfmPlayer
             var ert = (RectTransform)emptyGo.transform;
             ert.anchorMin = new Vector2(0.5f, 0.5f); ert.anchorMax = new Vector2(0.5f, 0.5f);
             ert.sizeDelta = new Vector2(560, 120);
-            ert.anchoredPosition = new Vector2(0, -HeaderH / 2f);
+            ert.anchoredPosition = new Vector2(0, -TabBarBandH * 0.5f);   // 网格区（视口顶→屏底）中心
             emptyGo.SetActive(false);
             emptyGo.GetComponent<Text>().text = "";   // 文案由 UpdateEmptyHint 按状态写
 
@@ -695,13 +655,13 @@ namespace TkfmPlayer
             var bar = new GameObject("CategoryTabs", typeof(RectTransform));
             bar.transform.SetParent(parent, false);
             var brt = (RectTransform)bar.transform;
-            // 几何只用 sizeDelta 一处定义（不再叠加 offsetMax —— 两者会互相抵消，
-            // 之前让 5 槽整体左偏 13px）：左右各留 TabBarSide，右侧再让出筛选按钮宽度。
-            float barW = ViewW - TabBarSide * 2 - TabBarRightPad;
+            // 【2026-12-06 任务 C】5 槽均分整行（筛选按钮上移到与返回键同排，不再需要右侧让位）；
+            // 中心距顶 280×K、高 128×K（与回忆页页签行同比例）。
+            float barW = ViewW - TabBarSide * 2;
             brt.anchorMin = new Vector2(0, 1); brt.anchorMax = new Vector2(1, 1);
             brt.pivot = new Vector2(0.5f, 1);
-            brt.sizeDelta = new Vector2(-(TabBarSide * 2 + TabBarRightPad), TabH);
-            brt.anchoredPosition = new Vector2(-TabBarRightPad * 0.5f, -TabBarTop + TabH * 0.5f);
+            brt.sizeDelta = new Vector2(-(TabBarSide * 2), TabH);
+            brt.anchoredPosition = new Vector2(0f, -TabBarTop + TabH * 0.5f);
 
             float usable = barW;
             float step = usable / CategoryOrder.Length;
@@ -736,42 +696,21 @@ namespace TkfmPlayer
                 backRt.anchoredPosition = Vector2.zero;
                 back.GetComponent<Image>().raycastTarget = false;
 
-                var now = Panel("Now", rt, TabUnderOnColor);
-                var nowRt = (RectTransform)now.transform;
-                nowRt.anchorMin = new Vector2(0, 0); nowRt.anchorMax = new Vector2(1, 0);
-                nowRt.pivot = new Vector2(0.5f, 0);
-                nowRt.sizeDelta = new Vector2(0, TabUnderH);
-                nowRt.anchoredPosition = Vector2.zero;
-                now.GetComponent<Image>().raycastTarget = false;
+                // 【2026-12-06 任务 C】选中态 = 回忆页 Now 组（6 亮线 + 纹章 + 箭头 + 紫铭牌）。
+                var now = CgPageChrome.BuildTabNowDecor(rt, data, CgPageChrome.K,
+                                                        step - TabHitGutter, 295f);
                 tabNow[cat] = now;
 
-                // 文字：48 号 → 画布 28（48×0.5797≈27.8）。
-                // 【2026-11-28 修复】锚点复刻游戏真值：Text anchor=(0.5,1)、pivot=(0.5,0.5)、
-                // pos y=-TabH/2（游戏真值 (0.5,1)/y=-64，即从按钮顶下移半个按钮高）→
-                // 文字中心精确落在按钮垂直中心 = 热区中心（166.6），点文字即命中。
-                // 旧实现锚按钮中心再加 y=-38，把文字顶出热区（根因）。
-                // 两态颜色：截图实测选中/未选中墨水亮度 mean 226/230 → 游戏恒白不加暗，
-                // 选中态只由 Now 亮线区分（TabTextColor 两态同值）。
-                var txt = NewText("Text", rt, LoadHeavyFont(), 28, TabTextColor, TextAnchor.MiddleCenter);
+                // 文字：UI 字体、30 号、白色、无描边（2026-12-06 任务 C 与回忆页页签统一）。
+                // 锚点复刻：Text anchor=(0.5,1)、pivot=(0.5,0.5)、pos y=-TabH/2 → 文字中心=热区中心。
+                var txt = NewText("Text", rt, font, 30, Color.white, TextAnchor.MiddleCenter);
                 var trt = (RectTransform)txt.transform;
                 trt.anchorMin = new Vector2(0.5f, 1f); trt.anchorMax = new Vector2(0.5f, 1f);
                 trt.pivot = new Vector2(0.5f, 0.5f);
                 trt.sizeDelta = new Vector2(step - 10f, 60);
                 trt.anchoredPosition = new Vector2(0f, -TabH * 0.5f);
                 // 标签只显示分类名（2026-12-02 #4：条数移出顶部、只留在筛选弹窗的分类节）。
-                // 仍用 Overflow 单行居中：真值 Text(200×100) 是单行，Wrap 会把长名折成两行错版。
                 txt.horizontalOverflow = HorizontalWrapMode.Overflow;
-                // 描边：游戏是 UIEffect GradientOutline（effectColor (0.729,0.498,1,0.235)、
-                // distance (1,-1)）。用两个 Outline 叠出"上白下紫"的渐变近似：
-                // 下右 = 真值紫，上左 = 低透明白（近似分量，非真值实现）。
-                var outlineLo = txt.gameObject.AddComponent<Outline>();
-                outlineLo.effectColor = TabOutlineColor;
-                outlineLo.effectDistance = new Vector2(1f, -1f);
-                outlineLo.useGraphicAlpha = true;
-                var outlineHi = txt.gameObject.AddComponent<Outline>();
-                outlineHi.effectColor = TabOutlineHiColor;
-                outlineHi.effectDistance = new Vector2(-1f, 1f);
-                outlineHi.useGraphicAlpha = true;
                 tabTexts[cat] = txt;
             }
             SyncCategoryTabs();
@@ -782,10 +721,7 @@ namespace TkfmPlayer
         // 选中/未选中墨水亮度 mean 226/230，游戏不加暗，选中态由 Now 亮线区分。
         static readonly Color PlateColor = new Color(1f, 1f, 1f, 0f);          // 透明热区（真值 alpha=0）
         static readonly Color TabUnderOffColor = new Color(1f, 1f, 1f, 0.235f);
-        static readonly Color TabUnderOnColor = new Color(1f, 1f, 1f, 1f);
         static readonly Color TabTextColor = new Color(1f, 1f, 1f, 1f);
-        static readonly Color TabOutlineColor = new Color(0.729f, 0.498f, 1f, 0.235f);  // 下右描边（真值色）
-        static readonly Color TabOutlineHiColor = new Color(1f, 1f, 1f, 0.20f);         // 上左白描边（渐变近似）
 
         /// <summary>切分类（标签栏点击 / 筛选弹窗分类节共用同一入口）。</summary>
         public void SelectCategory(string cat)
@@ -1758,8 +1694,8 @@ namespace TkfmPlayer
         public float GridNormalizedPos => scroll != null ? scroll.verticalNormalizedPosition : -1f;
 
         // ---- 版式/命中面只读钩子（2026-11-29，冒烟用）
-        /// <summary>网格视口上沿距屏幕顶（画布单位）。旧版因重复扣 HeaderH 是 319.6，
-        /// 现为 TabBarBandH（183）。断言"顶部无谓空白"直接钉这个数。</summary>
+        /// <summary>网格视口上沿距屏幕顶（画布单位）。2026-12-06 任务 C 起 = 回忆页列表上沿
+        /// 480×K = 296.75；断言"顶部与回忆页同距"直接钉这个数。</summary>
         public float GridViewportTop
         {
             get
@@ -1768,6 +1704,16 @@ namespace TkfmPlayer
                 return sv != null ? -sv.offsetMax.y : -1f;
             }
         }
+
+        // ---- 页头几何只读钩子（2026-12-06 任务 C：三页返回键/标题条一致性断言）
+        public Vector2 GridBackSize => gridBackRt != null ? gridBackRt.sizeDelta : Vector2.zero;
+        public float GridBackCenterFromTop => gridBackRt != null ? -gridBackRt.anchoredPosition.y : -1f;
+        public float GridBackLeft => gridBackRt != null ? gridBackRt.anchoredPosition.x : 0f;
+        public Vector2 GridFilterSize => gridFilterRt != null ? gridFilterRt.sizeDelta : Vector2.zero;
+        public float GridFilterCenterFromTop => gridFilterRt != null ? -gridFilterRt.anchoredPosition.y : -1f;
+        public float GridTitleCenterFromTop => gridTitleBandRt != null ? -gridTitleBandRt.anchoredPosition.y : -1f;
+        public float GridTitleBandHeight => gridTitleBandRt != null ? gridTitleBandRt.rect.height : -1f;
+        public float GridTabCenterFromTop => TabBarTop;
 
         /// <summary>视口是否有可接受射线的全屏 Graphic（拖拽命中面真值：
         /// 缺它时列距/行距/padding 的空档滑动会被 GridRoot 底图吃掉，见 BuildUi 注释）。</summary>

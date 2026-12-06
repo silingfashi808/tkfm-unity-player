@@ -198,6 +198,8 @@ namespace TkfmPlayer
                 var galleryGo = new GameObject("CgGallery");
                 Gallery = galleryGo.AddComponent<CgGallery>();
                 Gallery.Initialize(this, Data, Runner, font);
+                // 【2026-12-06 任务 C】图鉴左上返回键与 Esc 走同一条「关闭→回首页」路径。
+                Gallery.OnBackRequested = CloseGalleryToHome;
 
                 // 右上角菱形菜单键 + 原版设置弹窗（5 轨音量 / 静音 / 回到图鉴）
                 var settingsGo = new GameObject("CgSettingsUi");
@@ -656,6 +658,15 @@ namespace TkfmPlayer
          *   return true  = 本帧输入被前台吞掉（整体不透传）
          *   return false = 无前台，继续走后面的点击/手势/快进/快捷键
          * LastInputBranchForTest 记录命中的分支，供 edit-mode 冒烟断言（生产环境无副作用）。*/
+        /// <summary>关闭 CG 图鉴：无剧本在手（首页进图鉴/播放结束/跳过后）回首页；
+        /// 播放中打开的图鉴保持原行为（关闭后回播放）。Esc 与左上返回键共用。</summary>
+        void CloseGalleryToHome()
+        {
+            if (Gallery == null || !Gallery.Visible) return;
+            Gallery.Close();
+            if (Home != null && (Runner == null || Runner.scriptId == null)) Home.Show();
+        }
+
         bool HandleForegroundInput(bool escDown, bool loadingVisible, bool mDown, bool gDown)
         {
             LastInputBranchForTest = "";
@@ -741,10 +752,8 @@ namespace TkfmPlayer
                 {
                     if (escDown)
                     {
-                        Gallery.Close();
-                        // 无剧本在手（首页进图鉴/播放结束/跳过后）= 回首页；
-                        // 播放中按 G 打开的图鉴 Esc 仍是原行为，直接关闭回播放。
-                        if (Home != null && (Runner == null || Runner.scriptId == null)) Home.Show();
+                        // 【2026-12-06 任务 C】Esc 与图鉴左上返回键共用本方法（行为逐字不变）。
+                        CloseGalleryToHome();
                     }
                     LastInputBranchForTest = "gallery";
                     return true;
@@ -781,6 +790,16 @@ namespace TkfmPlayer
             if (f != null) font = f;
             Home = home;
             if (exitConfirm == null) BuildExitConfirm();
+        }
+
+        /// <summary>【仅 edit-mode 冒烟】注入图鉴/首页，并按生产同一路径接返回键
+        /// （Gallery.OnBackRequested = CloseGalleryToHome，与 Esc 分支共用）。</summary>
+        public void SetupGalleryCloseForTest(CgGallery gallery, CgHomeUi home, CgRunner runner = null)
+        {
+            Gallery = gallery;
+            Home = home;
+            if (runner != null) Runner = runner;
+            if (Gallery != null) Gallery.OnBackRequested = CloseGalleryToHome;
         }
 
         void HandleInput(double now)

@@ -250,6 +250,22 @@ namespace TkfmPlayer
         /// <summary>鉴赏页在前台（spine 展示中；网格页 = false）。</summary>
         public bool InViewerState => viewerRootGo != null && viewerRootGo.activeSelf;
 
+        // ---- 页头几何只读钩子（2026-12-06 任务 C：三页返回键/标题条一致性断言）
+        public Vector2 ViewerBackSize => viewerBackRt != null ? viewerBackRt.sizeDelta : Vector2.zero;
+        public float ViewerBackCenterFromTop => viewerBackRt != null ? -viewerBackRt.anchoredPosition.y : -1f;
+        public float ViewerBackLeft => viewerBackRt != null ? viewerBackRt.anchoredPosition.x : 0f;
+        public float ViewerNameCenterFromTop => nameLabel != null
+            ? -((RectTransform)nameLabel.transform).anchoredPosition.y : -1f;
+        public float ViewerNameLeft
+        {
+            get
+            {
+                if (nameLabel == null) return -1f;
+                var rt = (RectTransform)nameLabel.transform;
+                return rt.offsetMin.x;    // 拉伸锚点下左边界（相对画布左缘）
+            }
+        }
+
         /// <summary>Bootstrap 注入的「关闭并回首页」回调（viewer.Close + Home.Show）。
         /// null 时 PressBack 只 Close。</summary>
         public Action OnCloseRequested;
@@ -436,6 +452,7 @@ namespace TkfmPlayer
         GameObject canvasGo, viewerRootGo;
         CgCharaGridUi grid;                 // 网格窗口（选人页，见 CgCharaGridUi 头注释）
         Text nameLabel, hintLabel;
+        RectTransform viewerBackRt;
         Color prevBgColor;
         bool bgSaved;
 
@@ -785,30 +802,25 @@ namespace TkfmPlayer
          * 点击穿透不变：返回钮自带的 Button 在更近层级先接管，其余空白射线落 TouchArea。 */
         void BuildTopBar()
         {
-            var back = Panel("BtnBack", viewerRootGo.transform, Color.white);
-            var brt = (RectTransform)back.transform;
-            brt.anchorMin = new Vector2(0, 1); brt.anchorMax = new Vector2(0, 1);
-            brt.pivot = new Vector2(0, 1);
-            brt.sizeDelta = new Vector2(150, 65);
-            brt.anchoredPosition = new Vector2(16, -18);
-            var bimg = back.GetComponent<Image>();
-            bimg.sprite = LoadedSprite("btn_back");     // 缺素材时退化为白胶囊（真值 UIbtn_043）
-            if (bimg.sprite != null) { bimg.type = Image.Type.Sliced; bimg.pixelsPerUnitMultiplier = UiSliceMul; }
-            bimg.color = Color.white;
-            bimg.raycastTarget = true;
-            var bb = back.AddComponent<Button>();
-            bb.targetGraphic = bimg;
-            bb.onClick.AddListener(PressBack);
-            var bt = NewText("Text", back.transform, LoadHeavyFont(), 28, BtnDarkColor, TextAnchor.MiddleCenter);
-            bt.text = "返回";
-            Stretch((RectTransform)bt.transform);
+            /* 【2026-12-06 任务 C】返回键与角色名统一成回忆页页头口径：
+             * 返回 = CgPageChrome（UIbtn_043，170.57×74.19，中心距顶 103.87，无文字）；
+             * 角色名与返回键同一行，左边界 = 返回键右缘 162.6 + 8，长名字 BestFit 缩小。 */
+            var back = CgPageChrome.BuildBackButton(viewerRootGo.transform, data, CgPageChrome.K,
+                PressBack, key => LoadedSprite(key), "BtnBack");
+            viewerBackRt = (RectTransform)back.transform;
 
-            // 当前选中角色名：顶部居中（原标题带的位置，不再占一整条背景）
             nameLabel = NewText("Name", viewerRootGo.transform, LoadHeavyFont(), 36,
                                 TextColor, TextAnchor.MiddleCenter);
-            Anchor((RectTransform)nameLabel.transform,
-                   new Vector2(0.5f, 1f), new Vector2(0.5f, 1f), new Vector2(0.5f, 1f),
-                   new Vector2(520, 56), new Vector2(0, -14));
+            var nrt = (RectTransform)nameLabel.transform;
+            float nameLeft = CgPageChrome.CanvasBackW + CgPageChrome.BackX * CgPageChrome.K + 8f;  // 162.6 + 8
+            const float nameRight = 24f;
+            nrt.anchorMin = new Vector2(0, 1); nrt.anchorMax = new Vector2(1, 1);
+            nrt.pivot = new Vector2(0.5f, 0.5f);
+            nrt.sizeDelta = new Vector2(-(nameLeft + nameRight), 56);
+            nrt.anchoredPosition = new Vector2((nameLeft - nameRight) * 0.5f, -CgPageChrome.CanvasBackCenterY);
+            nameLabel.resizeTextForBestFit = true;      // 长名字不压返回键（下限 20 号）
+            nameLabel.resizeTextMinSize = 20;
+            nameLabel.resizeTextMaxSize = 36;
         }
 
         // 网格窗口（选人页）：全屏 ScrollRect 网格 + 筛选弹窗，实现整体在 CgCharaGridUi

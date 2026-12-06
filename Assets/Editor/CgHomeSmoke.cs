@@ -103,6 +103,38 @@ public static class CgHomeSmoke
             home.Show();
             Check("back-to-home", home.Visible && !gallery.Visible, $"{home.Visible}/{gallery.Visible}");
 
+            /* ---- 2b) 图鉴左上返回键 → 与 Esc 同一路径关闭并回首页（2026-12-06 任务 C） */
+            {
+                var bootGalleryGo = new GameObject("CgHomeSmokeBootGalleryClose");
+                var bootGallery = bootGalleryGo.AddComponent<CgPlayerBootstrap>();
+                try
+                {
+                    bootGallery.SetupGalleryCloseForTest(gallery, home, null);   // Runner=null → 回首页
+                    home.Hide();
+                    gallery.Open();
+                    var backBtnGo = GameObject.Find("GalleryBtnBack");
+                    var backBtn = backBtnGo != null ? backBtnGo.GetComponent<UnityEngine.UI.Button>() : null;
+                    Check("gallery-back-button-exists", backBtn != null,
+                          backBtnGo != null ? backBtnGo.name : "null");
+                    if (backBtn != null) backBtn.onClick.Invoke();
+                    Check("gallery-back-button-to-home", !gallery.Visible && home.Visible,
+                          $"gallery={gallery.Visible} home={home.Visible}");
+                    // Esc 走同一路径（HandleForegroundInput 的 gallery 分支；首页必须先隐藏，
+                    // 与生产 Home.OnOpenGallery 的 home.Hide() 一致，否则先命中首页分支）
+                    home.Hide();
+                    gallery.Open();
+                    string br = bootGallery.StepForegroundForTest(true, false);
+                    Check("gallery-esc-same-path", br == "gallery" && !gallery.Visible && home.Visible,
+                          $"branch={br} gallery={gallery.Visible} home={home.Visible}");
+                }
+                finally
+                {
+                    gallery.OnBackRequested = null;
+                    UnityEngine.Object.DestroyImmediate(bootGalleryGo);
+                    home.Show();
+                }
+            }
+
             // ---- 3) 设置子页：4 条音轨 + 标签正确（主音量/BGM/音效/角色声，无环绕音效）
             home.OpenSettingsPage();
             Check("settings-open", home.SettingsVisible, home.SettingsVisible);
