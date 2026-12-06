@@ -19,10 +19,12 @@
 //
 // 版本漂移防护在运行端：CgMemoriesUi.LoadData 会过滤掉 scripts/ 下不存在的剧本；
 // 导入的数据比种子旧时，只是少几个条目，不会点进去 404。
+//
+// 【2026-12-06】复制/比对逻辑收口到 CgSeedSync（管线 S12 与启动期 SyncOnBoot 共用）：
+// 逐文件内容比对（长度相同再比 CRC32；旧「同长度即跳过」会漏掉同长不同内容的素材）。
+// memories.json 仍落数据根根级并清理旧错位落点；对外签名/日志文案不变。
 using System;
 using System.Collections;
-using System.IO;
-using UnityEngine;
 
 namespace TkfmPlayer
 {
@@ -32,78 +34,13 @@ namespace TkfmPlayer
 
         public static IEnumerator Export(string dataRoot, CgPipelineReport report, Action<string> log)
         {
-            var dir = Path.Combine(dataRoot, "memories");
-            var uiDir = Path.Combine(dir, "ui");
-            var bannerDir = Path.Combine(dir, "banner");
-            Directory.CreateDirectory(uiDir);
-            Directory.CreateDirectory(bannerDir);
-
-            int copied = 0, checkedFiles = 0, missing = 0;
-            copied += Seed("UiSeed/memories_ui", uiDir, report, ref checkedFiles, ref missing);
-            copied += Seed("MemoriesSeed/banner", bannerDir, report, ref checkedFiles, ref missing);
-
-            // memories.json 单独一条，落**数据根根级**（消费端契约，见文件头）
-            var ta = Resources.Load<TextAsset>("MemoriesSeed/memories.json");
-            if (ta == null)
-            {
-                missing++;
-                report.Warnings.Add("缺 memories.json 种子（回忆板块不可用）");
-            }
+            var st = CgSeedSync.SyncMemories(dataRoot);
+            if (report != null) report.Warnings.AddRange(st.Warnings);
+            if (st.Copied > 0 || st.Missing > 0)
+                log($"{TAG} 回忆素材就位 {st.Copied} 个（种子缺 {st.Missing}）");
             else
-            {
-                string dst = Path.Combine(dataRoot, "memories.json");
-                checkedFiles++;
-                byte[] bytes = ta.bytes;
-                /* 恒写（不做长度比对）：更新包里若带了旧版 memories.json，LandExtras 会先落地它，
-                 * 紧接着这里必须用 APK 内置种子盖回来 —— 否则"索引指向新剧本、旧索引缺条目"。
-                 * 240 KB 的写盘成本可以忽略。 */
-                {
-                    string tmp = dst + ".tmp";
-                    File.WriteAllBytes(tmp, bytes);
-                    if (File.Exists(dst)) File.Delete(dst);
-                    File.Move(tmp, dst);
-                    copied++;
-                }
-                // 旧版错位落点（memories/memories.json）清掉，避免"到底读哪份"的歧义
-                string legacy = Path.Combine(dir, "memories.json");
-                if (File.Exists(legacy))
-                {
-                    try { File.Delete(legacy); } catch { }
-                }
-            }
-
-            if (copied > 0 || missing > 0)
-                log($"{TAG} 回忆素材就位 {copied} 个（种子缺 {missing}）");
-            else
-                log($"{TAG} 回忆素材已就绪 {checkedFiles} 个（逐文件校验，零补写）");
+                log($"{TAG} 回忆素材已就绪 {st.Checked} 个（逐文件校验，零补写）");
             yield return null;
-        }
-
-        static int Seed(string resDir, string dstDir, CgPipelineReport report,
-                        ref int checkedFiles, ref int missing)
-        {
-            Directory.CreateDirectory(dstDir);
-            var assets = Resources.LoadAll<TextAsset>(resDir);
-            if (assets == null || assets.Length == 0)
-            {
-                missing++;
-                report.Warnings.Add($"回忆种子目录缺失: {resDir}");
-                return 0;
-            }
-            int n = 0;
-            foreach (var ta in assets)
-            {
-                string dst = Path.Combine(dstDir, ta.name);
-                byte[] bytes = ta.bytes;
-                checkedFiles++;
-                if (File.Exists(dst) && new FileInfo(dst).Length == bytes.Length) continue;
-                string tmp = dst + ".tmp";
-                File.WriteAllBytes(tmp, bytes);
-                if (File.Exists(dst)) File.Delete(dst);
-                File.Move(tmp, dst);
-                n++;
-            }
-            return n;
         }
     }
 }

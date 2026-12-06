@@ -138,6 +138,13 @@ namespace TkfmPlayer
             try { Data.LoadText(Data.Lang); }
             catch (Exception e) { Debug.LogWarning("[TKFM] 默认语言加载失败: " + e.Message); }
 
+            /* 【2026-12-06 任务 B1】启动期种子同步：只升级 APK、不重新导入时，数据根里的
+             * UI/回忆素材仍是旧版（种子原本只在导入管线里落地）。放在这里 = 数据根已由
+             * LoadManifest 确定、任何 UI 都还没建；按 APK 身份戳幂等补写，异常只告警不阻塞。
+             * Editor 默认跳过（PC 数据根不是设备数据根），冒烟用 TKFM_SEED_SYNC=1 /
+             * CgSeedSync.ForceForTest 强制。 */
+            CgSeedSync.SyncOnBoot(Data, Log);
+
             font = LoadUiFont();
             Stage = new CgStage(Data, CamFx);
             Stage.LogFn = Log;

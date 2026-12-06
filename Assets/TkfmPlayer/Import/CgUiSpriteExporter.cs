@@ -15,11 +15,12 @@
 //
 // 种子位置 = Assets/TkfmPlayer/Resources/UiSeed/{ui,gallery_ui}/<原名>.bytes
 // （TextAsset 随包打包，Android 无 StreamingAssets 文件路径问题）。
+//
+// 【2026-12-06】复制/比对逻辑收口到 CgSeedSync（管线 S11 与启动期 SyncOnBoot 共用）：
+// 逐文件改为**内容比对**（长度相同再比 CRC32），修掉「同名同长度但内容不同永远不替换」；
+// 对外签名、日志文案与 report.Warnings 语义保持不变。
 using System;
 using System.Collections;
-using System.IO;
-using System.Text;
-using UnityEngine;
 
 namespace TkfmPlayer
 {
@@ -27,54 +28,16 @@ namespace TkfmPlayer
     {
         const string TAG = "[pipeline]";
 
-        /// <summary>主线程协程：把种子 UI 素材落到 dataRoot（逐文件幂等：同名同长度跳过）。</summary>
+        /// <summary>主线程协程：把种子 UI 素材落到 dataRoot（逐文件内容幂等）。</summary>
         public static IEnumerator Export(string dataRoot, CgPipelineReport report, Action<string> log)
         {
-            var uiDir = Path.Combine(dataRoot, "ui");
-            var galleryUiDir = Path.Combine(dataRoot, "gallery", "ui");
-            int copied = 0, checkedFiles = 0, missing = 0;
-
-            // 【2026-11-22 修订】幂等语义从"锚 JSON 在 → 整目录跳过"改为逐文件比对
-            // （沿用 Seed 的同名同长度跳过）。旧语义漏洞：实机数据根由老 APK 首次导入建成，
-            // 三个锚 JSON（skin/dialogue_skin/gallery ui.json）早已在 → 种子升版新增的文件
-            // （ui_btn_pill_on/off，首页 F3/F4/F5 开关）永远补不进去 → 开关白板。
-            // 逐文件比对后：老数据根下次导入自动收敛到种子全集；种子全就位时零写入快速路径
-            // （只剩 Resources.LoadAll 约 391KB 的读入开销）。
-            copied += Seed("UiSeed/ui", uiDir, report, ref checkedFiles, ref missing);
-            copied += Seed("UiSeed/gallery_ui", galleryUiDir, report, ref checkedFiles, ref missing);
-            if (copied > 0 || missing > 0)
-                log($"{TAG} UI 素材就位 {copied} 个（种子缺 {missing}）");
+            var st = CgSeedSync.SyncUi(dataRoot);
+            if (report != null) report.Warnings.AddRange(st.Warnings);
+            if (st.Copied > 0 || st.Missing > 0)
+                log($"{TAG} UI 素材就位 {st.Copied} 个（种子缺 {st.Missing}）");
             else
-                log($"{TAG} UI 素材已就绪 {checkedFiles} 个（逐文件校验，零补写）");
+                log($"{TAG} UI 素材已就绪 {st.Checked} 个（逐文件校验，零补写）");
             yield return null;
-        }
-
-        /// <summary>Resources 种子整目录 → dataRoot 目标目录（逐文件幂等：跳过已存在的同名同长度文件）。</summary>
-        static int Seed(string resDir, string dstDir, CgPipelineReport report, ref int checkedFiles, ref int missing)
-        {
-            Directory.CreateDirectory(dstDir);
-            var assets = Resources.LoadAll<TextAsset>(resDir);
-            if (assets == null || assets.Length == 0)
-            {
-                missing++;
-                report.Warnings.Add($"UI 种子目录缺失: {resDir}（设置/对白/图鉴弹窗皮肤退化）");
-                return 0;
-            }
-            int n = 0;
-            foreach (var ta in assets)
-            {
-                // TextAsset.name 不带 .bytes 扩展名
-                string dst = Path.Combine(dstDir, ta.name);
-                byte[] bytes = ta.bytes;
-                checkedFiles++;
-                if (File.Exists(dst) && new FileInfo(dst).Length == bytes.Length) continue;
-                string tmp = dst + ".tmp";
-                File.WriteAllBytes(tmp, bytes);
-                if (File.Exists(dst)) File.Delete(dst);
-                File.Move(tmp, dst);
-                n++;
-            }
-            return n;
         }
     }
 }
