@@ -11,8 +11,8 @@
 //
 // 素材：一律 CgMemoriesUi.ResolveUiSprite（数据根 memories/ui 优先 → APK 内置
 // UiSeed/memories_ui 兜底）。取不到时各页可传入自己的 gallery/ui 加载器作最后回退。
-// 9-slice 口径：Image.pixelsPerUnitMultiplier = 100/K → border 35 落在画布上就是 35×K，
-// 与回忆页（K=1、乘数 100）同比例。
+// 9-slice 口径：素材按 PPU=100（= Canvas referencePixelsPerUnit）创建，Image.pixelsPerUnitMultiplier
+// = 1/K → border 35 落在画布上就是 35×K，与回忆页（K=1、乘数 1）同比例。
 using System;
 using UnityEngine;
 using UnityEngine.UI;
@@ -114,14 +114,14 @@ namespace TkfmPlayer
             rt.anchoredPosition = new Vector2(0, -TitleBandCenterY * K);
             var img = band.GetComponent<Image>();
             img.type = Image.Type.Sliced;
-            img.pixelsPerUnitMultiplier = 100f / K;   // border 35 上屏 = 35×K
+            img.pixelsPerUnitMultiplier = 1f / K;   // 素材 PPU=1 → border 35 上屏 = 35×K
             img.raycastTarget = false;
 
             var inner = ImageNode("Sprite", band.transform, sprite, new Color(1, 1, 1, 0.5f), false);
             Stretch((RectTransform)inner.transform);
             var innerImg = inner.GetComponent<Image>();
             innerImg.type = Image.Type.Sliced;
-            innerImg.pixelsPerUnitMultiplier = 100f / K;
+            innerImg.pixelsPerUnitMultiplier = 1f / K;
             innerImg.raycastTarget = false;
 
             label = TextNode("TitleText", band.transform, font, Mathf.RoundToInt(48 * K),

@@ -8,16 +8,18 @@
 // 本工程不引 ParticleSystem/相机，全部用 uGUI RawImage 池复刻，挂在 ImgBG 下
 //（会被后建的 50% 黑幕压暗，层级与游戏一致：Effect 在 Shadow 之下）。
 //
-// FxUnit = 100 画布 px / 粒子单位（**推断值**）：粒子模块里的 size/shape 都是「本地单位」，
-// 预制体祖先 localScale=1、Canvas 缩放运行期才有，静态推不出精确系数。取 100 的依据：
-//   · Dust/Ball 的 Box 5.5×8 → 550×800 px，碎片落在屏幕中下部，与游戏截图
-//     work/out/memories_bg/left_2x.png 的散布范围一致；
-//   · Glass Quad 3–5 → 300–500 px，与截图里的大光片尺度一致；
-//   · Dust 0.01–0.1 → 1–10 px（×1.5 峰值 15），与截图里 5–10px 的小亮点一致。
+// FxUnit = 200 画布 px / 粒子单位（**推断值**）：粒子模块里的 size/shape 都是「本地单位」，
+// 预制体祖先 localScale 未序列化、Canvas 缩放运行期才有，静态推不出精确系数。取 200 的依据：
+//   · 游戏截图里的大光片约 600–1000 设计 px（3–5 单位），小亮点 3–30 px；
+//   · Dust/Ball 的 Box 5.5×8 → 1100×1600 设计 px，能覆盖左右边距（100 只有中央 550×800，
+//     与截图里右侧边距仍有亮点不符）。
 // 需要目视微调时改 FxUnit（同 CgMemoriesUi.FxUnit 暴露给测试），几何全部按比例走。
 //
-// 可见窗口：Glass ColorOverLifetime alpha = 0@0 → 0.829@14.3% → 0@28.6%（之后恒 0），
-// 即「一闪而过」；Dust/Ball 的 HDR 自定义颜色同样在 28.6% 归零（这里用 alpha 近似）。
+// 可见窗口（2026-12-07 按 ColorModule 真值修正）：Glass ColorModule 的 alpha 梯度
+//   key0 0@0、key1 0.829@6554/65535(=10%)、key2 0@65535(=100%) —— 不是"一闪而过"，
+//   而是 10% 处最亮、之后在剩余 90% 寿命里缓慢淡出。Dust/Ball 的 ColorModule 关闭，
+//   靠 SizeOverLifetime 的 1.5×(0→1@45.6%→0) 缩放消失，同样全寿命可见。
+// 之前把 Sparkle 的可见窗口截到 28.6%，导致屏幕上几乎看不到粒子；本轮恢复全寿命。
 using System;
 using System.Collections.Generic;
 using UnityEngine;
@@ -29,7 +31,7 @@ namespace TkfmPlayer
     sealed class CgMemoriesFx
     {
         /// <summary>粒子单位 → 画布 px（推断值，依据见文件头）。</summary>
-        public const float FxUnit = 100f;
+        public const float FxUnit = 200f;
 
         // ---- 三组真值（particles.json）
         // Glass：startSize 3–5、lifetime 1–3、rate 0.5–1.5、Circle r1.2 thickness0.21 scale(2.5,5,1)
@@ -76,7 +78,7 @@ namespace TkfmPlayer
         readonly Transform parent;
         readonly System.Random rnd = new System.Random(20261206);
         readonly Material glassMat;
-        readonly Texture2D glassTex;
+        readonly Texture2D glassTex, dustTex, ballTex;
         float clock;
         float glassAcc, dustAcc, ballAcc;
         bool burstDone;
@@ -92,16 +94,24 @@ namespace TkfmPlayer
 
             if (glassAlpha != null && glassAlpha.texture != null)
             {
-                glassTex = WhiteAlpha(glassAlpha.texture);
+                glassTex = WhiteFromGray(glassAlpha.texture);
                 var sh = Shader.Find("Legacy Shaders/Particles/Additive");
                 if (sh == null) sh = Shader.Find("Sprites/Default");
                 if (sh != null) glassMat = new Material(sh) { name = "MemoriesGlassAdditive" };
                 BuildPool(glass, PoolGlass, "FxGlass", glassTex, glassMat);
             }
             if (dustAlpha != null && dustAlpha.texture != null)
-                BuildPool(dust, PoolDust, "FxDust", dustAlpha.texture, null);
+            {
+                dustTex = WhiteFromGray(dustAlpha.texture, 1f);
+                BuildPool(dust, PoolDust, "FxDust", dustTex, null);
+            }
             if (ballSprite != null && ballSprite.texture != null)
-                BuildPool(ball, PoolBall, "FxBall", ballSprite.texture, null);
+            {
+                // Ball_Blur_02 的灰度峰值只有 92/255；真值材质是 HDR 色（15/8/24）叠 AlphaSeperate，
+                // LDR 下按 3× 增益提亮核心，近似 HDR bloom。
+                ballTex = WhiteFromGray(ballSprite.texture, 3f);
+                BuildPool(ball, PoolBall, "FxBall", ballTex, null);
+            }
 
             // prewarm=true：首帧就按稳态铺满（固定步长，可复现）
             Advance(PrewarmSeconds);
@@ -180,13 +190,12 @@ namespace TkfmPlayer
             p.x = Mathf.Cos(ang) * r * GlassShapeX * FxUnit;
             p.y = Mathf.Sin(ang) * r * GlassShapeY * FxUnit;
             p.rot = Rand(0f, 360f);
-            // rotation3D X 150°–200°：y 方向压缩 |cos|（0.87–1.0）
-            float tilt = Rand(150f, 200f) * Mathf.Deg2Rad;
-            p.tiltY = Mathf.Abs(Mathf.Cos(tilt));
-            p.frame = rnd.Next(0, 5);          // UV 5×1：每粒子整寿命固定一帧
+            // 真值没有 rotation3D；粒子是正向 billboard。早先的 tiltY 压缩是推断，去掉。
+            p.tiltY = 1f;
+            p.frame = 0;
             p.tint = RandColor(new Color(0.3538f, 0.5393f, 1f, 0.4745f),
                                new Color(1f, 0.5991f, 0.8290f, 0.4275f));
-            p.img.uvRect = new Rect(p.frame / 5f, 0f, 1f / 5f, 1f);
+            p.img.uvRect = GlassFrame(0f);
             p.img.gameObject.SetActive(true);
         }
 
@@ -203,10 +212,10 @@ namespace TkfmPlayer
             p.speed = Rand(DustVelMin, DustVelMax);
             p.rot = Rand(0f, 360f);
             p.rotRate = RotBySpeedK * Mathf.Lerp(1f, RotBySpeedEnd, Mathf.Clamp01(p.speed));  // rad/s
-            p.frame = rnd.Next(0, 4);          // UV 2×2
+            p.frame = 0;
             p.tint = RandColor(new Color(0.4858f, 0.5036f, 1f, 1f),
                                new Color(1f, 0.4670f, 0.7709f, 1f));
-            p.img.uvRect = Frame2x2(p.frame);
+            p.img.uvRect = DustFrame(0f);
             p.img.gameObject.SetActive(true);
         }
 
@@ -248,12 +257,14 @@ namespace TkfmPlayer
                 if (age >= p.life) { Kill(p); continue; }
                 float t = age / p.life;
                 float a = GlassAlpha(t);
+                p.frame = Mathf.Min(4, (int)(age * 30f));
+                p.img.uvRect = GlassFrame(age);
                 var rt = p.img.rectTransform;
                 rt.sizeDelta = new Vector2(p.size, p.size * p.tiltY);
                 rt.anchoredPosition = new Vector2(p.x, p.y);
                 rt.localRotation = Quaternion.Euler(0f, 0f, p.rot);
                 p.img.color = new Color(p.tint.r, p.tint.g, p.tint.b, p.tint.a * a);
-                if (a <= 0f) p.img.enabled = false; else p.img.enabled = true;
+                p.img.enabled = a > 0f;
             }
         }
 
@@ -269,12 +280,14 @@ namespace TkfmPlayer
                 float hdr = SparkleHdr(t);
                 float size = p.size * SizeMul * SizeCurve(t);
                 p.rot += p.rotRate * Mathf.Rad2Deg * dt;
+                p.frame = Mathf.Min(3, (int)(age * 30f));
+                p.img.uvRect = DustFrame(age);
                 var rt = p.img.rectTransform;
                 rt.sizeDelta = new Vector2(size, size);
                 rt.anchoredPosition = new Vector2(p.x, p.y + p.speed * FxUnit * age);
                 rt.localRotation = Quaternion.Euler(0f, 0f, p.rot);
                 p.img.color = SparkleTint(p.tint, hdr);
-                p.img.enabled = hdr > 0f;
+                p.img.enabled = true;
             }
         }
 
@@ -293,7 +306,7 @@ namespace TkfmPlayer
                 rt.sizeDelta = new Vector2(size, size);
                 rt.anchoredPosition = new Vector2(p.x, p.y + p.speed * FxUnit * age);
                 p.img.color = SparkleTint(p.tint, hdr);
-                p.img.enabled = hdr > 0f;
+                p.img.enabled = true;
             }
         }
 
@@ -304,22 +317,16 @@ namespace TkfmPlayer
         }
 
         // ================================================================ 曲线（真值）
-        /// <summary>Glass 可见窗口：0@0 → 0.829@14.3% → 0@28.6%，之后恒 0（一闪而过）。</summary>
+        /// <summary>Glass ColorModule alpha：0@0 → 0.829@10% → 0@100%（全寿命缓慢淡出）。</summary>
         public static float GlassAlpha(float t)
         {
-            if (t <= 0f || t >= 0.286f) return 0f;
-            if (t < 0.143f) return Mathf.Lerp(0f, 0.829f, t / 0.143f);
-            return Mathf.Lerp(0.829f, 0f, (t - 0.143f) / (0.143f));
+            if (t <= 0f || t >= 1f) return 0f;
+            if (t < 0.10f) return Mathf.Lerp(0f, 0.829f, t / 0.10f);
+            return Mathf.Lerp(0.829f, 0f, (t - 0.10f) / 0.90f);
         }
 
-        /// <summary>Dust/Ball HDR 亮度：0 最亮 → 14.3% 变暗（0.18）→ 28.6% 归零。</summary>
-        public static float SparkleHdr(float t)
-        {
-            if (t <= 0f) return 1f;
-            if (t >= 0.286f) return 0f;
-            if (t < 0.143f) return Mathf.Lerp(1f, 0.18f, t / 0.143f);
-            return Mathf.Lerp(0.18f, 0f, (t - 0.143f) / 0.143f);
-        }
+        /// <summary>Dust/Ball 的 ColorModule 关闭；可见性完全由 SizeOverLifetime 控制。</summary>
+        public static float SparkleHdr(float t) => 1f;
 
         /// <summary>SizeOverLifetime 曲线：0 → 1@45.55% → 0（模块 scalar 1.5 在调用处乘）。</summary>
         public static float SizeCurve(float t)
@@ -331,31 +338,52 @@ namespace TkfmPlayer
 
         static Color SparkleTint(Color tint, float hdr)
         {
-            // uGUI 不具备 HDR 顶点色；用「提亮 + alpha」近似 15/8/24 这类超白亮度
-            var c = Color.Lerp(tint, Color.white, 0.35f * (1f - hdr));
+            // uGUI 不具备 HDR 顶点色；真值 startColor 偏蓝/粉、材质是 HDR 白核心，
+            // 这里提亮 50% 近似 15/8/24 的超白观感。
+            var c = Color.Lerp(tint, Color.white, 0.5f);
             c.a = hdr;
             return c;
         }
 
-        static Rect Frame2x2(int frame)
+        /// <summary>Glass UVModule：5×1 序列帧、30fps、cycleCount=1（播完停在最后一帧）。</summary>
+        static Rect GlassFrame(float age)
         {
-            int col = frame & 1, row = (frame >> 1) & 1;
+            int f = Mathf.Min(4, Mathf.Max(0, (int)(age * 30f)));
+            return new Rect(f / 5f, 0f, 1f / 5f, 1f);
+        }
+
+        /// <summary>Dust UVModule：2×2 序列帧、30fps、cycleCount=1。</summary>
+        static Rect DustFrame(float age)
+        {
+            int f = Mathf.Min(3, Mathf.Max(0, (int)(age * 30f)));
+            int col = f & 1, row = (f >> 1) & 1;
             return new Rect(col * 0.5f, row * 0.5f, 0.5f, 0.5f);
         }
 
         // ================================================================ 纹理/工具
-        static Texture2D WhiteAlpha(Texture2D src)
+        /// <summary>
+        /// 粒子图集在 uis 里是「灰度 alpha 图」（RGBA 的 alpha 恒 255，形状/渐变全在 RGB），
+        /// 不能直接用 `px.a`。转成白色 RGB + 灰度作 alpha 的贴图：
+        ///   · Glass__Ef_gradient2_alpha 是竖向渐变条；
+        ///   · Sparkle1__Dust_001_alpha 是 2×2 碎片序列帧；
+        ///   · Sparkle__Ball_Blur_02 是柔光球。
+        /// 之前误用 alpha 通道 → 三组粒子都成了黑色/白色实心方块。
+        /// </summary>
+        static Texture2D WhiteFromGray(Texture2D src, float gain = 1f)
         {
-            int w = src.width, h = src.height;
-            var tex = new Texture2D(w, h, TextureFormat.RGBA32, false);
+            var tex = new Texture2D(src.width, src.height, TextureFormat.RGBA32, false);
             var px = src.GetPixels32();
             var outPx = new Color32[px.Length];
-            for (int i = 0; i < px.Length; i++) outPx[i] = new Color32(255, 255, 255, px[i].a);
+            for (int i = 0; i < px.Length; i++)
+            {
+                int a = Mathf.Clamp(Mathf.RoundToInt(px[i].r * gain), 0, 255);
+                outPx[i] = new Color32(255, 255, 255, (byte)a);
+            }
             tex.SetPixels32(outPx);
             tex.Apply(false, false);
             tex.wrapMode = TextureWrapMode.Clamp;
             tex.filterMode = FilterMode.Bilinear;
-            tex.name = "FxGlassWhiteAlpha";
+            tex.name = src.name + "_white";
             return tex;
         }
 
@@ -452,6 +480,8 @@ namespace TkfmPlayer
         {
             if (glassMat != null) KillObj(glassMat);
             if (glassTex != null) KillObj(glassTex);
+            if (dustTex != null) KillObj(dustTex);
+            if (ballTex != null) KillObj(ballTex);
         }
     }
 }

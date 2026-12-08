@@ -102,7 +102,7 @@ public static class CgMemoriesShot
             UnityEngine.Object.DestroyImmediate(tex);
 
             /* ---- 任务 B2：背景 Effect（Glass 大光片 / Dust 小碎片 / Ball 光球）
-             * 三个固定时间点出图；每次先推进到三组都可见（Glass/Dust 只在寿命前 28.6% 可见）。 */
+             * 三个固定时间点出图；每次先推进到三组都可见。 */
             for (int i = 0; i < 3; i++)
             {
                 AdvanceFxUntilVisible(ui);
@@ -173,6 +173,14 @@ public static class CgMemoriesShot
             WritePng(tex, Path.Combine(shotDir, "event_detail.png"));
             st = Stats(tex);
             Check("event-detail-white-plates", st.whiteFrac > 0.05f, st.whiteFrac);
+            UnityEngine.Object.DestroyImmediate(tex);
+
+            /* 【2026-12-07】16:9 对照帧（与用户给的 864×1536 游戏截图同口径）：按高度适配时
+             * 画布宽 = 2588×864/1536 = 1455.75，子条 1000 占 68.7%、两侧留白 15.6%。 */
+            tex = Capture(canvas, cam, 864, 1536);
+            WritePng(tex, Path.Combine(shotDir, "event_detail_16x9.png"));
+            st = Stats(tex);
+            Check("event-detail-16x9-white-plates", st.whiteFrac > 0.03f, st.whiteFrac);
             UnityEngine.Object.DestroyImmediate(tex);
 
             ui.Close();

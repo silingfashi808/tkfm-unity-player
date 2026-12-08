@@ -2,8 +2,12 @@
 //
 // 真值来源（work/out/disasm_mem/UI_Memories_nodes.{txt,json} + UI_Memories_full.json）：
 //   · 设计基准 1142×2588（Timeline/Dark 的 sizeDelta 反推；CanvasScaler 按高度适配）。
-//   · Background = ImgBG（1680×2688，bg1002 原图拉伸）+ Shadow（UIbak_021 径向暗角，
-//     黑 α=0.502）+ Back（顶部 350 高 UIbak_001，黑 α=0.502）；Effect 粒子在 Shadow 之下。
+//   · Background = ImgBG（1680×2688，bg1002 原图拉伸）+ Shadow（UIbak_021，340×340
+//     border 169 的**径向 alpha**，黑 α=0.502：中心几乎不压暗、四周渐黑）+ Back（顶部
+//     350 高 UIbak_001，黑 α=0.502）；Effect 粒子在 Shadow 之下。
+//     2026-12-07 修正：此前把 Shadow 当成整屏均匀 50% 黑幕（sprite=null），导致背景暗一倍、
+//     动态三角全被压掉；同时 9-slice 倍率用错（PPU=100 时应为 mult=1，不是 100）让所有
+//     九宫格素材按整图拉伸——圆角/描边/阴影全部丢失。本轮两处都按 prefab 修正。
 //   · 页签 BtnFemdom/BtnEvent：420×128 @ x=±275、中心距顶 280。Back 是 6px 白 α0.235；
 //     只有选中页签显示 Now 组（6px 纯白下划线 + UIicon_023 纹章 α0.235 + UIbtn_012 箭头 +
 //     UIbak_036 紫 #BA7EFF α0.784 铭牌）；文字 48 白、居中（Prefab Text 210,-64 pivot 0.5）。
@@ -448,16 +452,16 @@ namespace TkfmPlayer
 
             if (hasRawBg)
             {
-                /* 【2026-12-05 校准】Shadow 在序列化里是 UIBak_021（340×340，border 169）+ 黑 α=0.502。
-                 * 但游戏截图实测：banner 像素亮度 ≈ 原图（202 vs 201），背景整体 ≈ 0.55×bg1002
-                 * （k 分段 0.51~0.60，中心与边缘一致）—— 说明实际是**全屏均匀压暗**，
-                 * 不是 alpha 径向暗角（UIBak_021 的径向图案来自 _alpha 图集，UISprite 对纯色 tint
-                 * 走的是 RGB×顶点色，不读那张 alpha）。这里按实测用均匀黑幕。 */
+                /* 【2026-12-07 修正】Shadow 真值 = UIBak_021（340×340，径向 alpha：中心 10、
+                 * 边缘 255，border 169）+ 黑 α=0.502。之前把它当成"整屏均匀压暗"（sprite=null）
+                 * 导致背景比游戏暗一倍、动态三角/光片全被压掉。恢复 prefab 原样：
+                 * 九宫格拉伸（border 169 1:1），中心几乎不压暗、四周 50% 黑。 */
                 var shadeGo = Panel("Shadow", rootGo.transform, ShadowColor);
                 Stretch((RectTransform)shadeGo.transform);
                 var shadeImg = shadeGo.GetComponent<Image>();
-                shadeImg.sprite = null;
-                shadeImg.type = Image.Type.Simple;
+                shadeImg.sprite = UiSprite("shadow", null, new Vector4(169, 169, 169, 169));
+                shadeImg.type = Image.Type.Sliced;
+                shadeImg.pixelsPerUnitMultiplier = 1f;
                 shadeImg.raycastTarget = false;
             }
 
@@ -471,7 +475,7 @@ namespace TkfmPlayer
             var topImg = topGo.GetComponent<Image>();
             topImg.sprite = UiSprite("panel", null, new Vector4(10, 10, 10, 10));
             topImg.type = Image.Type.Sliced;
-            topImg.pixelsPerUnitMultiplier = 100f;
+            topImg.pixelsPerUnitMultiplier = 1f;   // 素材 PPU=1 → border 1:1 设计像素
             topImg.raycastTarget = false;
 
             // 返回键（UIbtn_043 自带箭头；-13,-168 是 prefab 真值，左缘故意出屏一点）
@@ -601,7 +605,9 @@ namespace TkfmPlayer
             scrollHandleRt.anchoredPosition = Vector2.zero;
             var handleImg = handleGo.GetComponent<Image>();
             handleImg.sprite = UiSprite("handle", null, new Vector4(10, 10, 10, 10));
-            handleImg.type = Image.Type.Simple;   // 20 宽 = 左右 border 之和，Simple 更稳
+            // 20 宽 = 左右 border 之和（10+10），上下 border 10 保留圆头、中段按高度拉伸。
+            handleImg.type = Image.Type.Sliced;
+            handleImg.pixelsPerUnitMultiplier = 1f;
             handleImg.raycastTarget = false;
             var ho = handleGo.AddComponent<Outline>();
             ho.effectColor = new Color(0.305f, 0.314f, 0.509f, 0.30f);
@@ -901,7 +907,7 @@ namespace TkfmPlayer
             var img = go.GetComponent<Image>();
             img.sprite = UiSprite("sub_item", "ui_bak_row.png", new Vector4(50, 86, 50, 18));
             img.type = Image.Type.Sliced;
-            img.pixelsPerUnitMultiplier = 100f;
+            img.pixelsPerUnitMultiplier = 1f;
             img.raycastTarget = enabled;
             if (enabled)
             {
