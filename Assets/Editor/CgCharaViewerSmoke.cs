@@ -122,19 +122,6 @@ public static class CgCharaViewerSmoke
                   && vroot.Find("BtnBack") != null && vroot.Find("Name") != null,
                   vroot == null ? "ViewerRoot 缺失"
                       : $"topbar={vroot.Find("TopBar") != null} back={vroot.Find("BtnBack") != null} name={vroot.Find("Name") != null}");
-            // ---- 任务 C：鉴赏页返回键/角色名与回忆页页头同口径
-            var vb = viewer.ViewerBackSize;
-            Check("viewer-chrome-back",
-                  Mathf.Abs(vb.x - CgPageChrome.CanvasBackW) < 0.1f
-                  && Mathf.Abs(vb.y - CgPageChrome.CanvasBackH) < 0.1f
-                  && Mathf.Abs(viewer.ViewerBackCenterFromTop - CgPageChrome.CanvasBackCenterY) < 0.1f
-                  && Mathf.Abs(viewer.ViewerBackLeft - CgPageChrome.BackX * CgPageChrome.K) < 0.1f,
-                  $"size={vb} centerTop={viewer.ViewerBackCenterFromTop:F2} left={viewer.ViewerBackLeft:F2}");
-            Check("viewer-chrome-name-row",
-                  Mathf.Abs(viewer.ViewerNameCenterFromTop - CgPageChrome.CanvasBackCenterY) < 0.1f
-                  && viewer.ViewerNameLeft >= CgPageChrome.CanvasBackW + CgPageChrome.BackX * CgPageChrome.K + 7.9f,
-                  $"nameTop={viewer.ViewerNameCenterFromTop:F2} nameLeft={viewer.ViewerNameLeft:F2}"
-                  + $"（返回键右缘 {CgPageChrome.CanvasBackW + CgPageChrome.BackX * CgPageChrome.K:F1} + 8）");
 
             // ---- 2a) 分类真值（2026-11-26）
             Check("cat-counts",
@@ -410,7 +397,7 @@ public static class CgCharaViewerSmoke
             //        Back/Now = 全槽宽 3.6 底缘线；Now 仅选中态激活。state：此刻分类=all。
             var tabAllRt = tabAllGo != null ? (RectTransform)tabAllGo.transform : null;
             var tabAllTextRt = tabAllGo != null ? tabAllGo.transform.Find("Text") as RectTransform : null;
-            float tabStep = (720f - 24f * 2f) / 5f;      // 可用 672 ÷ 5 槽 = 134.4（筛选上移后不再让位）
+            float tabStep = (720f - 24f * 2f - 24f) / 5f;      // 可用 648 ÷ 5 槽 = 129.6
             string geoDetail = tabAllRt == null || tabAllTextRt == null
                 ? $"tabAll={tabAllRt != null} text={tabAllTextRt != null}"
                 : $"hit=({tabAllRt.sizeDelta.x:F1},{tabAllRt.sizeDelta.y:F1}) " +
@@ -419,10 +406,10 @@ public static class CgCharaViewerSmoke
             Check("cat-tab-geometry",
                   tabAllRt != null && tabAllTextRt != null
                   && Mathf.Abs(tabAllRt.sizeDelta.x - (tabStep - 4f)) < 0.5f
-                  && Mathf.Abs(tabAllRt.sizeDelta.y - CgPageChrome.CanvasTabRowH) < 0.5f
+                  && Mathf.Abs(tabAllRt.sizeDelta.y - 74f) < 0.5f
                   && Mathf.Approximately(tabAllTextRt.anchorMin.y, 1f)
                   && Mathf.Approximately(tabAllTextRt.pivot.y, 0.5f)
-                  && Mathf.Abs(tabAllTextRt.anchoredPosition.y - (-CgPageChrome.CanvasTabRowH * 0.5f)) < 0.5f,
+                  && Mathf.Abs(tabAllTextRt.anchoredPosition.y - (-37f)) < 0.5f,
                   geoDetail);
             bool tabLinesOk = true;
             var tabAllBack = tabAllGo != null ? tabAllGo.transform.Find("Back") : null;
@@ -433,7 +420,7 @@ public static class CgCharaViewerSmoke
                 if (lrt == null || !Mathf.Approximately(lrt.anchorMin.x, 0f)
                     || !Mathf.Approximately(lrt.anchorMax.x, 1f)
                     || Mathf.Abs(lrt.sizeDelta.x) > 0.01f
-                    || Mathf.Abs(lrt.sizeDelta.y - 6f * CgPageChrome.K) > 0.1f)
+                    || Mathf.Abs(lrt.sizeDelta.y - 3.6f) > 0.1f)
                     tabLinesOk = false;
             }
             Check("cat-tab-underline",
@@ -462,30 +449,8 @@ public static class CgCharaViewerSmoke
              *     断言 Viewport 上有一张 raycastTarget 的全屏 Graphic（拖拽命中面）。
              *  ③ 惯性手感：decelerationRate 0.135 → 0.07（阻尼更慢，单次甩动行程约 2 倍）。 */
             float vpTop = viewer.Grid.GridViewportTop;
-            Check("grid-viewport-top", Mathf.Abs(vpTop - 480f * CgPageChrome.K) < 1f
-                  && vpTop >= CgPageChrome.CanvasTabCenterY + CgPageChrome.CanvasTabRowH * 0.5f,
-                  $"viewportTop={vpTop:F1}（期望 296.75 = 回忆列表上沿 480×K；页签底缘 "
-                  + $"{CgPageChrome.CanvasTabCenterY + CgPageChrome.CanvasTabRowH * 0.5f:F1}）");
-            // ---- 页头统一（2026-12-06 任务 C）：返回键 / 筛选同排 / 标题条 / 页签距顶
-            var gb = viewer.Grid.GridBackSize;
-            Check("grid-chrome-back",
-                  Mathf.Abs(gb.x - CgPageChrome.CanvasBackW) < 0.1f
-                  && Mathf.Abs(gb.y - CgPageChrome.CanvasBackH) < 0.1f
-                  && Mathf.Abs(viewer.Grid.GridBackCenterFromTop - CgPageChrome.CanvasBackCenterY) < 0.1f
-                  && Mathf.Abs(viewer.Grid.GridBackLeft - CgPageChrome.BackX * CgPageChrome.K) < 0.1f,
-                  $"size={gb} centerTop={viewer.Grid.GridBackCenterFromTop:F2} left={viewer.Grid.GridBackLeft:F2}");
-            Check("grid-chrome-filter-row",
-                  Mathf.Abs(viewer.Grid.GridFilterCenterFromTop - CgPageChrome.CanvasBackCenterY) < 0.1f
-                  && Mathf.Approximately(viewer.Grid.GridFilterSize.x, 240f)
-                  && Mathf.Approximately(viewer.Grid.GridFilterSize.y, 64f),
-                  $"centerTop={viewer.Grid.GridFilterCenterFromTop:F2} size={viewer.Grid.GridFilterSize}");
-            Check("grid-chrome-title",
-                  Mathf.Abs(viewer.Grid.GridTitleCenterFromTop - CgPageChrome.CanvasTitleCenterY) < 0.1f
-                  && Mathf.Abs(viewer.Grid.GridTitleBandHeight - CgPageChrome.CanvasTitleBandH) < 0.2f,
-                  $"centerTop={viewer.Grid.GridTitleCenterFromTop:F2} h={viewer.Grid.GridTitleBandHeight:F2}");
-            Check("grid-chrome-tab-center",
-                  Mathf.Abs(viewer.Grid.GridTabCenterFromTop - CgPageChrome.CanvasTabCenterY) < 0.1f,
-                  viewer.Grid.GridTabCenterFromTop);
+            Check("grid-viewport-top", Mathf.Abs(vpTop - 183f) < 1f && vpTop >= 175f,
+                  $"viewportTop={vpTop:F1}（期望 183 = 138+37+8；标签底缘 175，旧版 319.6）");
             Check("grid-scroll-hit-surface", viewer.Grid.ScrollHitSurface,
                   "Viewport 全屏透明 Graphic 承担拖拽（空档不再吞滑动）");
             Check("grid-scroll-inertia-lenient",

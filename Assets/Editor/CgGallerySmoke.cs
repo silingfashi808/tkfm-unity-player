@@ -123,36 +123,29 @@ public static class CgGallerySmoke
             var rects = gallery.LayoutRects();
             foreach (var kv in rects)
                 Debug.Log($"[gallery-smoke] rect {kv.Key} {kv.Value.xMin:F0},{kv.Value.yMin:F0} {kv.Value.width:F0}x{kv.Value.height:F0}");
-            if (rects.TryGetValue("head", out var rHead) && rects.TryGetValue("back", out var rBack))
-                Check("layout-back-in-head", rBack.yMin >= rHead.yMin - 1 && rBack.yMax <= rHead.yMax + 1,
-                    $"back {rBack.yMin:F0}..{rBack.yMax:F0} in head {rHead.yMin:F0}..{rHead.yMax:F0}");
-            if (rects.TryGetValue("head", out var rHeadT) && rects.TryGetValue("title", out var rTitle))
-                Check("layout-title-below-head", rTitle.yMax <= rHeadT.yMin + 1f,
-                    $"title.yMax={rTitle.yMax:F0} <= head.yMin={rHeadT.yMin:F0}");
-            if (rects.TryGetValue("title", out var rTitle2) && rects.TryGetValue("main", out var rMain0))
-                Check("layout-main-under-title", rMain0.yMax <= rTitle2.yMin + 1f,
-                    $"main.yMax={rMain0.yMax:F0} <= title.yMin={rTitle2.yMin:F0}");
-            // 2026-12-06 任务 C：页头几何与回忆页统一（画布单位 accessor，不受批跑屏幕尺寸影响）
-            var gBack = gallery.BackButtonSize;
-            Check("gallery-chrome-back",
-                Mathf.Abs(gBack.x - CgPageChrome.CanvasBackW) < 0.1f
-                && Mathf.Abs(gBack.y - CgPageChrome.CanvasBackH) < 0.1f
-                && Mathf.Abs(gallery.BackCenterFromTop - CgPageChrome.CanvasBackCenterY) < 0.1f
-                && Mathf.Abs(gallery.BackLeft - CgPageChrome.BackX * CgPageChrome.K) < 0.1f,
-                $"size={gBack} centerTop={gallery.BackCenterFromTop:F2} left={gallery.BackLeft:F2}");
-            Check("gallery-chrome-title",
-                Mathf.Abs(gallery.TitleCenterFromTop - CgPageChrome.CanvasTitleCenterY) < 0.1f
-                && Mathf.Abs(gallery.TitleBandHeight - CgPageChrome.CanvasTitleBandH) < 0.2f,
-                $"centerTop={gallery.TitleCenterFromTop:F2} h={gallery.TitleBandHeight:F2}");
+            if (rects.TryGetValue("head", out var rHead) && rects.TryGetValue("title", out var rTitle))
+                Check("layout-title-in-head", rTitle.yMin >= rHead.yMin - 1 && rTitle.yMax <= rHead.yMax + 1,
+                    $"{rTitle.yMin:F0}..{rTitle.yMax:F0} in {rHead.yMin:F0}..{rHead.yMax:F0}");
+            // 【2026-12-07】只保留左上返回按钮：位于 Head 内、标题不与其重叠、点击回调生效。
+            if (rects.TryGetValue("head", out var rHeadB) && rects.TryGetValue("back", out var rBack)
+                && rects.TryGetValue("title", out var rTitleB))
+                Check("layout-back-in-head",
+                    rBack.yMin >= rHeadB.yMin - 1 && rBack.yMax <= rHeadB.yMax + 1
+                    && rBack.xMin >= rHeadB.xMin - 1 && rBack.xMax <= rHeadB.xMax + 1,
+                    $"back {rBack.xMin:F0},{rBack.yMin:F0} {rBack.width:F0}x{rBack.height:F0} in head {rHeadB.xMin:F0}..{rHeadB.xMax:F0}");
+            if (rects.TryGetValue("back", out var rBack2) && rects.TryGetValue("title", out var rTitle2))
+                Check("layout-title-right-of-back", rTitle2.xMin >= rBack2.xMax - 1,
+                    $"title.xMin={rTitle2.xMin:F0} >= back.xMax={rBack2.xMax:F0}");
             {
                 int backClicks = 0;
+                var oldCb = gallery.OnBackRequested;
                 gallery.OnBackRequested = () => backClicks++;
                 var gbGo = GameObject.Find("GalleryBtnBack");
                 var gbBtn = gbGo != null ? gbGo.GetComponent<UnityEngine.UI.Button>() : null;
                 Check("gallery-back-button-exists", gbBtn != null, gbGo != null ? gbGo.name : "null");
                 if (gbBtn != null) gbBtn.onClick.Invoke();
                 Check("gallery-back-callback", backClicks == 1, backClicks);
-                gallery.OnBackRequested = null;
+                gallery.OnBackRequested = oldCb;
             }
             if (rects.TryGetValue("head", out var rHead2) && rects.TryGetValue("filterBtn", out var rBtn)
                 && rects.TryGetValue("main", out var rMain) && rects.TryGetValue("strip", out var rStrip))

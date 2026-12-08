@@ -131,8 +131,7 @@ namespace TkfmPlayer
         RawImage bgImage;
         RectTransform bgRect;
         RectTransform mainRect, gridContent, stripContent;
-        RectTransform headRect, titleRect, filterBtnRect, stripPanelRect;
-        RectTransform backRect, countRect;
+        RectTransform headRect, titleRect, filterBtnRect, stripPanelRect, backRect;
         RectTransform popupPanel, popupSearchRect;
         RectTransform gridViewportRt;
         GameObject popupRoot;
@@ -346,32 +345,40 @@ namespace TkfmPlayer
                 bgTex != null ? new Color(0.02f, 0.02f, 0.035f, 0.45f) : new Color(0.035f, 0.035f, 0.05f, 1f));
             Stretch((RectTransform)scrim.transform);
 
-            // ---- 顶部（2026-12-06 任务 C：与回忆页页头统一）
-            // 返回键与计数同一行（中心距顶 103.87）；「CG 图鉴」进全宽标题条（中心距顶 272.03）。
-            // Head 只作为透明行容器/版式基准，不再画 76px 深色条。
-            var head = Panel("Head", root.transform, new Color(0, 0, 0, 0));
+            // ---- 顶部：返回 / 标题 / 计数（搜索已并入弹窗，2026-11-08）
+            // 【2026-12-07】格局回退到页头统一之前，只保留左上返回按钮（回忆页同款箭头胶囊）。
+            var head = Panel("Head", root.transform, new Color(0.09f, 0.08f, 0.11f, 0.98f));
             var hrt = (RectTransform)head.transform;
             headRect = hrt;
             hrt.anchorMin = new Vector2(0, 1); hrt.anchorMax = new Vector2(1, 1);
-            hrt.pivot = new Vector2(0.5f, 1); hrt.sizeDelta = new Vector2(0, 145); hrt.anchoredPosition = Vector2.zero;
-            head.GetComponent<Image>().raycastTarget = false;
+            hrt.pivot = new Vector2(0.5f, 1); hrt.sizeDelta = new Vector2(0, 76); hrt.anchoredPosition = Vector2.zero;
 
-            var back = CgPageChrome.BuildBackButton(head.transform, data, CgPageChrome.K,
-                () => OnBackRequested?.Invoke(), key => LoadedSprite(key), "GalleryBtnBack");
+            var back = Panel("GalleryBtnBack", hrt, Color.white);
             backRect = (RectTransform)back.transform;
+            backRect.anchorMin = backRect.anchorMax = new Vector2(0, 1);
+            backRect.pivot = new Vector2(0, 1);
+            backRect.sizeDelta = new Vector2(150, 65);
+            backRect.anchoredPosition = new Vector2(12, -5);
+            var backImg = back.GetComponent<Image>();
+            backImg.sprite = CgPageChrome.BackSprite(data, key => LoadedSprite(key));
+            backImg.type = Image.Type.Simple;
+            backImg.raycastTarget = true;
+            var backBtn = back.AddComponent<Button>();
+            backBtn.targetGraphic = backImg;
+            backBtn.onClick.AddListener(() => OnBackRequested?.Invoke());
 
-            countText = NewText("Count", head.transform, font, 18, new Color(0.55f, 0.56f, 0.60f, 1f), TextAnchor.MiddleRight);
+            var title = NewText("Title", hrt, font, 28, new Color(0.95f, 0.92f, 0.86f, 1f), TextAnchor.MiddleLeft);
+            var trt = (RectTransform)title.transform;
+            titleRect = trt;
+            trt.anchorMin = new Vector2(0, 0.5f); trt.anchorMax = new Vector2(0, 0.5f);
+            trt.pivot = new Vector2(0, 0.5f); trt.sizeDelta = new Vector2(200, 36); trt.anchoredPosition = new Vector2(176, 10);
+            title.text = "CG 图鉴";
+            countText = NewText("Count", hrt, font, 14, new Color(0.55f, 0.56f, 0.60f, 1f), TextAnchor.MiddleRight);
             var crt = (RectTransform)countText.transform;
-            countRect = crt;
-            crt.anchorMin = new Vector2(1, 1); crt.anchorMax = new Vector2(1, 1);
-            crt.pivot = new Vector2(1, 0.5f);
-            crt.sizeDelta = new Vector2(320, 22);
-            crt.anchoredPosition = new Vector2(-24, -CgPageChrome.CanvasBackCenterY);
+            crt.anchorMin = new Vector2(1, 0.5f); crt.anchorMax = new Vector2(1, 0.5f);
+            crt.pivot = new Vector2(1, 0.5f); crt.sizeDelta = new Vector2(320, 22);
+            crt.anchoredPosition = new Vector2(-24, 10);   // 头部右侧（2026-11-08 布局均衡：填头部右空）
             countText.text = $"{chars.Count} 角色 · {TotalSlots} CG";
-
-            var titleBand = CgPageChrome.BuildTitleBand(root.transform, data, font, CgPageChrome.K,
-                                                        "CG 图鉴", out _);
-            titleRect = (RectTransform)titleBand.transform;
 
             // ---- 主区
             var main = Panel("Main", root.transform, new Color(0, 0, 0, 0.15f));
@@ -380,8 +387,7 @@ namespace TkfmPlayer
             // 角色条顶 = 48 + 504 = 552；其上留 76 给筛选入口按钮（浮在主区底缘，同游戏
             // 回想界面把"稀有度"按钮放在卡列表正上方），主区底 = 552 + 76 = 628
             mainRect.offsetMin = new Vector2(0, StripHeight + BottomGap + 76);
-            // 2026-12-06 任务 C：主区顶 = 标题条底 309.7 + 2（原 76 的深色 Head 条作废）
-            mainRect.offsetMax = new Vector2(0, -311.7f);
+            mainRect.offsetMax = new Vector2(0, -76);
             main.AddComponent<RectMask2D>();
 
             var gridGo = new GameObject("GridScroll", typeof(RectTransform), typeof(ScrollRect));
@@ -1908,12 +1914,10 @@ namespace TkfmPlayer
         /// <summary>冒烟用：本页解析出的 gallery 数据根（跨界面复用断言取同一仓库实例）。</summary>
         public string DataRootForTest => galleryRoot;
 
-        // ---- 页头几何只读钩子（2026-12-06 任务 C：与回忆页/角色鉴赏返回键一致性断言）
+        // ---- 页头只读钩子（2026-12-07：仅返回键保留页头统一样式，其余回退旧格局）
         public Vector2 BackButtonSize => backRect != null ? backRect.sizeDelta : Vector2.zero;
-        public float BackCenterFromTop => backRect != null ? -backRect.anchoredPosition.y : -1f;
+        public float BackCenterFromTop => backRect != null ? -backRect.anchoredPosition.y + backRect.rect.height * 0.5f : -1f;
         public float BackLeft => backRect != null ? backRect.anchoredPosition.x : 0f;
-        public float TitleCenterFromTop => titleRect != null ? -titleRect.anchoredPosition.y : -1f;
-        public float TitleBandHeight => titleRect != null ? titleRect.rect.height : -1f;
 
         /// <summary>冒烟用：条带首卡的角色 id（-1 = 空）。</summary>
         public int FirstStripCharIdForTest =>
@@ -2034,9 +2038,8 @@ namespace TkfmPlayer
                 d[k] = Rect.MinMaxRect(a.x, a.y, b.x, b.y);
             }
             Add("head", headRect);
-            Add("title", titleRect);
             Add("back", backRect);
-            Add("count", countRect);
+            Add("title", titleRect);
             Add("filterBtn", filterBtnRect);
             Add("main", mainRect);
             Add("strip", stripPanelRect);

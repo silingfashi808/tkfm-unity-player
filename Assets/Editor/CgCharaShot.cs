@@ -127,10 +127,9 @@ public static class CgCharaShot
             }
             Check("grid-4col-bands", bandOk == 4,
                   $"bands=[{string.Join(",", bandFracs.ConvertAll(f => f.ToString("P1")))}]（每列带非背景 >5%）");
-            // 顶部返回（x -8..162，中心距顶 103.87）/ 筛选（x 456..696，同排）按钮带：白胶囊近白像素
-            //（2026-12-06 任务 C：返回键=回忆页 UIbtn_043 170.57×74.19；两钮中心距顶均 103.87）
-            int backWhite = NearWhiteCount(gridPx, w, 0, 1457, 166, 1535, 200);
-            int filterWhite = NearWhiteCount(gridPx, w, 456, 1462, 696, 1530, 200);
+            // 顶部返回（x 16..166）/ 筛选（x 456..696）按钮带：白胶囊近白像素
+            int backWhite = NearWhiteCount(gridPx, w, 16, 1517, 166, 1582, 200);
+            int filterWhite = NearWhiteCount(gridPx, w, 456, 1516, 696, 1580, 200);
             Check("grid-top-buttons", backWhite > 300 && filterWhite > 300,
                   $"back={backWhite} filter={filterWhite} 近白像素（白胶囊按钮带）");
             Debug.Log("[chara-shot] grid -> chara_shot_grid.png");
