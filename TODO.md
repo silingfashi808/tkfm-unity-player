@@ -1,10 +1,38 @@
-# TODO — CG 离线播放器真机实测反馈（2026-11-11）
+# TODO — CG 离线播放器真机实测反馈（2026-11-11 起；状态同步至 2026-12-08）
 
 来源：真机详细实测反馈（Redmi Turbo 3 / 24069RA21C / 澎湃 OS 3 / Android 16 / SDK 36）。
 
-**本轮处理范围（2026-11-12）：B1、B2 防复发统一入口、F1、F2**；B3/F3/F4 仅登记。
-本轮只做代码 + PC 侧 batchmode/无头验证，**未重新做真机或 MuMu 实机验收**；
-B2 的 2026-11-11 实机验收结论保持为历史记录，与本轮防复发代码验证分开看。
+> **状态同步（2026-12-08，以本节为准）**：下文各条保留当时的原始记录，不代表当前状态。
+> 当前代码为已开源的 `main` 分支（https://github.com/silingfashi808/tkfm-unity-player），
+> 构建/验证入口见根目录 `README.md` 与 `AGENTS.md` §二；本轮只做了 PC batchmode/无头验证，
+> **没有新的真机或 MuMu 实机验收**。
+>
+> | 条目 | 当前状态（2026-12-08） |
+> |---|---|
+> | B1 HUD 关闭 | 代码已修（场景 `ShowHud: 0` + 统一显隐入口）；真机未复验 |
+> | B2 马赛克 | 11-11 真机验收通过；11-12 防复发统一入口 PC 验证通过；**GLES3 真机复验仍未做** |
+> | B3 音效循环 | 代码 + 全量音频数据已修，PC 全绿；真机听感未验 |
+> | F1 播完自动回图鉴 / 缓存清理 | 已实现，PC smoke 通过；真机长会话/OOM 未验 |
+> | F2 SKIP 确认弹窗 / 删除返回钮 | 已实现，PC smoke 通过；真机点击手感未验 |
+> | F5 / F5b / F5c 音频 | F5、F5b 已实现；F5c `dopplerLevel=0` 已入代码，**实机 A/B 未做**；F5d（近场衰减/Listener 挂点）未做 |
+> | T1 分屏 | manifest + `resizeableActivity` 配置已修，APK 已多次构建；真机分屏未验 |
+> | T2 on/off/帧率胶囊 | 已实现，PC 75 项 PASS |
+> | T4 loading ≥0.3s | 已实现，PC 73 项 PASS；真机长加载目视未验 |
+> | P1 图鉴缩略图分批 | 已实现，PC 50/50 PASS；实机复测未做 |
+> | P3 单语言导入（sc） | 已实现，`CgPipelineOptions.TextLang="sc"`；实机复测未做 |
+> | P4 音频名表免整包装载 | ①② 已实现（`AssetBundle.LoadFromFile` + 逐包回退），③「只解目录」未启用；设备端收益未量 |
+> | 全量导入 Bug1 / Bug2 / Bug5 | Bug1 已加 bundle 内 `Texture2D` 回退；Bug2 已定案为 LoadAsset 大小写问题并修；Bug5 改读 `_animationName` backer，均已入代码 |
+> | Bug3 甜蜜女仆 h2 全白 | 维持既有登记，本轮未动 |
+> | 11-19 之后新增 | 触摸/语音鉴赏、双人模式、回忆板块、图鉴分类页、导入重启与种子同步、动态三角粒子、12-08 回忆渲染真值修正与图标更新均已入 `main`；PC 冒烟通过，真机未统一复验 |
+>
+> **仍未闭环 / 待办**：① 真机回归（GLES3 / 澎湃 OS 3 / MuMu）覆盖 B1/B2/F1/F2/F5c/P1/P3/T1/T4；
+> ② F3 120fps 门槛；③ `CgFfCameraAudit` 中 savg12071 `cam-miss-no-worse` 既有 FAIL；
+> ④ APK 内 `StreamingAssets` 的 alpha_tex + cg10009.bundle 约 8.9 MB 测试资产未清；
+> ⑤ Bug3 与 F5d 维持登记。
+>
+> **历史处理范围（2026-11-12）**：B1、B2 防复发统一入口、F1、F2；B3/F3/F4 仅登记。
+> 当时只做代码 + PC 侧 batchmode/无头验证，**未重新做真机或 MuMu 实机验收**；
+> B2 的 2026-11-11 实机验收结论保持为历史记录，与本轮防复发代码验证分开看。
 
 ## 实测环境基线
 
