@@ -50,6 +50,7 @@ public static class CgHomeSmoke
             PlayerPrefs.DeleteKey(CgHomeUi.PrefFps);
             PlayerPrefs.DeleteKey(CgHomeUi.PrefClickAdv);
             PlayerPrefs.DeleteKey(CgHomeUi.PrefAutoPlay);
+            PlayerPrefs.DeleteKey(CgHomeUi.PrefNoAutoTextlessCg);
             PlayerPrefs.DeleteKey(CgHomeUi.PrefDebug);
             var data = new CgData();
             data.LoadManifest();
@@ -297,6 +298,49 @@ public static class CgHomeSmoke
                   $"auto={rr2.autoMode} pending={rr2.PendingAutoStart}");
             rr2.autoMode = svAuto2; rr2.Headless = svHeadless2; rr2.PendingAutoStart = false;
 
+            // ================================================================ 无文本 CG 展示门不自动播放（2026-12-19）
+            // ---- N1) 默认 ON（键已在开头清掉 → DefaultNoAutoTextlessCg=1；Runner 字段默认也 true）
+            Check("noauto-default-on", home.NoAutoTextlessCgUi && home.NoAutoTextlessCgToggleText == "ON",
+                  $"{home.NoAutoTextlessCgUi}/{home.NoAutoTextlessCgToggleText}");
+            Check("noauto-runner-default-on", session.Runner.NoAutoInTextlessCg,
+                  session.Runner.NoAutoInTextlessCg);
+            // ---- N2) toggle 回调：翻到 OFF / ON 各断言一次
+            bool noAutoGot = true;
+            home.OnNoAutoTextlessCgChanged = v => noAutoGot = v;
+            home.PressNoAutoTextlessCgToggle();
+            Check("noauto-off-callback", noAutoGot == false && !home.NoAutoTextlessCgUi
+                  && home.NoAutoTextlessCgToggleText == "OFF",
+                  $"{noAutoGot}/{home.NoAutoTextlessCgUi}/{home.NoAutoTextlessCgToggleText}");
+            home.PressNoAutoTextlessCgToggle();
+            Check("noauto-back-on", noAutoGot && home.NoAutoTextlessCgUi
+                  && home.NoAutoTextlessCgToggleText == "ON",
+                  $"{noAutoGot}/{home.NoAutoTextlessCgUi}/{home.NoAutoTextlessCgToggleText}");
+            // ---- N3) 持久化（真实落点 = Bootstrap.SetNoAutoInTextlessCg）+ 新实例重开回填
+            boot.SetNoAutoInTextlessCg(false);
+            Check("noauto-pref-persisted", PlayerPrefs.HasKey(CgHomeUi.PrefNoAutoTextlessCg)
+                  && PlayerPrefs.GetInt(CgHomeUi.PrefNoAutoTextlessCg, -1) == 0,
+                  PlayerPrefs.GetInt(CgHomeUi.PrefNoAutoTextlessCg, -1));
+            home.CloseSettingsPage();
+            home3.CloseSettingsPage();
+            home3.OpenSettingsPage();          // SyncPlaybackPrefs 回填 OFF
+            Check("noauto-refill-new-instance-off", !home3.NoAutoTextlessCgUi
+                  && home3.NoAutoTextlessCgToggleText == "OFF",
+                  $"{home3.NoAutoTextlessCgUi}/{home3.NoAutoTextlessCgToggleText}");
+            boot.SetNoAutoInTextlessCg(true);  // 还原默认 ON（后续胶囊样式用例基线）
+            Check("noauto-pref-restore-on", PlayerPrefs.GetInt(CgHomeUi.PrefNoAutoTextlessCg, -1) == 1,
+                  PlayerPrefs.GetInt(CgHomeUi.PrefNoAutoTextlessCg, -1));
+            home3.CloseSettingsPage();
+            home3.OpenSettingsPage();
+            Check("noauto-refill-new-instance-on", home3.NoAutoTextlessCgUi
+                  && home3.NoAutoTextlessCgToggleText == "ON",
+                  $"{home3.NoAutoTextlessCgUi}/{home3.NoAutoTextlessCgToggleText}");
+            home3.CloseSettingsPage();
+            // ---- N4) 第 5 行加入后设置子页纵向版式仍在面板内（不溢出、不压底部按钮）
+            home.OpenSettingsPage();
+            bool layoutFit = home.SettingsLayoutFits(out string layoutDetail);
+            Check("noauto-settings-layout-fits", layoutFit, layoutDetail);
+            home.CloseSettingsPage();
+
             // ================================================================ F6 调试模式（2026-11-29）
             // ---- F6-1) 默认 OFF（PrefDebug 开头已清 → CgHomeUi.DefaultDebug=0）；home3 是干净新实例
             Check("debug-default-off", !home3.DebugUi && home3.DebugToggleText == "OFF",
@@ -401,15 +445,31 @@ public static class CgHomeSmoke
                   && ap.SpriteName == "pillOff" && ColorNear(ap.TextColor, deep),
                   $"f4={ca.SpriteName}/{ca.TextColor} f5={ap.SpriteName}/{ap.TextColor}");
 
-            // ---- P5) 宽高比 ≈ 276:108（F3 三段 + F4/F5 开关，全部等比）
+            // ---- P4b) 2026-12-19 新增「CG展示不自动播放」胶囊：默认 ON = pillOn+白字；点击翻转
+            var na0 = home.NoAutoTextlessCgPill();
+            Check("p4b-noauto-default-on-pillon", na0 != null && na0.SpriteName == "pillOn"
+                  && ColorNear(na0.TextColor, Color.white) && na0.Text == "ON",
+                  $"{na0?.SpriteName}/{na0?.TextColor}/{na0?.Text}");
+            home.PressNoAutoTextlessCgToggle();   // ON -> OFF
+            var na1 = home.NoAutoTextlessCgPill();
+            Check("p4b-noauto-off-pilloff-deep", na1 != null && na1.SpriteName == "pillOff"
+                  && ColorNear(na1.TextColor, deep) && na1.Text == "OFF",
+                  $"{na1?.SpriteName}/{na1?.TextColor}/{na1?.Text}");
+            home.PressNoAutoTextlessCgToggle();   // 还原 ON
+            var na2 = home.NoAutoTextlessCgPill();
+            Check("p4b-noauto-back-on-pillon", na2 != null && na2.SpriteName == "pillOn"
+                  && ColorNear(na2.TextColor, Color.white) && na2.Text == "ON",
+                  $"{na2?.SpriteName}/{na2?.TextColor}/{na2?.Text}");
+
+            // ---- P5) 宽高比 ≈ 276:108（F3 三段 + F4/F5/新开关，全部等比）
             bool RatioOk(CgHomeUi.PillProbe p) => p != null && p.Height > 1f
                 && Mathf.Abs(p.Width / p.Height - DESIGN_W / DESIGN_H) < 0.02f;
             bool allRatio = Enumerable.Range(0, home.FpsButtonCount).All(i => RatioOk(home.FpsPill(i)))
-                            && RatioOk(ca) && RatioOk(ap);
+                            && RatioOk(ca) && RatioOk(ap) && RatioOk(na2);
             Check("pill-aspect-276-108", allRatio,
                   $"fps={home.FpsPill(0)?.Width:F1}x{home.FpsPill(0)?.Height:F1} " +
                   $"f4={ca.Width:F1}x{ca.Height:F1} f5={ap.Width:F1}x{ap.Height:F1} " +
-                  $"target={DESIGN_W/DESIGN_H:F4}");
+                  $"new={na2.Width:F1}x{na2.Height:F1} target={DESIGN_W/DESIGN_H:F4}");
 
             // ---- P6) pixelsPerUnitMultiplier 换算：= 108/显示高，且换算后左右 border 合计 ≤ 按钮宽
             //      （左右 136 固定饰件区不能溢出按钮；136/mult = 136*showH/108）
@@ -417,20 +477,21 @@ public static class CgHomeSmoke
                 && Mathf.Abs(p.Multiplier - DESIGN_H / p.Height) < 0.05f
                 && p.BorderUiPx <= p.Width + 0.5f;
             bool allMult = Enumerable.Range(0, home.FpsButtonCount).All(i => MultOk(home.FpsPill(i)))
-                           && MultOk(ca) && MultOk(ap);
+                           && MultOk(ca) && MultOk(ap) && MultOk(na2);
             var f4p = ca;
             Check("pill-multiplier-scales-border", allMult,
                   $"f4 mult={f4p.Multiplier:F4} borderUI={f4p.BorderUiPx:F1} w={f4p.Width:F1} " +
-                  $"(108/{f4p.Height:F1}={DESIGN_H/f4p.Height:F4})");
+                  $"new mult={na2.Multiplier:F4} (108/{f4p.Height:F1}={DESIGN_H/f4p.Height:F4})");
 
             // ---- P7) Text 版式：108 基准下 80 高 / y +5，换算到实际显示高
             bool TextLayoutOk(CgHomeUi.PillProbe p) => p != null && p.Height > 1f
                 && Mathf.Abs(p.TextH - 80f / DESIGN_H * p.Height) < 0.6f
                 && Mathf.Abs(p.TextY - 5f / DESIGN_H * p.Height) < 0.6f;
             bool allText = Enumerable.Range(0, home.FpsButtonCount).All(i => TextLayoutOk(home.FpsPill(i)))
-                           && TextLayoutOk(ca) && TextLayoutOk(ap);
+                           && TextLayoutOk(ca) && TextLayoutOk(ap) && TextLayoutOk(na2);
             Check("pill-text-80h-y5-scaled", allText,
                   $"f4 TextH={ca.TextH:F2} TextY={ca.TextY:F2} h={ca.Height:F1} " +
+                  $"new TextH={na2.TextH:F2} TextY={na2.TextY:F2} " +
                   $"exp={80f/DESIGN_H*ca.Height:F2}/{5f/DESIGN_H*ca.Height:F2}");
 
             // ---- P8) CapturePng 出图 + 像素统计（禁看图片内容，只按中心区取 RGB 均值）
@@ -631,6 +692,7 @@ public static class CgHomeSmoke
             PlayerPrefs.DeleteKey(CgHomeUi.PrefFps);        // F3/F4/F5 键不归 ClearPrefs 管，单独清
             PlayerPrefs.DeleteKey(CgHomeUi.PrefClickAdv);
             PlayerPrefs.DeleteKey(CgHomeUi.PrefAutoPlay);
+            PlayerPrefs.DeleteKey(CgHomeUi.PrefNoAutoTextlessCg);
             PlayerPrefs.DeleteKey(CgHomeUi.PrefDebug);
             CgDebugTweaks.Reset();
         }

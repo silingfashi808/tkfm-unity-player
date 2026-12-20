@@ -9,9 +9,11 @@
 //              仍是 CgSettingsUi 弹窗（5 轨 + 静音）的职责。改动即时生效
 //              audio.SetVolume；确定 = PlayerPrefs 持久化，取消 = snapshot 回滚
 //             （audio.LoadState，与 CgSettingsUi.Open/Close 同一套）。
-//   播放小节（F3/F4/F5，2026-11-14；2026-11-15 补全花纹胶囊样式）：音轨行下面三行 ——
-//              帧率（30/60/120 三段「花纹胶囊」按钮）、「自动时点击推进」与「CG自动播放」
-//              （右侧「花纹胶囊」开关）。样式 = 游戏原版设置页 UI_Option：ON/选中 = UIbtn_089
+//   播放小节（F3/F4/F5 + 无文本 CG 展示门 + 调试，2026-12-19）：
+//              帧率（30/60/120 三段「花纹胶囊」按钮）、「自动时点击推进」、「CG自动播放」、
+//              「CG展示不自动播放」（默认 ON：自动播放遇到无文本 CG 展示门 op16 args[7]<1 /
+//              op65534 时等待点击，不自动推进；落点 CgRunner.NoAutoInTextlessCg）、「调试模式」。
+//              右侧「花纹胶囊」开关。样式 = 游戏原版设置页 UI_Option：ON/选中 = UIbtn_089
 //              蓝色渐变胶囊（银边+左右菱形饰件+白字），OFF/未选 = UIbtn_089a 白-淡紫同款
 //              胶囊（深字 #4F4C72）。素材由 work/tools/export_ui_skin.py 导出，真值出处
 //              work/tmp/fps_toggle_probe/fps_toggle_probe.json（uis.bundle / UI_Option typetree）。
@@ -19,10 +21,10 @@
 //              （白色圆角方块 + 预乘蓝），首页这三行不复用、也不改动它们。
 //              F5 = 每次「选好剧本起播」时自动进入 auto 推进（默认 OFF，
 //              一次性生效于下一次起播，见 CgRunner.PendingAutoStart）。
-//              这三行没有「取消回滚」语义：按下即经 Bootstrap 注入的回调立即生效并
-//              持久化（见 OnFpsChanged / OnClickAdvanceChanged / OnAutoPlayChanged），
-//              打开子页时从 PlayerPrefs 回填（音量行仍走 CgAudioSys + snapshot）。播放中的
-//              CgSettingsUi 弹窗是游戏复刻件，不加这几项。
+//              这些行没有「取消回滚」语义：按下即经 Bootstrap 注入的回调立即生效并
+//              持久化（见 OnFpsChanged / OnClickAdvanceChanged / OnAutoPlayChanged /
+//              OnNoAutoTextlessCgChanged），打开子页时从 PlayerPrefs 回填（音量行仍走
+//              CgAudioSys + snapshot）。播放中的 CgSettingsUi 弹窗是游戏复刻件，不加这几项。
 //              【2026-11-29】第四行「调试模式」（默认 OFF）：打开 = HUD 叠层自动显示 + 四项
 //              调试加速（noaudio/zerowait/fastforward/autoclick，按 debug.cfg 基线）生效，
 //              关闭 = HUD 强制隐藏 + 加速全关。落点 CgPlayerBootstrap.SetDebugMode，
@@ -64,7 +66,9 @@
 //   灌进同一个 CgAudioSys，首页只需保证音量键成套写入）。
 //   F3/F4/F5 的播放配置用独立命名空间（与音量键分开，键名常量 public 给 Bootstrap 读/写）：
 //   "tkfm.cg.player.v1.fps"（int 30/60/120，默认 60）、"tkfm.cg.player.v1.clickAdv"（int 1/0，默认 1）、
-//   "tkfm.cg.player.v1.autoPlay"（int 1/0，默认 0 = OFF）、"tkfm.cg.player.v1.debug"（int 1/0，默认 0 = OFF）。
+//   "tkfm.cg.player.v1.autoPlay"（int 1/0，默认 0 = OFF）、
+//   "tkfm.cg.player.v1.noAutoTextlessCg"（int 1/0，默认 1 = ON：自动播放时不自动推进无文本 CG 展示门）、
+//   "tkfm.cg.player.v1.debug"（int 1/0，默认 0 = OFF）。
 //
 // 版式：首页不用嵌套 LayoutGroup（CgSettingsUi 的坑：嵌套布局组首帧只算外层，子级停在
 //       RectTransform 默认的 100x100），标题与 3 个大按钮全部锚点比例定位，版式确定性优先；
@@ -97,17 +101,21 @@ namespace TkfmPlayer
         //      fps = 目标帧率档位（30/60/120，默认 60；120 是游戏原本没有的档位）；
         //      clickAdv = 自动播放时点击是否仍推进（1=是[默认]/0=否）；
         //      autoPlay = 每次选好剧本起播时自动进入 auto（1=是/0=否[默认]）。
+        //      noAutoTextlessCg = 自动播放时无文本 CG 展示环节不应用自动播放（1=是[默认]/0=否）。
         //      Bootstrap 负责读键应用（targetFrameRate / Runner.ClickAdvancesInAuto /
-        //      Runner.PendingAutoStart），并在注入的回调里持久化 —— 本类只建 UI、回填与转发。
+        //      Runner.PendingAutoStart / Runner.NoAutoInTextlessCg），并在注入的回调里持久化
+        //      —— 本类只建 UI、回填与转发。
         public const string PrefPlayerKey = "tkfm.cg.player.v1";
         public const string PrefFps = PrefPlayerKey + ".fps";
         public const string PrefClickAdv = PrefPlayerKey + ".clickAdv";
         public const string PrefAutoPlay = PrefPlayerKey + ".autoPlay";
+        public const string PrefNoAutoTextlessCg = PrefPlayerKey + ".noAutoTextlessCg";
         // 调试模式（2026-11-29）：HUD 叠层 + 调试加速（CgDebugTweaks）总开关。默认 OFF。
         public const string PrefDebug = PrefPlayerKey + ".debug";
         public const int DefaultFps = 60;
         public const int DefaultClickAdv = 1;
         public const int DefaultAutoPlay = 0;   // F5 默认 OFF（保持原版"起播手动推进"手感）
+        public const int DefaultNoAutoTextlessCg = 1;   // 无文本 CG 展示环节不自动播放：默认 ON
         public const int DefaultDebug = 0;      // 调试模式默认 OFF（正式使用不显示 HUD/不加速）
         public static readonly int[] FpsChoices = { 30, 60, 120 };
         const string HomeTitle = "天下布魔 CG 播放器";
@@ -183,6 +191,13 @@ namespace TkfmPlayer
         public Action<bool> OnAutoPlayChanged;
 
         /// <summary>
+        /// 无文本 CG 展示环节不自动播放：Bootstrap 注入的开关回调 —— 立即写
+        /// Runner.NoAutoInTextlessCg 并持久化到 PrefNoAutoTextlessCg
+        /// （CgPlayerBootstrap.SetNoAutoInTextlessCg）。默认 ON。
+        /// </summary>
+        public Action<bool> OnNoAutoTextlessCgChanged;
+
+        /// <summary>
         /// 调试模式：Bootstrap 注入的开关回调 —— 打开/关闭 HUD 叠层 + 调试加速
         /// （CgPlayerBootstrap.SetDebugMode；持久化到 PrefDebug）。
         /// </summary>
@@ -229,6 +244,8 @@ namespace TkfmPlayer
         public string ClickAdvToggleText => clickAdvText != null ? clickAdvText.text : "";
         public bool AutoPlayUi => autoPlayOn;                       // F5「CG自动播放」的 UI 态
         public string AutoPlayToggleText => autoPlayText != null ? autoPlayText.text : "";
+        public bool NoAutoTextlessCgUi => noAutoTextlessCgOn;           // 「CG展示不自动播放」的 UI 态
+        public string NoAutoTextlessCgToggleText => noAutoTextlessCgText != null ? noAutoTextlessCgText.text : "";
         public bool DebugUi => debugOn;                             // 「调试模式」的 UI 态
         public string DebugToggleText => debugText != null ? debugText.text : "";
         // UI_Option 未选中/深字色 #4F4C72 (0.3098,0.2941,0.4431) —— FpsBox Btn_1/2 的
@@ -261,6 +278,9 @@ namespace TkfmPlayer
         Image autoPlayBg;                                           // F5：同款 toggle（起播自动进入 auto）
         Text autoPlayText;
         bool autoPlayOn;                                            // 「CG自动播放」UI 态（默认 OFF）
+        Image noAutoTextlessCgBg;                                   // 无文本 CG 展示门不自动播放：同款 toggle（默认 ON）
+        Text noAutoTextlessCgText;
+        bool noAutoTextlessCgOn = true;                             // UI 态默认 ON（DefaultNoAutoTextlessCg=1）
         Image debugBg;                                              // 调试模式：同款 toggle（HUD + 加速）
         Text debugText;
         bool debugOn;                                               // 「调试模式」UI 态（默认 OFF）
@@ -520,8 +540,10 @@ namespace TkfmPlayer
             Stretch(crt);
             crt.offsetMin = new Vector2(30, 20); crt.offsetMax = new Vector2(-30, -20);
             var vlg = content.GetComponent<VerticalLayoutGroup>();
-            vlg.padding = new RectOffset(40, 40, 34, 20);
-            vlg.spacing = 14;
+            // 2026-12-19 新增「CG展示不自动播放」行（播放小节 4→5 行）：面板可用高度 1186，
+            // 5 行下总高 1206 会顶出面板 → 略缩内边距与行间距（1196 ≤ 1204，8px 余量）。
+            vlg.padding = new RectOffset(40, 40, 20, 16);
+            vlg.spacing = 12;
             vlg.childAlignment = TextAnchor.UpperCenter;
             vlg.childControlWidth = true; vlg.childForceExpandWidth = true;
             vlg.childControlHeight = true; vlg.childForceExpandHeight = false;
@@ -542,12 +564,13 @@ namespace TkfmPlayer
             rlg.childControlHeight = true; rlg.childForceExpandHeight = false;
             for (int i = 0; i < TrackLabels.Length; i++) NewTrackRow(i);
 
-            // ---- F3/F4/F5 + 调试「播放」小节：帧率（30/60/120 三段按钮）+ 自动时点击推进 +
-            //      CG自动播放 + 调试模式（四个 toggle）。加在 4 条音轨行下面，行高/间距与音轨行同款；
-            //      单独一个纵向容器，高度先算死（4 行 + 3 间距），与 Rows 同一套版式确定性优先。
+            // ---- F3/F4/F5 + 无文本 CG 展示门 + 调试「播放」小节：帧率（30/60/120 三段按钮）+
+            //      自动时点击推进 + CG自动播放 + CG展示不自动播放 + 调试模式（五个行/toggle）。
+            //      加在 4 条音轨行下面，行高/间距与音轨行同款；单独一个纵向容器，高度先算死
+            //      （5 行 + 4 间距），与 Rows 同一套版式确定性优先。
             playbackRowsGo = new GameObject("PlaybackRows", typeof(RectTransform), typeof(VerticalLayoutGroup));
             playbackRowsGo.transform.SetParent(content.transform, false);
-            AddLayout(playbackRowsGo, 4 * ROW_H + 3 * ROW_GAP);
+            AddLayout(playbackRowsGo, 5 * ROW_H + 4 * ROW_GAP);
             var plg = playbackRowsGo.GetComponent<VerticalLayoutGroup>();
             plg.spacing = ROW_GAP;
             plg.childAlignment = TextAnchor.UpperCenter;
@@ -556,6 +579,7 @@ namespace TkfmPlayer
             NewFpsRow(playbackRowsGo.transform);
             NewClickAdvRow(playbackRowsGo.transform);
             NewAutoPlayRow(playbackRowsGo.transform);
+            NewNoAutoTextlessCgRow(playbackRowsGo.transform);   // 无文本 CG 展示门不自动播放（默认 ON）
             NewDebugRow(playbackRowsGo.transform);   // 调试模式：HUD + 调试加速总开关（2026-11-29）
 
             // ---- 数据小节：「游戏数据包」行（label 左 + 「导入/更新」按钮右），2026-11-14。
@@ -784,6 +808,33 @@ namespace TkfmPlayer
             AnchorPillText((RectTransform)autoPlayText.transform, PillShowH);
         }
 
+        // 无文本 CG 展示环节不自动播放（2026-12-19）—— label 左 + 右侧「花纹胶囊」开关，做法与
+        // F4/F5 行完全同款。默认 ON：自动播放遇到 op16 args[7]<1 / op65534 的无文本 CG 展示门时
+        // 等待点击、不自动推进；落点 CgRunner.NoAutoInTextlessCg（Bootstrap.SetNoAutoInTextlessCg）。
+        void NewNoAutoTextlessCgRow(Transform parent)
+        {
+            var row = NewRowBackground("NoAutoTextlessCg", parent);
+            var lab = NewText("Label", row.transform, font, 30,
+                              C("label", new Color(0.310f, 0.298f, 0.447f)), TextAnchor.MiddleLeft);
+            lab.text = "CG展示不自动播放";
+            Anchor((RectTransform)lab.transform, new Vector2(0, 0), new Vector2(0, 1),
+                   new Vector2(0, 0.5f), new Vector2(300, 0), new Vector2(24, 0));
+
+            var mb = Panel("BtnNoAutoTextlessCg", row.transform, Color.white);
+            noAutoTextlessCgBg = mb.GetComponent<Image>();
+            noAutoTextlessCgBg.sprite = Get("pillOff"); noAutoTextlessCgBg.type = Image.Type.Sliced;
+            noAutoTextlessCgBg.pixelsPerUnitMultiplier = PillMultiplier(PillShowH);
+            Anchor((RectTransform)mb.transform, new Vector2(1, 0.5f), new Vector2(1, 0.5f),
+                   new Vector2(1, 0.5f), new Vector2(PillShowW, PillShowH), new Vector2(-24, 0));
+            var btn = mb.AddComponent<Button>();
+            btn.targetGraphic = noAutoTextlessCgBg;
+            btn.onClick.AddListener(PressNoAutoTextlessCgToggle);
+            noAutoTextlessCgText = NewText("TextNoAutoTextlessCg", mb.transform, font, 26,
+                                           C("btnText", new Color(0.188f, 0.188f, 0.188f)), TextAnchor.MiddleCenter);
+            noAutoTextlessCgText.text = "ON";
+            AnchorPillText((RectTransform)noAutoTextlessCgText.transform, PillShowH);
+        }
+
         // 调试模式行（2026-11-29）—— label 左 + 右侧「花纹胶囊」开关，做法与 F4/F5 行完全同款。
         // 打开 = HUD 叠层自动显示 + 四项调试加速（noaudio/zerowait/fastforward/autoclick）生效；
         // 关闭 = HUD 强制隐藏 + 加速全关。落点 = CgPlayerBootstrap.SetDebugMode（持久化 PrefDebug）。
@@ -979,6 +1030,7 @@ namespace TkfmPlayer
             SetFpsSelected(idx < 0 ? 1 : idx);   // 兜底索引 1 = 默认 60
             SetClickAdvUi(PlayerPrefs.GetInt(PrefClickAdv, DefaultClickAdv) != 0);
             SetAutoPlayUi(PlayerPrefs.GetInt(PrefAutoPlay, DefaultAutoPlay) != 0);
+            SetNoAutoTextlessCgUi(PlayerPrefs.GetInt(PrefNoAutoTextlessCg, DefaultNoAutoTextlessCg) != 0);
             SetDebugUi(PlayerPrefs.GetInt(PrefDebug, DefaultDebug) != 0);
         }
 
@@ -1051,6 +1103,27 @@ namespace TkfmPlayer
             {
                 autoPlayText.text = on ? "ON" : "OFF";
                 autoPlayText.color = on ? Color.white : PillDeepColor;
+            }
+        }
+
+        // 无文本 CG 展示门不自动播放开关的统一落点：翻转 UI 态 → 通知 Bootstrap
+        //（立即写 Runner.NoAutoInTextlessCg + 持久化，见 CgPlayerBootstrap.SetNoAutoInTextlessCg）。
+        public void PressNoAutoTextlessCgToggle()
+        {
+            if (building) return;
+            SetNoAutoTextlessCgUi(!noAutoTextlessCgOn);
+            Debug.Log($"[TKFM] [home] CG展示不自动播放 -> {(noAutoTextlessCgOn ? "ON" : "OFF")}");
+            OnNoAutoTextlessCgChanged?.Invoke(noAutoTextlessCgOn);
+        }
+
+        void SetNoAutoTextlessCgUi(bool on)
+        {
+            noAutoTextlessCgOn = on;
+            if (noAutoTextlessCgBg != null) StylePill(noAutoTextlessCgBg, on, PillShowH);
+            if (noAutoTextlessCgText != null)
+            {
+                noAutoTextlessCgText.text = on ? "ON" : "OFF";
+                noAutoTextlessCgText.color = on ? Color.white : PillDeepColor;
             }
         }
 
@@ -1145,6 +1218,7 @@ namespace TkfmPlayer
                 if (fpsImages[i] != null) fpsImages[i].pixelsPerUnitMultiplier = PillMultiplier(fpsImages[i].rectTransform.rect.height);
             if (clickAdvBg != null) clickAdvBg.pixelsPerUnitMultiplier = PillMultiplier(clickAdvBg.rectTransform.rect.height);
             if (autoPlayBg != null) autoPlayBg.pixelsPerUnitMultiplier = PillMultiplier(autoPlayBg.rectTransform.rect.height);
+            if (noAutoTextlessCgBg != null) noAutoTextlessCgBg.pixelsPerUnitMultiplier = PillMultiplier(noAutoTextlessCgBg.rectTransform.rect.height);
             if (debugBg != null) debugBg.pixelsPerUnitMultiplier = PillMultiplier(debugBg.rectTransform.rect.height);
         }
 
@@ -1244,6 +1318,7 @@ namespace TkfmPlayer
             for (int i = 0; i < fpsImages.Count; i++) Add("fps" + i, fpsImages[i]);
             Add("clickAdv", clickAdvBg);
             Add("autoPlay", autoPlayBg);
+            Add("noAutoTextlessCg", noAutoTextlessCgBg);
             Add("debug", debugBg);
             return d;
         }
@@ -1343,6 +1418,8 @@ namespace TkfmPlayer
         public PillProbe ClickAdvPill() => Probe(clickAdvBg, clickAdvText);
         /// <summary>F5「CG自动播放」开关胶囊探针。</summary>
         public PillProbe AutoPlayPill() => Probe(autoPlayBg, autoPlayText);
+        /// <summary>「CG展示不自动播放」开关胶囊探针。</summary>
+        public PillProbe NoAutoTextlessCgPill() => Probe(noAutoTextlessCgBg, noAutoTextlessCgText);
         /// <summary>「调试模式」开关胶囊探针。</summary>
         public PillProbe DebugPill() => Probe(debugBg, debugText);
 
@@ -1356,6 +1433,31 @@ namespace TkfmPlayer
             var si = settingsPanelGo != null && settingsRoot.activeSelf ? settingsPanelGo.GetComponent<Image>() : null;
             if (si != null) d["settingsPanel"] = si.pixelsPerUnitMultiplier;
             return d;
+        }
+
+        // 验收用：设置子页纵向版式是否完整落在设置面板内（2026-12-19 加第 5 行后的溢出守卫）：
+        // 播放小节 5 行完整在面板内、底部按钮条完整在面板内、且二者不重叠。
+        public bool SettingsLayoutFits(out string detail)
+        {
+            detail = "";
+            if (settingsPanelGo == null || playbackRowsGo == null) return false;
+            Canvas.ForceUpdateCanvases();
+            var prt = (RectTransform)settingsPanelGo.transform;
+            LayoutRebuilder.ForceRebuildLayoutImmediate(prt.Find("Content") as RectTransform);
+            Canvas.ForceUpdateCanvases();
+            Vector3[] pc = new Vector3[4], bc = new Vector3[4], bb = new Vector3[4];
+            prt.GetWorldCorners(pc);
+            ((RectTransform)playbackRowsGo.transform).GetWorldCorners(bc);
+            var bottom = prt.Find("Content/Bottom") as RectTransform;
+            if (bottom == null) return false;
+            bottom.GetWorldCorners(bb);
+            bool playbackIn = bc[0].y >= pc[0].y - 0.5f && bc[2].y <= pc[2].y + 0.5f
+                              && bc[0].x >= pc[0].x - 0.5f && bc[2].x <= pc[2].x + 0.5f;
+            bool bottomIn = bb[0].y >= pc[0].y - 0.5f && bb[2].y <= pc[2].y + 0.5f;
+            bool noOverlap = bc[0].y >= bb[2].y - 0.5f;
+            detail = $"panelY=[{pc[0].y:F1},{pc[2].y:F1}] playbackY=[{bc[0].y:F1},{bc[2].y:F1}] "
+                   + $"bottomY=[{bb[0].y:F1},{bb[2].y:F1}] in={playbackIn}/{bottomIn} noOverlap={noOverlap}";
+            return playbackIn && bottomIn && noOverlap;
         }
 
         // 验收用：画布/首页面板/设置面板的 rect（canvas 单位，不随屏幕 DPI 变）

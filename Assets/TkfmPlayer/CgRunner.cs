@@ -47,6 +47,22 @@ namespace TkfmPlayer
          * 门在 Advance() 的补全分支之后 —— 见那里的注释与 AdvanceByAutoTimer 的绕行说明。 */
         public bool ClickAdvancesInAuto = true;
 
+        /* 无文本 CG 展示环节不应用自动播放（首页设置页开关，默认 ON）：
+         * 「无文本 CG 展示环节」= 不带对白文本的 CG/过场推进门（op16 args[7]<1 的 ShowCGPic 尾
+         * 门、op65534 CgSettingOver 门，即 WaitForAdvance 的 textlessCgGate 调用点）。自动播放
+         * 进行到这两个门时不武装 autoTimerAt、不自动推进，等用户点击再继续（点击不受 F4
+         * 「自动时点击推进」=OFF 的拦截 —— 该门在本配置下按手动段处理）。
+         * 快进（fastForward）不属于「自动播放」：长按快进的显式意图仍是继续推进，不抑制。
+         * 默认 ON（=1）；由 CgPlayerBootstrap.SetNoAutoInTextlessCg 从 PlayerPrefs 注入。 */
+        public bool NoAutoInTextlessCg = true;
+        /* 当前推进门是否为无文本 CG 展示门（仅 WaitForAdvance 的 textlessCgGate 调用点置位，
+         * CompleteAdvance/CancelAdvance 清除）。探针可读 AwaitingTextlessCgGate。 */
+        bool awaitingTextlessCgGate;
+        public bool AwaitingTextlessCgGate => awaitingTextlessCgGate;
+        /// <summary>当前推进门：配置开启且处在无文本 CG 展示门（且非快进）→ 不应用自动播放。</summary>
+        bool AutoSuppressedAtTextlessGate =>
+            NoAutoInTextlessCg && awaitingAdvance && awaitingTextlessCgGate && !fastForward;
+
         /* F5「CG自动播放」的一次性起播标记：由「用户主动选剧本」的入口置位
          *（CgPlayerBootstrap.RequestScript / CgGallery.Play），StartScript 消费一次后清零。
          * 语义 = 「下一次起播是否自动进入 auto」，不是持久状态（持久状态在 Bootstrap.AutoPlayOnStart）。
@@ -452,24 +468,29 @@ namespace TkfmPlayer
         const double FfAdvanceDivisor = 3.0;
         static double FfAdvanceMs(double ms) => Math.Max(1.0, ms / FfAdvanceDivisor);
 
-        Task WaitForAdvance(double autoMs)
+        /* textlessCgGate = true 的调用点 = 无文本 CG 展示环节（op16 args[7]<1 尾门 / op65534 门）：
+         * 自动播放 + NoAutoInTextlessCg 开启时不武装 autoTimerAt，等点击；其它推进门（对白）不变。 */
+        Task WaitForAdvance(double autoMs, bool textlessCgGate = false)
         {
             var tcs = new TaskCompletionSource<bool>();
             advanceTcs = tcs;
             awaitingAdvance = true;
+            awaitingTextlessCgGate = textlessCgGate;
             if (Headless)
             {
                 // 无头验收：不等点击（对齐 smoke_all 的"长按快进"跑法）
                 typing?.Finish(true);
                 awaitingAdvance = false;
+                awaitingTextlessCgGate = false;
                 advanceTcs = null;
                 tcs.TrySetResult(true);
                 return tcs.Task;
             }
             if (fastForward) autoMs = FfAdvanceMs(autoMs);
             /* A18 zerowait（调试）：autoMs<=0 时 autoTimerAt 置当前时刻（下一帧即到期），
-             * 不能因为 `autoMs > 0` 的守卫而永远不推进。autoMode 关时仍不建定时器。 */
-            if (autoMode && !Modal)
+             * 不能因为 `autoMs > 0` 的守卫而永远不推进。autoMode 关时仍不建定时器。
+             * 无文本 CG 展示门在自动播放 + 本配置下不建定时器（AutoSuppressedAtTextlessGate）。 */
+            if (autoMode && !Modal && !AutoSuppressedAtTextlessGate)
                 autoTimerAt = CgCameraFx.ClockMs + Math.Max(0, autoMs);
             return tcs.Task;
         }
@@ -484,9 +505,11 @@ namespace TkfmPlayer
             /* F4「自动时点击推进」门：Auto 播放中点击是否仍推进可配置（默认允许）。
              * 只挡这条外部点击入口；Tick 的自动定时器走 AdvanceByAutoTimer 绕过本门，
              * 否则 ClickAdvancesInAuto=false 时自动模式会把自己拦死在推进门上。
+             * 例外：无文本 CG 展示门被本配置抑制自动播放时按手动段处理，点击必须能推进
+             *（AutoSuppressedAtTextlessGate），否则 F4=OFF 的用户会卡死在这个门上。
              * 快进长按（SetFastForward）不是点击推进；下拉隐藏态的 RestoreTalkByClick
              * 在 Bootstrap 里就提前返回 —— 两者都不经过这里。 */
-            if (autoMode && !ClickAdvancesInAuto) return;
+            if (autoMode && !ClickAdvancesInAuto && !AutoSuppressedAtTextlessGate) return;
             if (!awaitingAdvance) return;
             /* A8 mBtnNextLock（UI_Avg.NextStepClick @0x21714AC 0x21715BC-0x2171608）：
              *   ldr s8,[this+0x90]; fcmp Time.time; b.hi return  → 锁未到期点击直接丢弃；
@@ -533,6 +556,8 @@ namespace TkfmPlayer
             if (Frozen) return;
             if (transitionLock) return;
             if (Modal) return;
+            /* 配置在等待期间被打开时的兜底：撤回已武装的自动定时器，保持点击门等待。 */
+            if (AutoSuppressedAtTextlessGate) { autoTimerAt = -1; return; }
             if (typing != null && !typing.done) { typing.Finish(true); return; }
             if (!awaitingAdvance) return;
             /* UI_Avg.Update @0x2162740-0x21627E4 的自动推进门：!mIsLock && mAutoAvgNextTick>0 &&
@@ -547,6 +572,7 @@ namespace TkfmPlayer
         void CompleteAdvance()
         {
             awaitingAdvance = false;
+            awaitingTextlessCgGate = false;
             autoTimerAt = -1;
             var t = advanceTcs;
             advanceTcs = null;
@@ -558,6 +584,7 @@ namespace TkfmPlayer
             if (typing != null && !typing.done) typing.Finish(true);
             autoTimerAt = -1;
             awaitingAdvance = false;
+            awaitingTextlessCgGate = false;
             var t = advanceTcs;
             advanceTcs = null;
             t?.TrySetResult(true);
@@ -586,7 +613,7 @@ namespace TkfmPlayer
         {
             autoMode = on;
             if (Dialog != null) Dialog.SetAuto(autoMode);
-            if (autoMode && awaitingAdvance && autoTimerAt < 0 && !Modal)
+            if (autoMode && awaitingAdvance && autoTimerAt < 0 && !Modal && !AutoSuppressedAtTextlessGate)
                 autoTimerAt = CgCameraFx.ClockMs + (fastForward ? FfAdvanceMs(1500) : 1500);
             if (!autoMode) autoTimerAt = -1;
             LogFn($"[auto] {(autoMode ? "on" : "off")}");
@@ -635,8 +662,8 @@ namespace TkfmPlayer
             if (!Headless) AudioListener.pause = confirmPrevAudioPause;
             if (confirmPrevFf) SetFastForward(true);        // 恢复快进（内部会置 timeScale=10 与 auto）
             else SetAutoMode(cancelled ? confirmPrevAuto : autoMode);
-            // 取消后重计自动等待（不看 Modal：Modal 已还原）
-            if (autoMode && awaitingAdvance && autoTimerAt < 0 && !Modal)
+            // 取消后重计自动等待（不看 Modal：Modal 已还原；无文本 CG 展示门被本配置抑制时不重计）
+            if (autoMode && awaitingAdvance && autoTimerAt < 0 && !Modal && !AutoSuppressedAtTextlessGate)
                 autoTimerAt = CgCameraFx.ClockMs + (fastForward ? FfAdvanceMs(1500) : 1500);
             LogFn($"[skip] 确认弹窗关闭（{(cancelled ? "取消，恢复现场" : "确认跳过")} timeScale={Time.timeScale:F1} ff={fastForward} auto={autoMode}）");
         }
@@ -650,7 +677,7 @@ namespace TkfmPlayer
                 SetFastForward(false);
                 autoTimerAt = -1;
             }
-            else if (autoMode && awaitingAdvance)
+            else if (autoMode && awaitingAdvance && !AutoSuppressedAtTextlessGate)
                 autoTimerAt = CgCameraFx.ClockMs + (fastForward ? FfAdvanceMs(1000) : 1000);
         }
 
@@ -1778,7 +1805,8 @@ namespace TkfmPlayer
             {
                 await SceneChangeEnd(false);
                 if (token != runToken) return;
-                await WaitForAdvance(AutoNextMs);
+                // 无文本 CG 展示门：自动播放 + NoAutoInTextlessCg 时不自动推进（等点击）。
+                await WaitForAdvance(AutoNextMs, textlessCgGate: true);
             }
         }
 
@@ -2242,7 +2270,8 @@ namespace TkfmPlayer
         {
             await OpCgSettingOver();
             if (token != runToken) return;
-            await WaitForAdvance(AutoNextMs);
+            // 无文本 CG 展示门：自动播放 + NoAutoInTextlessCg 时不自动推进（等点击）。
+            await WaitForAdvance(AutoNextMs, textlessCgGate: true);
         }
 
         /* 探针：直接触发一次 op7 ChangeAvg（不依赖走到剧本第 N 步），用于切换锁/旧过场作废回归。 */

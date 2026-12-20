@@ -144,6 +144,10 @@ public static class CgFfCameraAudit
         };
         runner.particles.ManualSim = true;
         runner.actors.ManualSim = true;
+        /* 基线 = 自动播放（对白按语音时长推进）；新配置「无文本 CG 展示门不自动播放」默认 ON
+         * 会让自动播放停在 op16 args[7]<1 / op65534 门等点击（无人值守审计会卡住），
+         * 这里显式关闭以保持「普通自动 vs 快进」同一连续时间轴的对照口径。 */
+        runner.NoAutoInTextlessCg = false;
         runner.ToggleAuto();                       // 基线 = 自动播放（对白按语音时长推进）
         runner.StartScript(sid, true);
         p.autoBeforeFf = runner.autoMode;

@@ -216,6 +216,27 @@ public static class CgDialogSmoke
                                       (r, g, b) => r > 170 && g > 170 && b > 170);
             Check("button-icons-paint", btnWhite > 120, btnWhite);
 
+            /* ======================================================== 说话人名富文本（2026-12-19）
+             * CharacterStr 有 22 条名字自带 <color=...>（tc/sc，如 "<color=#E1A8D5>娜娜猫</color>"）
+             * 与 jp 13008 的 <size=48>。真值 prefab UI_Avg/CanvasTextBack/TextName 与
+             * CanvasLog/Viewport/Content/TextObj/TextName 的 m_FontData.m_RichText=1（uis.bundle
+             * typetree）—— 游戏 UILabel(UnityEngine.UI.Text) 开着富文本；播放器 NewText 统一
+             * supportRichText=false，把标签原样画成 "<color=#E1A8D5>娜娜猫</color>"。
+             * 用真实名表里的绿色局部标签名 59636 渲染：绿色像素 > 0 才证明 <color> 被解析。 */
+            string taggedName = data.GetCharName(59636);
+            Check("speaker-richtext-enabled", dlg.SpeakerText.supportRichText, dlg.SpeakerText.supportRichText);
+            Check("speaker-tag-data", taggedName.Contains("<color="), taggedName);
+            dlg.SetSpeaker(taggedName);
+            dlg.SetBody("");
+            Canvas.ForceUpdateCanvases();
+            var withTag = RenderUi(stage, W, H, "name_richtext", out _);
+            int greenName = CountColor(withTag, W, H, 0.05f, 0.45f, 0.14f, 0.24f,
+                                       (r, g, b) => g > 150 && r < 110 && b < 110);
+            Check("name-richtext-parsed-color", greenName > 40, $"green={greenName} name={taggedName}");
+            dlg.SetSpeaker("艾可");
+            dlg.SetBody("“呜哇～这个地方真的不管怎么走都是冰天雪地耶。”");
+            Canvas.ForceUpdateCanvases();
+
             /* ======================================================== 下拉隐藏对白框
              * 真值：OnGestureDragStart @0x2172C78 / OnGestureDragging @0x2172C9C（阈值 -200 屏幕像素）、
              * TweenCloseTalk @0x216DF54（targetY = oriY - sizeDelta.y - 100，0.2s Ease.Linear）、
@@ -317,6 +338,16 @@ public static class CgDialogSmoke
             float firstRowH = dlg.LogContentRect != null && dlg.LogContentRect.childCount > 0
                 ? ((RectTransform)dlg.LogContentRect.GetChild(0)).sizeDelta.y : -1f;
             Check("log-entry-height-450", Mathf.Abs(firstRowH - 450f) < 1f, firstRowH);
+            // 已播放剧本名字同源富文本（CanvasLog/.../TextObj/TextName m_RichText=1）
+            bool logNameRich = false;
+            if (dlg.LogContentRect != null)
+                foreach (Transform entry in dlg.LogContentRect)
+                {
+                    var ntr = entry.Find("Name");
+                    var ntxt = ntr != null ? ntr.GetComponent<Text>() : null;
+                    if (ntxt != null && ntxt.supportRichText) logNameRich = true;
+                }
+            Check("log-name-richtext", logNameRich, logNameRich);
             Canvas.ForceUpdateCanvases();
             RenderUi(stage, W, H, "log_panel", out var logPng);
             dlg.CloseLog();

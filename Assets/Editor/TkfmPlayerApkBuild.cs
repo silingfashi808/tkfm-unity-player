@@ -142,7 +142,12 @@ public static class TkfmPlayerApkBuild
     static void ConfigurePlayer()
     {
         PlayerSettings.companyName = "pinkcore-research";
-        PlayerSettings.productName = "TkfmPlayer";
+        // 应用显示名（Android launcher 标签 = strings.xml app_name，来自 productName）。
+        // 2026-12-19 用户指定：APK 名字改为「天下布魔资源播放器」（旧值 TkfmPlayer）。
+        // 2026-12-20 用户指定：缩短为「tkfm资源播放器」（减少桌面图标下字符截断）；版本号 1.0.1 / versionCode 2。
+        PlayerSettings.productName = "tkfm资源播放器";
+        PlayerSettings.bundleVersion = "1.0.1";
+        PlayerSettings.Android.bundleVersionCode = 2;
         PlayerSettings.SetApplicationIdentifier(BuildTargetGroup.Android, PackageId);
         PlayerSettings.SetScriptingBackend(BuildTargetGroup.Android, ScriptingImplementation.IL2CPP);
         PlayerSettings.SetApiCompatibilityLevel(BuildTargetGroup.Android, ApiCompatibilityLevel.NET_4_6);

@@ -1794,6 +1794,68 @@ public static class CgPlayerProbe
             runner.Headless = oldH; runner.autoMode = oldA;
         }
 
+        // ---------------- 2026-12-19 新配置：无文本 CG 展示门不应用自动播放（默认 ON）
+        // 真值门 = op16 args[7]<1 尾门 / op65534 门（WaitForAdvance textlessCgGate）。
+        // 配置 ON + autoMode → 不建 autoTimerAt、等点击（F4=OFF 也允许点击推进）；
+        // 配置 OFF → 恢复 AutoNextMs 自动推进；快进（长按）不受该配置抑制。
+        {
+            bool oldH = runner.Headless, oldA = runner.autoMode, oldCfg = runner.NoAutoInTextlessCg;
+            bool oldClick = runner.ClickAdvancesInAuto, oldFf = runner.fastForward;
+            float oldTs = Time.timeScale;
+            runner.Headless = false; runner.SetFastForward(false); runner.autoMode = false;
+            runner.ClickAdvancesInAuto = true;
+            runner.NoAutoInTextlessCg = true;   // 默认值
+
+            // 1) 默认 ON + auto：门停在等待态，6.6s 内不自动推进；F4=OFF 点击也推进
+            runner.autoMode = true;
+            runner.ResetClickLock();
+            var t1 = runner.ProbeCgSettingOverGate();
+            for (int k = 0; k < 300 && !runner.awaitingAdvance && !t1.IsCompleted; k++) s.Frame(1f / 60f);
+            bool gate1 = runner.awaitingAdvance && runner.AwaitingTextlessCgGate && runner.AutoTimerAt < 0;
+            for (int k = 0; k < 400 && !t1.IsCompleted; k++) s.Frame(1f / 60f);   // 6.6s > AutoNextMs 1.4s
+            Check("无文本CG门 默认配置+auto 不武装定时器（6.6s 不自动推进）",
+                gate1 && !t1.IsCompleted && runner.awaitingAdvance,
+                $"gate={gate1} textless={runner.AwaitingTextlessCgGate} timer={runner.AutoTimerAt:F0} done={t1.IsCompleted}");
+            runner.ClickAdvancesInAuto = false;
+            runner.ResetClickLock();
+            runner.Advance();
+            Spin(t1);
+            Check("无文本CG门 配置抑制自动时点击仍推进（不受 F4=OFF 拦截）",
+                t1.IsCompleted && !runner.awaitingAdvance,
+                $"done={t1.IsCompleted} awaiting={runner.awaitingAdvance} clickAdv={runner.ClickAdvancesInAuto}");
+            runner.ClickAdvancesInAuto = oldClick;
+
+            // 2) 配置 OFF + auto：恢复旧行为，AutoNextMs 到期自动推进
+            runner.NoAutoInTextlessCg = false;
+            runner.ResetClickLock();
+            var t2 = runner.ProbeCgSettingOverGate();
+            for (int k = 0; k < 300 && !runner.awaitingAdvance && !t2.IsCompleted; k++) s.Frame(1f / 60f);
+            bool armed2 = runner.AutoTimerAt > 0;
+            for (int k = 0; k < 180 && !t2.IsCompleted; k++) s.Frame(1f / 60f);   // 3s
+            Check("无文本CG门 配置 OFF 时 auto 到期自动推进（恢复旧行为）",
+                armed2 && t2.IsCompleted && !runner.awaitingAdvance,
+                $"armed={armed2} done={t2.IsCompleted} awaiting={runner.awaitingAdvance}");
+
+            // 3) 配置 ON + 快进（长按）：快进不是「自动播放」，仍自动推进
+            runner.NoAutoInTextlessCg = true;
+            runner.autoMode = false;
+            runner.ResetClickLock();
+            var t3 = runner.ProbeCgSettingOverGate();
+            for (int k = 0; k < 300 && !runner.awaitingAdvance && !t3.IsCompleted; k++) s.Frame(1f / 60f);
+            bool gate3 = runner.awaitingAdvance && runner.AutoTimerAt < 0;
+            runner.SetFastForward(true);
+            for (int k = 0; k < 180 && !t3.IsCompleted; k++) s.Frame(1f / 60f);
+            Check("无文本CG门 快进仍自动推进（配置只抑制自动播放）",
+                gate3 && t3.IsCompleted,
+                $"gate={gate3} done={t3.IsCompleted} ff={runner.fastForward}");
+            runner.SetFastForward(false);
+            Time.timeScale = oldTs;
+            runner.NoAutoInTextlessCg = oldCfg; runner.autoMode = oldA; runner.Headless = oldH;
+            runner.ClickAdvancesInAuto = oldClick;
+            if (oldFf) runner.SetFastForward(true);
+            runner.ResetClickLock();
+        }
+
         // ---------------- op7 ChangeAvg 生命周期回归（2026-11-12）
         {
             runner.SetPaused(false);   // 新剧本的 Execute 要真正跑起来才能断言 pc 推进

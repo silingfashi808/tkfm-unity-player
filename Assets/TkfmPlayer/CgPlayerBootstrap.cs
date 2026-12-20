@@ -177,6 +177,8 @@ namespace TkfmPlayer
                 SetTargetFps(PlayerPrefs.GetInt(CgHomeUi.PrefFps, CgHomeUi.DefaultFps));
                 SetClickAdvancesInAuto(PlayerPrefs.GetInt(CgHomeUi.PrefClickAdv, CgHomeUi.DefaultClickAdv) != 0);
                 AutoPlayOnStart = PlayerPrefs.GetInt(CgHomeUi.PrefAutoPlay, CgHomeUi.DefaultAutoPlay) != 0;
+                SetNoAutoInTextlessCg(PlayerPrefs.GetInt(CgHomeUi.PrefNoAutoTextlessCg,
+                    CgHomeUi.DefaultNoAutoTextlessCg) != 0);
 
                 /* 调试模式（设置页胶囊，2026-11-29）：默认 OFF。兼容老用法 —— 若从未在设置里
                  * 动过（无持久化键）但 persistentDataPath 里存在 debug.cfg，则视为调试开启，
@@ -220,6 +222,7 @@ namespace TkfmPlayer
                     Home.OnFpsChanged = SetTargetFps;                     // F3：帧率三段按钮（立即生效+持久化）
                     Home.OnClickAdvanceChanged = SetClickAdvancesInAuto;  // F4：自动时点击推进开关（同上）
                     Home.OnAutoPlayChanged = SetAutoPlayOnStart;          // F5：CG自动播放（下一次起播生效）
+                    Home.OnNoAutoTextlessCgChanged = SetNoAutoInTextlessCg;   // 无文本 CG 展示门不自动播放（即时+持久化）
                     Home.OnDebugChanged = SetDebugMode;                   // 调试模式：HUD + 调试加速总开关
 
                     // 角色鉴赏 demo：首页 ↔ viewer 双向切换（viewer 关闭回首页，Esc 同款走 PressBack）
@@ -1011,6 +1014,20 @@ namespace TkfmPlayer
             PlayerPrefs.SetInt(CgHomeUi.PrefAutoPlay, on ? 1 : 0);
             PlayerPrefs.Save();
             Log($"[autoPlay] 起播自动进入 auto = {(on ? "ON" : "OFF")}（下一次选剧本起播生效）");
+        }
+
+        /* 无文本 CG 展示环节不自动播放（首页「CG展示不自动播放」胶囊开关）：
+         * 默认 ON（CgHomeUi.DefaultNoAutoTextlessCg=1）。立即写 Runner.NoAutoInTextlessCg
+         * （Runner 未建时只持久化，Start 建好 Runner 后按同一键再读一次）；Runner 的判定在
+         * op16 args[7]<1 / op65534 两个无文本推进门（WaitForAdvance textlessCgGate），
+         * 自动播放进行到那里时不建 autoTimerAt、等点击；快进不受影响。
+         * 持久化键 CgHomeUi.PrefNoAutoTextlessCg（tkfm.cg.player.v1.noAutoTextlessCg，1=ON/0=OFF）。 */
+        public void SetNoAutoInTextlessCg(bool on)
+        {
+            if (Runner != null) Runner.NoAutoInTextlessCg = on;
+            PlayerPrefs.SetInt(CgHomeUi.PrefNoAutoTextlessCg, on ? 1 : 0);
+            PlayerPrefs.Save();
+            Log($"[autoPlay] 无文本CG展示不自动播放 = {(on ? "ON" : "OFF")}");
         }
 
         /* 调试模式（2026-11-29，设置页「调试模式」胶囊开关 / 首页 Home.OnDebugChanged 落点）：

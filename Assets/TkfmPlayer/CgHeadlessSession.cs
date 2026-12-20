@@ -103,6 +103,9 @@ namespace TkfmPlayer
             {
                 Runner.Headless = false;     // 打字机可见、auto 等待语音时长
                 Runner.ToggleAuto();         // autoMode = true：自动推进，不等点击
+                /* showcase = 无人值守整段录制：新配置默认会在无文本 CG 展示门等点击（op16/op65534），
+                 * 录制模式显式关闭该抑制，保持连续出片。 */
+                Runner.NoAutoInTextlessCg = false;
             }
             if (PausedStart) Runner.SetPaused(true);
             Stage.DiagPerCamera = DiagPerCamera;

@@ -218,6 +218,11 @@ namespace TkfmPlayer
             SpeakerText.font = font;
             SpeakerText.fontSize = (int)NameSize;
             SpeakerText.color = NameColor;
+            /* 名字是富文本：CharacterStr 里有 22 条名带 <color=...> / jp 13008 带 <size=48>
+             * （如 59346 "<color=#E1A8D5>娜娜貓</color>"）。真值 prefab UI_Avg/CanvasTextBack/TextName
+             * 与 CanvasLog/.../TextName 的 m_FontData.m_RichText=1（uis.bundle typetree）；
+             * 旧实现 NewText() 统一 supportRichText=false，把标签原样画成字。 */
+            SpeakerText.supportRichText = true;
             SpeakerText.raycastTarget = false;
             nameGo.SetActive(false);
         }
@@ -356,6 +361,8 @@ namespace TkfmPlayer
 
             SpeakerText = NewText("TextName", dialogRoot, NameSize, NameColor, TextAnchor.MiddleLeft,
                                   new Vector2(NameX, NameY), new Vector2(NameW, NameH), new Vector2(0, 0.5f));
+            // 名字走富文本（prefab TextName 的 m_RichText=1；NewText 默认关，这里单独放行）。
+            SpeakerText.supportRichText = true;
             SpeakerText.horizontalOverflow = HorizontalWrapMode.Overflow;
             SpeakerText.verticalOverflow = VerticalWrapMode.Overflow;
             AddOutline(SpeakerText.gameObject);
@@ -657,6 +664,8 @@ namespace TkfmPlayer
                                        new Vector2(0, 0), new Vector2(bodyW, LogNameH), new Vector2(0, 1),
                                        new Vector2(0, 1));
                     name.text = e.speaker;
+                    // 已播放剧本名字同源（prefab CanvasLog/Viewport/Content/TextObj/TextName m_RichText=1）
+                    name.supportRichText = true;
                     name.horizontalOverflow = HorizontalWrapMode.Overflow;
                     AddOutline(name.gameObject);
                 }

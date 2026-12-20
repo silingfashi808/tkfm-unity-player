@@ -265,3 +265,39 @@ python D:/手游文件夹/tkfm/work/player/tools/compare_unity_baseline.py   # 3
 > 回归：17 项冒烟/探针全过（`out/final_regress_1206_summary.txt`）、`CgPlayerProbe` **327/0**；正式 APK
 > `D:/Unity/exp/out/apk/TkfmPlayer.apk`（12-06 22:05，110MB，Succeeded/errors=0）；MuMu 实机：种子同步
 > 补写 46/检查 195（1092ms）、「完成并重启」pid 5347→6758、桌面图标为头像。未 commit。
+
+### 2026-12-19 三项（说话人名富文本 / 无文本 CG 展示门不自动播放 / APK 应用名）
+
+- **#1 说话人名富文本（实机 bug）**：`CgDialogUi` 的 `NewText()` 统一 `supportRichText=false`，而
+  `CharacterStr` 有 22 条名字带 `<color=...>`（如 59346 `<color=#E1A8D5>娜娜猫</color>`）、
+  jp 13008 带 `<size=48>` → 屏幕上原样显示标签。真值 prefab `UI_Avg/CanvasTextBack/TextName` 与
+  `CanvasLog/Viewport/Content/TextObj/TextName` 的 `m_FontData.m_RichText=1`（uis.bundle typetree）。
+  修：`SpeakerText`（`BuildDialog`/`BuildHeadless`）与 `RebuildLog()` 的名字 `Text` 单独
+  `supportRichText=true`；正文仍关（`CgText.StripTags` 已剥标签）。验证：`CgDialogSmoke` 用
+  59636 绿色局部标签名渲染出绿色像素（green=960）、`log-name-richtext`、ALL PASS（102 项）。
+- **#2 新配置「CG展示不自动播放」**（设置子页第 5 行，默认 ON）：`CgRunner.NoAutoInTextlessCg`
+  （PlayerPrefs `tkfm.cg.player.v1.noAutoTextlessCg`，`CgHomeUi.DefaultNoAutoTextlessCg=1`；
+  `CgPlayerBootstrap.SetNoAutoInTextlessCg` 即时写入）。无文本 CG 展示门 = `WaitForAdvance` 的
+  `textlessCgGate:true` 调用点（op16 `args[7]<1` 的 ShowCGPic 尾门、op65534 CgSettingOver 门）：
+  自动播放时这些门不武装 `autoTimerAt`、等点击；被抑制时点击不受 F4 `ClickAdvancesInAuto=false`
+  拦截；快进（`fastForward`）不受抑制（长按快进仍推进）。Showcase 录制与 `CgFfCameraAudit`
+  基线显式 `NoAutoInTextlessCg=false` 保持无人值守连续跑。设置子页 4→5 行：内边距 34/20→20/16、
+  行间距 14→12（`SettingsLayoutFits` 断言不溢出、不压底部按钮）。验证：`CgPlayerProbe` 新增 4 项
+  （默认抑制 6.6s 不推进 / F4=OFF 点击可推进 / 配置 OFF 后 AutoNextMs 自动推进 / 快进仍推进）
+  **331 PASS / 0 FAIL**；`CgHomeSmoke` ALL PASS（含 noauto-*、p4b-*、胶囊等比/倍率/文字版式）；
+  `CgFfCameraAudit` ALL PASS；`CgSettingsSmoke`/`CgGallerySmoke` ALL PASS。
+- **#3 APK 应用名**：`ProjectSettings.asset productName` 与 `TkfmPlayerApkBuild.ConfigurePlayer`
+  改为「天下布魔资源播放器」（旧 TkfmPlayer；包名仍 `com.tkfm.cgplayer`，APK 产物路径仍
+  `D:/Unity/exp/out/apk/TkfmPlayer.apk`）。正式包 12-19 01:37，64MB，`--rel`，`result=Succeeded/errors=0`；
+  `resources.arsc` 的 `string/app_name` 已解析为「天下布魔资源播放器」，manifest icon/roundIcon 不变。
+  首页标题仍「天下布魔 CG 播放器」（仅改 APK 名）。未 commit。
+
+### 2026-12-20 应用名缩短 + 版本 1.0.1
+
+- 应用显示名（`productName` / launcher `app_name`）由「天下布魔资源播放器」缩短为「**tkfm资源播放器**」
+  （减少桌面图标下字符截断）；`ProjectSettings.asset` 与 `TkfmPlayerApkBuild.ConfigurePlayer` 同步。
+- 版本号：`bundleVersion` 1.0 → **1.0.1**，`AndroidBundleVersionCode` 1 → **2**（覆盖安装需 versionCode 递增；
+  种子同步身份戳含 versionCode/lastUpdateTime，升级后会重跑一次种子同步，属预期）。
+- 重新构建正式包 `D:/Unity/exp/out/apk/TkfmPlayer.apk`（12-20 20:55，64MB，`--rel`，result=Succeeded/errors=0）；
+  解析成品 manifest：`versionCode=2 versionName=1.0.1`，`resources.arsc` `app_name=tkfm资源播放器`（旧长名已不存在）。
+- 改动与 12-19 三项一并 commit/push 到 `origin/main`。
